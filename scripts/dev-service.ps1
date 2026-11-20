@@ -24,11 +24,12 @@ function Fail([string]$msg) {
 
 function Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
-function Sc {
-    # Runs sc.exe; fails fast unless the exit code is one of $Ok.
-    param([int[]]$Ok = @(0), [Parameter(ValueFromRemainingArguments = $true)][string[]]$ScArgs)
+# Not named "Sc": that is a built-in alias of Set-Content and wins over functions.
+function Invoke-Sc {
+    # Runs sc.exe (note the sc syntax: "name= value"); fails fast on a non-zero exit code.
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ScArgs)
     $out = & sc.exe @ScArgs 2>&1 | Out-String
-    if ($Ok -notcontains $LASTEXITCODE) { Fail "sc.exe $($ScArgs -join ' ') failed ($LASTEXITCODE): $out" }
+    if ($LASTEXITCODE -ne 0) { Fail "sc.exe $($ScArgs -join ' ') failed ($LASTEXITCODE): $out" }
     $out.Trim()
 }
 
@@ -63,25 +64,25 @@ function Install-Dev {
     Copy-Item $src $svcExe -Force
     Copy-Item (Join-Path $EngineDir '*') (Join-Path $dest 'engines') -Recurse -Force
     Step "sc create $svcName"
-    Sc -ScArgs 'create', $svcName, 'binPath=', "`"$svcExe`"", 'start=', 'demand', 'DisplayName=', 'xsecure (dev)' | Out-Null
+    Invoke-Sc create $svcName 'binPath=' "`"$svcExe`"" 'start=' 'demand' 'DisplayName=' 'xsecure (dev)' | Out-Null
 }
 
 function Start-Dev {
     Step 'sc start'
-    Sc -ScArgs 'start', $svcName | Out-Null
+    Invoke-Sc start $svcName | Out-Null
     Wait-State 'RUNNING'
 }
 
 function Stop-Dev {
     Step 'sc stop'
-    if ((Get-State) -eq 'RUNNING') { Sc -ScArgs 'stop', $svcName | Out-Null }
+    if ((Get-State) -eq 'RUNNING') { Invoke-Sc stop $svcName | Out-Null }
     Wait-State 'STOPPED'
 }
 
 function Uninstall-Dev {
     if ((Get-State) -eq 'RUNNING') { Stop-Dev }
     Step 'sc delete'
-    if ((Get-State) -ne 'NOT_INSTALLED') { Sc -ScArgs 'delete', $svcName | Out-Null }
+    if ((Get-State) -ne 'NOT_INSTALLED') { Invoke-Sc delete $svcName | Out-Null }
     # Only ever removes the dev install dir (exact path check; refuses anything else).
     if ($dest -ne (Join-Path $env:ProgramFiles 'xsecure-dev')) { Fail "refusing to delete $dest" }
     if (Test-Path $dest) { Step "remove $dest"; Remove-Item -LiteralPath $dest -Recurse -Force }

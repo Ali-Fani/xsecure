@@ -1,2 +1,4 @@
 /target
 /engines/bin/
+/.claude/worktrees/
+/elevated-*.txt

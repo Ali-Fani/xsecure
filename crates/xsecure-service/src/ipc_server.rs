@@ -11,13 +11,14 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -33,8 +34,11 @@ use xsecure_core::{AppMatch, ConnectMode, SplitMode, SplitTunnel};
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
+use crate::killswitch::{Allow, KillSwitch};
+use crate::netif;
 use crate::store::{self, Store};
-use crate::supervisor::{EngineState, Supervisor};
+use crate::subscriptions::{self, FetchOptions};
+use crate::supervisor::{Clash, EngineState, Supervisor};
 use crate::winsec::Sd;
 
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\xsecure";
@@ -58,7 +62,17 @@ pub struct Config {
 struct Inner {
     store: Store,
     sup: Option<Supervisor>,
+    /// Mode of the running engine (the kill switch needs the TUN adapter only in TUN mode).
+    mode: Option<ipc::Mode>,
 }
+
+const REFRESH_FIRST: Duration = Duration::from_secs(60);
+const REFRESH_EVERY: Duration = Duration::from_secs(12 * 3600);
+const MAX_SUBSCRIPTIONS: usize = 50;
+const MAX_PING_IDS: usize = 200;
+const PING_THREADS: usize = 8;
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+const DELAY_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 
 struct Shared {
     inner: Mutex<Inner>,
@@ -69,6 +83,8 @@ struct Shared {
     run_dir: PathBuf,
     stop: AtomicBool,
     conns: AtomicUsize,
+    /// Held for a whole subscription refresh so refreshes never overlap.
+    refresh_lock: Mutex<()>,
 }
 
 pub struct Server {
@@ -127,17 +143,20 @@ impl Server {
         let pending = create_instance(&cfg.pipe_name, true, &sd)?;
         let run_dir = store.dir().join("run");
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner { store, sup: None }),
-            status: Mutex::new(ipc::Status { state: ipc::State::Stopped, detail: String::new() }),
+            inner: Mutex::new(Inner { store, sup: None, mode: None }),
+            status: Mutex::new(ipc::Status { state: ipc::State::Stopped, detail: String::new(), delay_ms: None }),
             clients: Mutex::new(Vec::new()),
             pipe_name: cfg.pipe_name,
             engine_dir: cfg.engine_dir,
             run_dir,
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
+            refresh_lock: Mutex::new(()),
         });
-        let s = shared.clone();
-        std::thread::spawn(move || monitor(&s));
+        for f in [monitor, traffic_loop, refresher] {
+            let s = shared.clone();
+            std::thread::spawn(move || f(&s));
+        }
         Ok(Self { shared, sd, pending })
     }
 
@@ -186,9 +205,13 @@ impl Server {
 
 impl Shared {
     fn set_status(&self, state: ipc::State, detail: String) {
-        let st = ipc::Status { state, detail };
+        let st = ipc::Status { state, detail, delay_ms: None };
         *self.status.lock().unwrap() = st.clone();
-        let ev = ipc::Event { event: "state".into(), data: serde_json::to_value(st).unwrap() };
+        self.push("state", serde_json::to_value(st).unwrap());
+    }
+
+    fn push(&self, event: &str, data: Value) {
+        let ev = ipc::Event { event: event.into(), data };
         let line = serde_json::to_string(&ev).unwrap();
         // A full queue (stuck client) or a closed one both drop the subscription.
         self.clients.lock().unwrap().retain(|tx| tx.try_send(line.clone()).is_ok());
@@ -207,25 +230,216 @@ impl Shared {
     }
 }
 
-/// Turns an unexpected engine exit into a `failed` state.
+const NO_V6: &str = "IPv6 unavailable on the tunnel adapter (another VPN client may disable it); IPv6 traffic is blocked instead";
+
+const KS_BLOCKING: &str = "kill switch is on: traffic stays blocked until you disconnect";
+
+fn ks_allow(sh: &Shared, luid: Option<u64>) -> Allow {
+    Allow { app_paths: vec![sh.engine_dir.join("sing-box.exe")], tunnel_luids: luid.into_iter().collect(), allow_lan: false }
+}
+
+/// Opens the kill switch for the running TUN engine: waits (up to 5 s) for the adapter to appear,
+/// then allows its LUID. On failure the engine-only rules stay, i.e. traffic remains blocked.
+fn ks_enable_tun(sh: &Shared, name: &str) -> Result<(), String> {
+    let mut luid = None;
+    for _ in 0..20 {
+        luid = netif::tun_luid_named(name);
+        if luid.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let luid = luid.ok_or("tunnel adapter not found")?;
+    KillSwitch::enable(&ks_allow(sh, Some(luid))).map_err(|e| {
+        eprintln!("kill switch update failed: {e}");
+        "kill switch update failed".to_string()
+    })
+}
+
+/// Turns an unexpected engine exit into `reconnecting` / `failed` states, and re-applies the
+/// TUN kill-switch rule after an automatic restart (the adapter is recreated).
 fn monitor(sh: &Shared) {
+    let (mut attempt_seen, mut reconnecting) = (0u32, false);
     while !sh.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(500));
         let mut inner = sh.inner.lock().unwrap();
-        let failed = match &inner.sup {
-            Some(s) => match s.state() {
-                EngineState::Failed(m) => Some(m),
-                _ => None,
-            },
-            None => None,
+        let Some(state) = inner.sup.as_ref().map(Supervisor::state) else {
+            (attempt_seen, reconnecting) = (0, false);
+            continue;
         };
-        if let Some(m) = failed {
-            inner.sup = None;
-            let detail = sh.scrub(&m);
-            eprintln!("engine failed: {m}");
-            sh.set_status(ipc::State::Failed, detail);
+        match state {
+            EngineState::Failed(m) => {
+                let ks = inner.store.settings().kill_switch;
+                inner.sup = None;
+                inner.mode = None;
+                (attempt_seen, reconnecting) = (0, false);
+                let mut detail = sh.scrub(&m);
+                if ks {
+                    // Fail-closed: the kill switch is deliberately left in place.
+                    detail = format!("{detail} | {KS_BLOCKING}");
+                }
+                eprintln!("engine failed: {m}");
+                sh.set_status(ipc::State::Failed, detail);
+            }
+            EngineState::Restarting { attempt } if attempt != attempt_seen => {
+                (attempt_seen, reconnecting) = (attempt, true);
+                sh.set_status(ipc::State::Reconnecting, format!("attempt {attempt}"));
+            }
+            EngineState::Running if reconnecting => {
+                (attempt_seen, reconnecting) = (0, false);
+                let mut detail = if inner.sup.as_ref().is_some_and(|s| !s.tun_ipv6()) { NO_V6.to_string() } else { String::new() };
+                if inner.store.settings().kill_switch
+                    && inner.mode == Some(ipc::Mode::Tun)
+                    && let Err(e) = ks_enable_tun(sh, inner.sup.as_ref().map_or(xsecure_core::TUN_NAME, |s| s.tun_name()))
+                {
+                    detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
+                }
+                sh.set_status(ipc::State::Running, detail);
+            }
+            _ => {}
         }
     }
+}
+
+/// Polls clash_api `/connections` every second while running and pushes `traffic` events.
+fn traffic_loop(sh: &Shared) {
+    let mut prev: Option<(u64, u64, Instant)> = None;
+    while !sh.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(1));
+        let clash = {
+            let inner = sh.inner.lock().unwrap();
+            inner.sup.as_ref().filter(|s| s.state() == EngineState::Running).map(Supervisor::clash)
+        };
+        let nobody = sh.clients.lock().unwrap().is_empty();
+        let Some(c) = clash.filter(|_| !nobody) else {
+            prev = None;
+            continue;
+        };
+        let Ok(body) = c.get("/connections", Duration::from_secs(2)) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+        let up = v["uploadTotal"].as_u64().unwrap_or(0);
+        let down = v["downloadTotal"].as_u64().unwrap_or(0);
+        let now = Instant::now();
+        let (up_bps, down_bps) = match prev {
+            Some((pu, pd, t)) => {
+                let ms = now.duration_since(t).as_millis().max(1) as u64;
+                (up.saturating_sub(pu) * 1000 / ms, down.saturating_sub(pd) * 1000 / ms)
+            }
+            None => (0, 0),
+        };
+        prev = Some((up, down, now));
+        let t = ipc::Traffic { up_bps, down_bps, up_total: up, down_total: down };
+        sh.push("traffic", serde_json::to_value(t).unwrap());
+    }
+}
+
+/// Refreshes every subscription 1 min after start, then every 12 h.
+fn refresher(sh: &Shared) {
+    let mut wait = REFRESH_FIRST;
+    loop {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if sh.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let _ = refresh(sh, None);
+        wait = REFRESH_EVERY;
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Fetch, parse and apply one subscription (or all). Never refreshes concurrently with itself;
+/// the store lock is not held while downloading. Failures keep the old profiles.
+fn refresh(sh: &Shared, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, String> {
+    let _one_at_a_time = sh.refresh_lock.lock().unwrap();
+    let targets: Vec<(String, String)> = {
+        let inner = sh.inner.lock().unwrap();
+        match id {
+            Some(i) => {
+                let s = inner.store.subscription(i).ok_or("unknown subscription")?;
+                vec![(s.id.clone(), s.url.clone())]
+            }
+            None => inner.store.subscriptions().iter().map(|s| (s.id.clone(), s.url.clone())).collect(),
+        }
+    };
+    let mut out = Vec::new();
+    for (id, url) in targets {
+        // shortcut: fetched from the SYSTEM service over the physical network; fetch via the
+        // proxy when connected (with the kill switch on this fetch is blocked, which is fail-closed).
+        let res = subscriptions::fetch(&url, &FetchOptions::default()).map_err(|e| e.to_string()).and_then(|body| {
+            let (ok, bad) = subscriptions::parse_subscription(&body);
+            if ok.is_empty() { Err(format!("no profiles found ({} entries rejected)", bad.len())) } else { Ok(ok) }
+        });
+        let error = res.as_ref().err().cloned();
+        let n = sh.inner.lock().unwrap().store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
+        out.push(ipc::RefreshItem { id, profiles: n.unwrap_or(0), error });
+    }
+    Ok(out)
+}
+
+/// TCP connect time to each profile's server:port, at most `PING_THREADS` at a time.
+// shortcut: name resolution has no timeout of its own (std); wrap it when a slow resolver bites.
+fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
+    if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
+        return Err("invalid ids".into());
+    }
+    let targets: Vec<(String, Option<(String, u16)>)> = {
+        let inner = sh.inner.lock().unwrap();
+        ids.into_iter()
+            .map(|i| {
+                let t = inner.store.get(&i).map(|p| (p.profile.server.clone(), p.profile.port));
+                (i, t)
+            })
+            .collect()
+    };
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(vec![None; targets.len()]);
+    std::thread::scope(|sc| {
+        for _ in 0..PING_THREADS.min(targets.len()) {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((id, t)) = targets.get(i) else { return };
+                    let (ms, error) = match t {
+                        None => (None, Some("unknown profile".to_string())),
+                        Some((host, port)) => match tcp_ms(host, *port) {
+                            Ok(ms) => (Some(ms), None),
+                            Err(e) => (None, Some(e)),
+                        },
+                    };
+                    results.lock().unwrap()[i] = Some(ipc::PingEntry { id: id.clone(), ms, error });
+                }
+            });
+        }
+    });
+    Ok(results.into_inner().unwrap().into_iter().flatten().collect())
+}
+
+fn tcp_ms(host: &str, port: u16) -> Result<u32, String> {
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "cannot resolve host".to_string())?
+        .next()
+        .ok_or("cannot resolve host")?;
+    let t = Instant::now();
+    match TcpStream::connect_timeout(&addr, PING_TIMEOUT) {
+        Ok(_) => Ok(t.elapsed().as_millis() as u32),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => Err("timed out".into()),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Err("connection refused".into()),
+        Err(_) => Err("connect failed".into()),
+    }
+}
+
+/// Delay through the proxy outbound via the engine's own delay test; None on any failure.
+fn proxy_delay(c: &Clash) -> Option<u32> {
+    let path = format!("/proxies/proxy/delay?url={DELAY_URL}&timeout=5000");
+    let v: Value = serde_json::from_str(&c.get(&path, Duration::from_secs(7)).ok()?).ok()?;
+    v["delay"].as_u64().map(|d| d as u32)
 }
 
 fn peek(h: HANDLE) -> io::Result<u32> {
@@ -343,7 +557,15 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
     }
     match method {
         "hello" => Err("already greeted".into()),
-        "status" => json(sh.status.lock().unwrap().clone()),
+        "status" => {
+            let mut st = sh.status.lock().unwrap().clone();
+            if st.state == ipc::State::Running {
+                // try_lock: never stall `status` behind a connect that holds the lock.
+                let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
+                st.delay_ms = clash.and_then(|c| proxy_delay(&c));
+            }
+            json(st)
+        }
         "profiles.list" => {
             let inner = sh.inner.lock().unwrap();
             json(inner.store.list().iter().map(|s| ipc::ProfileSummary::new(&s.id, &s.profile)).collect::<Vec<_>>())
@@ -383,13 +605,82 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
             sh.inner.lock().unwrap().store.set_routing(routing, p.active).map_err(io_err)?;
             Ok(Value::Null)
         }
+        "profiles.ping" => {
+            let p: ipc::PingParams = params(p)?;
+            json(ping(sh, p.ids)?)
+        }
+        "subscriptions.add" => {
+            let p: ipc::SubscriptionAddParams = params(p)?;
+            if p.name.is_empty() || p.name.len() > 64 || p.name.chars().any(char::is_control) {
+                return Err("invalid subscription name".into());
+            }
+            if p.url.len() > 2048 {
+                return Err("url too long".into());
+            }
+            subscriptions::validate_url(&p.url, false).map_err(|e| e.to_string())?;
+            let mut inner = sh.inner.lock().unwrap();
+            if inner.store.subscriptions().len() >= MAX_SUBSCRIPTIONS {
+                return Err("too many subscriptions".into());
+            }
+            let id = inner.store.add_subscription(p.name, p.url).map_err(io_err)?;
+            json(ipc::IdParams { id })
+        }
+        "subscriptions.list" => {
+            let inner = sh.inner.lock().unwrap();
+            json(
+                inner
+                    .store
+                    .subscriptions()
+                    .iter()
+                    .map(|s| ipc::SubscriptionSummary {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        // Host only: the full URL is a credential.
+                        host: subscriptions::validate_url(&s.url, false).map(|u| u.host).unwrap_or_default(),
+                        last_updated_unix: s.last_updated_unix,
+                        last_error: s.last_error.clone(),
+                        profile_count: s.profile_ids.len(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        "subscriptions.remove" => {
+            let p: ipc::IdParams = params(p)?;
+            if !valid_id(&p.id) {
+                return Err("invalid id".into());
+            }
+            if sh.inner.lock().unwrap().store.remove_subscription(&p.id).map_err(io_err)? {
+                Ok(Value::Null)
+            } else {
+                Err("unknown subscription".into())
+            }
+        }
+        "subscriptions.refresh" => {
+            let p: ipc::SubscriptionRefreshParams = params(p)?;
+            if p.id.as_deref().is_some_and(|i| !valid_id(i)) {
+                return Err("invalid id".into());
+            }
+            json(refresh(sh, p.id.as_deref())?)
+        }
+        "settings.get" => json(ipc::Settings { kill_switch: sh.inner.lock().unwrap().store.settings().kill_switch }),
+        "settings.set" => {
+            let p: ipc::Settings = params(p)?;
+            set_kill_switch(sh, p.kill_switch)
+        }
         "connect" => connect(sh, params(p)?),
         "disconnect" => {
             let mut inner = sh.inner.lock().unwrap();
             inner.sup = None; // Drop stops the engine
+            inner.mode = None;
+            if inner.store.settings().kill_switch
+                && let Err(e) = KillSwitch::disable()
+            {
+                eprintln!("kill switch disable failed: {e}");
+            }
             sh.set_status(ipc::State::Stopped, String::new());
             Ok(Value::Null)
         }
+
         _ => Err("unknown method".into()),
     }
 }
@@ -402,6 +693,17 @@ fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
         SplitTunnel { mode: SplitMode::Off, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![] },
     );
     inner.sup = None; // stop any running engine first
+    inner.mode = None;
+    let ks = inner.store.settings().kill_switch;
+    if ks {
+        // Up BEFORE the engine starts, allowing only the engine exe; fail closed if it cannot be raised.
+        if let Err(e) = KillSwitch::enable(&ks_allow(sh, None)) {
+            eprintln!("kill switch enable failed: {e}");
+            let detail = "kill switch could not be enabled; not connecting".to_string();
+            sh.set_status(ipc::State::Failed, detail.clone());
+            return Err(detail);
+        }
+    }
     sh.set_status(ipc::State::Starting, String::new());
     let mode = match p.mode {
         ipc::Mode::Tun => ConnectMode::Tun,
@@ -409,17 +711,51 @@ fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
     };
     match Supervisor::start(&profile, &split, mode, &sh.engine_dir, &sh.run_dir) {
         Ok(s) => {
+            let mut detail = if s.tun_ipv6() { String::new() } else { NO_V6.to_string() };
             inner.sup = Some(s);
-            sh.set_status(ipc::State::Running, String::new());
+            inner.mode = Some(p.mode);
+            if ks
+                && p.mode == ipc::Mode::Tun
+                && let Err(e) = ks_enable_tun(sh, inner.sup.as_ref().map_or(xsecure_core::TUN_NAME, |s| s.tun_name()))
+            {
+                detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
+            }
+            sh.set_status(ipc::State::Running, detail);
             Ok(Value::Null)
         }
         Err(e) => {
             eprintln!("connect failed: {e}");
-            let detail = sh.scrub(&e);
+            let mut detail = sh.scrub(&e);
+            if ks {
+                // Fail-closed: the engine-only kill switch stays up until `disconnect`.
+                detail = format!("{detail} | {KS_BLOCKING}");
+            }
             sh.set_status(ipc::State::Failed, detail.clone());
             Err(detail)
         }
     }
+}
+
+fn set_kill_switch(sh: &Shared, on: bool) -> Result<Value, String> {
+    let mut inner = sh.inner.lock().unwrap();
+    if !on && KillSwitch::is_enabled() {
+        // Also when disconnected: clears filters left behind by a crash.
+        KillSwitch::disable().map_err(|e| {
+            eprintln!("kill switch disable failed: {e}");
+            "could not remove the kill switch (administrator rights needed)".to_string()
+        })?;
+    }
+    inner.store.set_kill_switch(on).map_err(io_err)?;
+    if on && inner.sup.is_some() {
+        let tun = inner.mode == Some(ipc::Mode::Tun);
+        let r = if tun {
+            ks_enable_tun(sh, inner.sup.as_ref().map_or(xsecure_core::TUN_NAME, |s| s.tun_name()))
+        } else {
+            KillSwitch::enable(&ks_allow(sh, None)).map_err(|_| "kill switch enable failed".to_string())
+        };
+        r.map_err(|e| format!("{e}; setting saved"))?;
+    }
+    Ok(Value::Null)
 }
 
 fn valid_id(s: &str) -> bool {

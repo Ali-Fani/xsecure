@@ -21,7 +21,9 @@ fn main() {
 }
 
 #[cfg(windows)]
-const USAGE: &str = "usage: xsecure status | list | import <file> | remove <id> | connect <id> [--tun] | disconnect | watch";
+const USAGE: &str = "usage: xsecure status | list | import <file> | remove <id> | connect <id> [--tun] | disconnect | watch
+       xsecure subs add <name> <url> | subs list | subs remove <id> | subs refresh [id]
+       xsecure ping [id...] | killswitch on|off|status";
 
 #[cfg(windows)]
 struct Client {
@@ -101,7 +103,17 @@ fn parse<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, Stri
 #[cfg(windows)]
 fn show_status(s: &ipc::Status) {
     let state = serde_json::to_value(s.state).unwrap();
-    println!("state: {}{}", state.as_str().unwrap_or("?"), if s.detail.is_empty() { String::new() } else { format!(" ({})", s.detail) });
+    let delay = s.delay_ms.map(|d| format!(" delay={d}ms")).unwrap_or_default();
+    println!("state: {}{delay}{}", state.as_str().unwrap_or("?"), if s.detail.is_empty() { String::new() } else { format!(" ({})", s.detail) });
+}
+
+#[cfg(windows)]
+fn human(b: u64) -> String {
+    match b {
+        0..1024 => format!("{b} B"),
+        1024..1_048_576 => format!("{:.1} KiB", b as f64 / 1024.0),
+        _ => format!("{:.1} MiB", b as f64 / 1_048_576.0),
+    }
 }
 
 #[cfg(windows)]
@@ -140,12 +152,70 @@ fn run(args: &[String]) -> Result<(), String> {
             Client::open()?.call("disconnect", json!({}))?;
             println!("state: stopped");
         }
+        ["subs", "add", name, url] => {
+            let r: ipc::IdParams = parse(Client::open()?.call("subscriptions.add", json!({ "name": name, "url": url }))?)?;
+            println!("added {}", r.id);
+        }
+        ["subs", "list"] => {
+            let list: Vec<ipc::SubscriptionSummary> = parse(Client::open()?.call("subscriptions.list", json!({}))?)?;
+            for s in list {
+                let when = s.last_updated_unix.map_or("never".to_string(), |t| format!("unix {t}"));
+                let err = s.last_error.map(|e| format!("  error: {e}")).unwrap_or_default();
+                println!("{}  {:<16} {}  {} profiles, updated {when}{err}", s.id, s.name, s.host, s.profile_count);
+            }
+        }
+        ["subs", "remove", id] => {
+            Client::open()?.call("subscriptions.remove", json!({ "id": id }))?;
+            println!("removed");
+        }
+        ["subs", "refresh", rest @ ..] if rest.len() <= 1 => {
+            let params = rest.first().map_or(json!({}), |id| json!({ "id": id }));
+            let r: Vec<ipc::RefreshItem> = parse(Client::open()?.call("subscriptions.refresh", params)?)?;
+            for i in r {
+                match i.error {
+                    Some(e) => println!("{}  failed: {e} (kept {} profiles)", i.id, i.profiles),
+                    None => println!("{}  ok, {} profiles", i.id, i.profiles),
+                }
+            }
+        }
+        ["ping", ids @ ..] => {
+            let mut c = Client::open()?;
+            let ids: Vec<String> = if ids.is_empty() {
+                let list: Vec<ipc::ProfileSummary> = parse(c.call("profiles.list", json!({}))?)?;
+                list.into_iter().map(|p| p.id).collect()
+            } else {
+                ids.iter().map(|s| s.to_string()).collect()
+            };
+            // The service caps one request at 200 ids.
+            for chunk in ids.chunks(200) {
+                let r: Vec<ipc::PingEntry> = parse(c.call("profiles.ping", json!({ "ids": chunk }))?)?;
+                for e in r {
+                    match (e.ms, e.error) {
+                        (Some(ms), _) => println!("{}  {ms} ms", e.id),
+                        (None, err) => println!("{}  {}", e.id, err.unwrap_or_default()),
+                    }
+                }
+            }
+        }
+        ["killswitch", "status"] => {
+            let s: ipc::Settings = parse(Client::open()?.call("settings.get", json!({}))?)?;
+            println!("kill switch: {}", if s.kill_switch { "on" } else { "off" });
+        }
+        ["killswitch", v @ ("on" | "off")] => {
+            Client::open()?.call("settings.set", json!({ "kill_switch": *v == "on" }))?;
+            println!("kill switch: {v}");
+        }
         ["watch"] => {
             let mut c = Client::open()?;
             show_status(&parse(c.call("status", json!({}))?)?);
             while let Some(v) = c.read_value()? {
-                if v.get("event").and_then(|e| e.as_str()) == Some("state") {
-                    show_status(&parse(v["data"].clone())?);
+                match v.get("event").and_then(|e| e.as_str()) {
+                    Some("state") => show_status(&parse(v["data"].clone())?),
+                    Some("traffic") => {
+                        let t: ipc::Traffic = parse(v["data"].clone())?;
+                        println!("traffic: up {}/s down {}/s (total up {} down {})", human(t.up_bps), human(t.down_bps), human(t.up_total), human(t.down_total));
+                    }
+                    _ => {}
                 }
             }
         }

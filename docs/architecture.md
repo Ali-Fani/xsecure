@@ -83,7 +83,10 @@ xsecure/
   - Service (added 2026-11-20):
     - ✅ The `store::secure_dir` lockdown was verified elevated on 2026-11-20: the read-back SDDL was `O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, and the planted-folder wipe test passed. These tests only run fully from an Administrator shell (`cargo test -p xsecure-service --test store -- --nocapture`). Otherwise they print `SKIPPED-NOT-ELEVATED`, so CI needs an elevated runner.
     - **Destructive step:** `secure_dir` deletes the folder's contents if its previous owner wasn't SYSTEM or Administrators (anti-planting). It is tested, but it should also log loudly to the event log.
-    - **Never exercised:** the real SCM service path (`sc.exe create`, start, stop, shutdown) and Ctrl+C in `--console` mode.
+    - ✅ Verified elevated on 2026-11-20 via `scripts/elevated-checks.ps1`: the kill switch (block, loopback, app permit, cleanup), the kill switch wired into connect and disconnect including TUN mode, TUN end to end (adapter up, traffic, adapter removed), and the real SCM service smoke test (create, start, CLI status, stop, delete).
+    - **Known issue:** on the dev machine sing-box can't set the TUN **IPv6** address (`set ipv6 address: Element not found`), even with the ExpressVPN and Windscribe services stopped. The cause is unknown. The service falls back to an IPv4-only TUN, with IPv6 blocked and DNS set to `ipv4_only`, and shows a warning. Reproduce on a clean VM to tell an environment problem from a sing-box/Wintun bug.
+    - **Slow TUN start:** about 13 s to healthy, counting the failed IPv6 attempt. Measure on a clean VM.
+    - **Never exercised:** Ctrl+C in `--console` mode, and the SCM shutdown path.
     - **IPC fuzzing:** not done (ADR 0003 asks for it on the pipe surface).
     - **Not built yet:** the JSON schema export of the IPC types for the C# client.
   - Service shortcuts to revisit:

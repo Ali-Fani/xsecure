@@ -10,4 +10,6 @@ pub mod supervisor;
 #[cfg(windows)]
 pub mod killswitch;
 #[cfg(windows)]
+pub mod netif;
+#[cfg(windows)]
 mod winsec;

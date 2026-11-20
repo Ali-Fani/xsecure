@@ -20,7 +20,9 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use xsecure_core::singbox::{BuildOptions, ConnectMode, RuleSetUrls, build_config};
+use xsecure_core::singbox::{BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config};
+
+use crate::netif;
 use xsecure_core::{Profile, SplitTunnel};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -118,6 +120,9 @@ pub struct Supervisor {
     child: Shared<Child>,
     cell: Arc<StateCell>,
     pid: Arc<AtomicU32>,
+    clash: Clash,
+    tun_ipv6: bool,
+    tun_name: String,
     _job: Arc<Job>,
 }
 
@@ -179,6 +184,52 @@ fn lines_text(lines: &Shared<VecDeque<String>>) -> String {
     lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            for n in it.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Last 20 lines of sing-box's own log file (it logs there, not to stdout/stderr), ANSI stripped.
+fn log_tail(run_dir: &Path) -> String {
+    let text = std::fs::read(run_dir.join("sing-box.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    strip_ansi(&lines[lines.len().saturating_sub(20)..].join("\n"))
+}
+
+/// Everything the engine said: captured stdout/stderr plus the tail of its log file.
+fn engine_output(lines: &Shared<VecDeque<String>>, run_dir: &Path) -> String {
+    format!("{}\n--- sing-box.log (tail) ---\n{}", strip_ansi(&lines_text(lines)), log_tail(run_dir))
+}
+
+const TUN_NAME_ALT: &str = "xsecure-tun2";
+
+/// Waits (up to 10 s) for the previous attempt's Wintun adapter to disappear; if it lingers,
+/// the retry uses another interface name instead of colliding with it.
+fn free_tun_name() -> &'static str {
+    let t = Instant::now();
+    while netif::luid_by_alias(TUN_NAME).is_some() {
+        if t.elapsed() > Duration::from_secs(10) {
+            eprintln!("adapter {TUN_NAME} still present after 10s; retrying as {TUN_NAME_ALT}");
+            return TUN_NAME_ALT;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    eprintln!("adapter {TUN_NAME} gone after {:?}", t.elapsed());
+    TUN_NAME
+}
+
 fn pump(src: impl Read + Send + 'static, lines: Shared<VecDeque<String>>) {
     std::thread::spawn(move || {
         for line in BufReader::new(src).lines().map_while(Result::ok) {
@@ -204,7 +255,50 @@ fn health_ok(port: u16, secret: &str) -> bool {
     s.write_all(req.as_bytes()).is_ok() && s.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200")
 }
 
+/// Loopback clash_api endpoint of the running engine. The secret stays inside this type: it can
+/// make requests but never hands the secret out, so it cannot leak over IPC by accident.
+#[derive(Clone)]
+pub struct Clash {
+    port: u16,
+    secret: String,
+}
+
+impl Clash {
+    /// `GET path`, returns the body of a 200 response. HTTP/1.0 so the server neither chunks nor keeps alive.
+    pub fn get(&self, path: &str, timeout: Duration) -> Result<String, String> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(timeout));
+        let req = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n", self.secret);
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let mut resp = String::new();
+        s.take(8 * 1024 * 1024).read_to_string(&mut resp).map_err(|e| e.to_string())?;
+        let (head, body) = resp.split_once("\r\n\r\n").ok_or("malformed response")?;
+        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+            return Err(format!("engine API: {}", head.lines().next().unwrap_or("")));
+        }
+        Ok(body.to_string())
+    }
+}
+
 impl Supervisor {
+    pub fn clash(&self) -> Clash {
+        self.clash.clone()
+    }
+
+    /// Whether the TUN got an IPv6 address (false after the automatic IPv4-only retry).
+    pub fn tun_ipv6(&self) -> bool {
+        self.tun_ipv6
+    }
+
+    /// Interface name of the TUN adapter this engine actually uses.
+    pub fn tun_name(&self) -> &str {
+        &self.tun_name
+    }
+
+    /// Starts the engine. In TUN mode, if sing-box cannot set an IPv6 address on the adapter
+    /// (another VPN client disabling IPv6 binding), retries once IPv4-only: with strict_route
+    /// IPv6 is then blocked rather than leaked.
     pub fn start(
         profile: &Profile,
         split: &SplitTunnel,
@@ -212,6 +306,26 @@ impl Supervisor {
         engine_dir: &Path,
         run_dir: &Path,
     ) -> Result<Self, String> {
+        match Self::start_once(profile, split, mode, engine_dir, run_dir, true, TUN_NAME) {
+            Err(e) if mode == ConnectMode::Tun && e.contains("set ipv6 address") => {
+                eprintln!("TUN IPv6 address failed; retrying IPv4-only: {e}");
+                // The failed attempt is already dead and waited on (its Supervisor was dropped).
+                Self::start_once(profile, split, mode, engine_dir, run_dir, false, free_tun_name())
+            }
+            r => r,
+        }
+    }
+
+    fn start_once(
+        profile: &Profile,
+        split: &SplitTunnel,
+        mode: ConnectMode,
+        engine_dir: &Path,
+        run_dir: &Path,
+        tun_ipv6: bool,
+        tun_name: &str,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
         let pins = EnginePins::embedded();
         let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
         let exe = engine_dir.join("sing-box.exe");
@@ -238,6 +352,8 @@ impl Supervisor {
             remote_dns: "https://1.1.1.1/dns-query".into(),
             local_dns: None,
             rule_set_base_url: RuleSetUrls::default(),
+            tun_ipv6,
+            tun_name: Some(tun_name.to_string()),
         };
         // shortcut: Sidecar-kind protocols (OpenVPN/IKEv2) land with ADR 0006 drivers.
         let cfg = build_config(profile, split, &opts).map_err(|e| format!("{e:?}"))?;
@@ -245,9 +361,11 @@ impl Supervisor {
         std::fs::write(run_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
 
+        let _ = std::fs::remove_file(run_dir.join("sing-box.log")); // so a failure shows only this attempt
         let job = Arc::new(new_job()?);
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let child = spawn_engine(&exe, run_dir, &job, &lines)?;
+        eprintln!("sing-box spawned pid {} (+{:?})", child.id(), t0.elapsed());
         let pid = Arc::new(AtomicU32::new(child.id()));
         let child = Arc::new(Mutex::new(child));
         let cell = Arc::new(StateCell { state: Mutex::new(EngineState::Starting), cv: Condvar::new() });
@@ -264,13 +382,20 @@ impl Supervisor {
         };
         std::thread::spawn(move || w.run());
 
-        let sup = Self { child, cell, pid, _job: job };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let sup = Self { child, cell, pid, clash: Clash { port: clash_port, secret: secret.clone() }, tun_ipv6, tun_name: tun_name.to_string(), _job: job };
+        let secs = if mode == ConnectMode::Tun { 20 } else { 10 };
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut adapter_seen = mode != ConnectMode::Tun;
         loop {
             if let EngineState::Failed(msg) = sup.state() {
                 return Err(msg);
             }
+            if !adapter_seen && netif::luid_by_alias(tun_name).is_some() {
+                adapter_seen = true;
+                eprintln!("tun adapter {tun_name} up (+{:?})", t0.elapsed());
+            }
             if health_ok(clash_port, &secret) {
+                eprintln!("sing-box healthy (+{:?})", t0.elapsed());
                 let mut st = sup.cell.state.lock().unwrap();
                 if *st == EngineState::Starting {
                     *st = EngineState::Running;
@@ -279,7 +404,10 @@ impl Supervisor {
                 return Ok(sup);
             }
             if Instant::now() > deadline {
-                let msg = format!("sing-box did not become healthy in 10s:\n{}", lines_text(&lines));
+                let msg = format!(
+                    "sing-box did not become healthy in {secs}s (adapter {tun_name} up: {adapter_seen}):\n{}",
+                    engine_output(&lines, run_dir)
+                );
                 sup.stop();
                 return Err(msg);
             }
@@ -342,7 +470,7 @@ impl Watcher {
             }
             if let Ok(Some(code)) = exited {
                 std::thread::sleep(Duration::from_millis(100)); // let pumps drain
-                return Some(format!("sing-box exited ({code}):\n{}", lines_text(&self.lines)));
+                return Some(format!("sing-box exited ({code}):\n{}", engine_output(&self.lines, &self.run_dir)));
             }
         }
     }
@@ -405,7 +533,7 @@ impl Watcher {
             } else {
                 self.set(EngineState::Failed(format!(
                     "sing-box restart did not become healthy in 10s:\n{}",
-                    lines_text(&self.lines)
+                    engine_output(&self.lines, &self.run_dir)
                 )));
                 let _ = self.child.lock().unwrap().kill();
                 return;
@@ -423,6 +551,11 @@ impl Drop for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ansi_stripped() {
+        assert_eq!(strip_ansi("\x1b[31mFATAL\x1b[0m[0003] x"), "FATAL[0003] x");
+    }
 
     #[test]
     fn pins_parse() {

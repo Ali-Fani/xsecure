@@ -28,6 +28,7 @@
         "fdfe:dcba:9876::1/126"
       ],
       "auto_route": true,
+      "interface_name": "xsecure-tun",
       "stack": "mixed",
       "strict_route": true,
       "tag": "tun-in",

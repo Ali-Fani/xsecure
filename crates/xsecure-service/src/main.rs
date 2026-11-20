@@ -11,6 +11,10 @@
 //!   `sc.exe create xsecure binPath= "<path>\xsecure-service.exe" start= demand`
 //!   `sc.exe start xsecure` / `sc.exe stop xsecure` / `sc.exe delete xsecure`
 //! The service runs as LocalSystem by default.
+//!
+//! Recovery: `xsecure-service --cleanup-killswitch` (elevated) removes every kill-switch filter,
+//! whether or not the service is running. The kill switch is persistent on purpose (fail-closed
+//! after a crash), so a dev who crashed it offline needs this command.
 
 #[cfg(windows)]
 fn main() {
@@ -35,6 +39,7 @@ mod win {
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     use windows_service::{define_windows_service, service_dispatcher};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use xsecure_service::killswitch::KillSwitch;
     use xsecure_service::ipc_server::{Config, DEFAULT_PIPE, Server, ServerHandle};
     use xsecure_service::store::Store;
 
@@ -58,9 +63,46 @@ mod win {
                     1
                 }
             });
+        } else if args == ["--cleanup-killswitch"] {
+            std::process::exit(match cleanup_killswitch() {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error: {e} (this needs an elevated Administrator prompt)");
+                    1
+                }
+            });
+        } else if args == ["--killswitch-status"] {
+            std::process::exit(match KillSwitch::describe() {
+                Ok(lines) => {
+                    lines.iter().for_each(|l| println!("{l}"));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e} (this needs an elevated Administrator prompt)");
+                    1
+                }
+            });
         } else {
-            eprintln!("usage: xsecure-service --console [--engine-dir <path>] [--state-dir <path>]");
+            eprintln!("usage: xsecure-service --console [--engine-dir <path>] [--state-dir <path>] | --cleanup-killswitch | --killswitch-status");
             std::process::exit(2);
+        }
+    }
+
+    fn cleanup_killswitch() -> std::io::Result<()> {
+        println!("kill switch filters before: {}", KillSwitch::filter_count()?);
+        KillSwitch::cleanup_stale()?;
+        println!("kill switch filters after: {}", KillSwitch::filter_count()?);
+        Ok(())
+    }
+
+    /// Startup policy: with the setting off, drop filters left by a previous run; with it on,
+    /// leave them alone. A crash then keeps the machine blocked (fail-closed) until the service
+    /// is up again and the user connects, or runs `--cleanup-killswitch`.
+    fn startup_killswitch(store: &Store) {
+        if !store.settings().kill_switch
+            && let Err(e) = KillSwitch::cleanup_stale()
+        {
+            eprintln!("kill switch cleanup failed: {e}");
         }
     }
 
@@ -97,6 +139,7 @@ mod win {
             Some(d) => Store::open(d)?,
             None => Store::open_default()?,
         };
+        startup_killswitch(&store);
         let server = Server::new(store, Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: true, engine_dir })?;
         let _ = CONSOLE_STOP.set(server.handle());
         // SAFETY: on_ctrl matches PHANDLER_ROUTINE.
@@ -140,6 +183,7 @@ mod win {
         set(ServiceState::StartPending, ServiceControlAccept::empty(), 0);
         let started = (|| -> Result<Server, Box<dyn std::error::Error>> {
             let store = Store::open_default()?;
+            startup_killswitch(&store);
             Ok(Server::new(store, Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: false, engine_dir: exe_engine_dir()? })?)
         })();
         let server = match started {

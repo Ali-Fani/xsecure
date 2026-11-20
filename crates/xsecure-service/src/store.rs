@@ -26,11 +26,32 @@ pub struct RoutingProfile {
     pub split: SplitTunnel,
 }
 
+/// `url` is a credential: it lives only in the encrypted state file and is never sent over IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub last_updated_unix: Option<u64>,
+    pub last_error: Option<String>,
+    /// Ids of the profiles this subscription owns (replaced on every refresh).
+    pub profile_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub kill_switch: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub profiles: Vec<StoredProfile>,
     pub routing: Vec<RoutingProfile>,
     pub active_routing: Option<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<Subscription>,
+    #[serde(default)]
+    pub settings: Settings,
 }
 
 pub struct Store {
@@ -139,8 +160,70 @@ impl Store {
         self.mutate(|s| {
             let n = s.profiles.len();
             s.profiles.retain(|p| p.id != id);
+            for sub in &mut s.subscriptions {
+                sub.profile_ids.retain(|p| p != id);
+            }
             s.profiles.len() != n
         })
+    }
+
+    pub fn subscriptions(&self) -> &[Subscription] {
+        &self.state.subscriptions
+    }
+
+    pub fn subscription(&self, id: &str) -> Option<&Subscription> {
+        self.state.subscriptions.iter().find(|s| s.id == id)
+    }
+
+    pub fn add_subscription(&mut self, name: String, url: String) -> io::Result<String> {
+        let id = new_id();
+        let sub = Subscription { id: id.clone(), name, url, last_updated_unix: None, last_error: None, profile_ids: vec![] };
+        self.mutate(|s| s.subscriptions.push(sub))?;
+        Ok(id)
+    }
+
+    /// Removes the subscription and the profiles it owns.
+    pub fn remove_subscription(&mut self, id: &str) -> io::Result<bool> {
+        self.mutate(|s| {
+            let Some(i) = s.subscriptions.iter().position(|x| x.id == id) else { return false };
+            let sub = s.subscriptions.remove(i);
+            s.profiles.retain(|p| !sub.profile_ids.contains(&p.id));
+            true
+        })
+    }
+
+    /// Records a refresh outcome in one atomic save: on `Ok` the subscription's profiles are
+    /// replaced; on `Err` they are kept and only `last_error` changes. `Ok(None)` = id vanished.
+    pub fn apply_refresh(&mut self, id: &str, result: Result<Vec<Profile>, String>, now: u64) -> io::Result<Option<usize>> {
+        self.mutate(|s| {
+            let sub = s.subscriptions.iter_mut().find(|x| x.id == id)?;
+            match result {
+                Err(e) => {
+                    sub.last_error = Some(e);
+                    Some(sub.profile_ids.len())
+                }
+                Ok(profiles) => {
+                    let old = std::mem::take(&mut sub.profile_ids);
+                    let new: Vec<StoredProfile> =
+                        profiles.into_iter().map(|profile| StoredProfile { id: new_id(), profile }).collect();
+                    sub.profile_ids = new.iter().map(|p| p.id.clone()).collect();
+                    sub.last_error = None;
+                    sub.last_updated_unix = Some(now);
+                    let n = new.len();
+                    s.profiles.retain(|p| !old.contains(&p.id));
+                    s.profiles.extend(new);
+                    Some(n)
+                }
+            }
+        })
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.state.settings
+    }
+
+    pub fn set_kill_switch(&mut self, on: bool) -> io::Result<()> {
+        self.mutate(|s| s.settings.kill_switch = on)
     }
 
     pub fn set_routing(&mut self, routing: Vec<RoutingProfile>, active: Option<String>) -> io::Result<()> {
@@ -366,5 +449,41 @@ pub mod dpapi {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prof(n: &str) -> Profile {
+        xsecure_core::parse_link(&format!("trojan://pw@example.com:443#{n}")).unwrap()
+    }
+
+    #[test]
+    fn old_state_without_new_fields_loads() {
+        let old = r#"{"profiles":[],"routing":[],"active_routing":null}"#;
+        let s: State = serde_json::from_str(old).unwrap();
+        assert!(s.subscriptions.is_empty() && !s.settings.kill_switch);
+    }
+
+    #[test]
+    fn refresh_replaces_keeps_on_error_and_remove_drops_profiles() {
+        let mut st = Store::open(std::env::temp_dir().join(format!("xsecure-store-unit-{}", new_id()))).unwrap();
+        st.add_from_links("trojan://pw@example.com:443#manual").unwrap();
+        let id = st.add_subscription("s".into(), "https://sub.example.com/x?t=1".into()).unwrap();
+        assert_eq!(st.apply_refresh(&id, Ok(vec![prof("a"), prof("b")]), 5).unwrap(), Some(2));
+        assert_eq!(st.list().len(), 3);
+        // Error: old profiles stay, error recorded.
+        assert_eq!(st.apply_refresh(&id, Err("boom".into()), 6).unwrap(), Some(2));
+        assert_eq!(st.list().len(), 3);
+        assert_eq!(st.subscription(&id).unwrap().last_error.as_deref(), Some("boom"));
+        // Success replaces.
+        assert_eq!(st.apply_refresh(&id, Ok(vec![prof("c")]), 7).unwrap(), Some(1));
+        assert_eq!(st.list().len(), 2);
+        assert_eq!(st.subscription(&id).unwrap().last_error, None);
+        assert!(st.remove_subscription(&id).unwrap());
+        assert_eq!(st.list().len(), 1);
+        assert_eq!(st.apply_refresh(&id, Err("x".into()), 8).unwrap(), None);
     }
 }

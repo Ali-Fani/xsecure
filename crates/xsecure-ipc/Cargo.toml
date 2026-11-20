@@ -11,3 +11,11 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 xsecure-core = { path = "../xsecure-core" }
+schemars = { version = "1", optional = true } # MIT
+
+[features]
+# Exports JSON schemas of the wire types (docs/ipc-schema.json).
+schema = ["dep:schemars"]
+
+[dev-dependencies]
+xsecure-ipc = { path = ".", features = ["schema"] }

@@ -18,6 +18,8 @@ fn opts(mode: ConnectMode) -> BuildOptions {
         remote_dns: "https://1.1.1.1/dns-query".into(),
         local_dns: None,
         rule_set_base_url: RuleSetUrls::default(),
+        tun_ipv6: true,
+        tun_name: None,
     }
 }
 
@@ -228,4 +230,19 @@ fn check_refs(name: &str, cfg: &Value) {
     for s in cfg["route"]["rule_set"].as_array().into_iter().flatten() {
         must(&outs, &s["download_detour"], "download_detour");
     }
+}
+
+#[test]
+fn tun_without_ipv6() {
+    let mut o = opts(ConnectMode::Tun);
+    o.tun_ipv6 = false;
+    let cfg = build_config(&trojan(), &split(SplitMode::Off), &o).unwrap();
+    assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
+    golden("trojan_tun_v4only", &cfg);
+}
+
+#[test]
+fn tun_dual_stack_has_no_dns_strategy() {
+    let cfg = build_config(&trojan(), &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap();
+    assert!(cfg["dns"].get("strategy").is_none());
 }

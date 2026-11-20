@@ -44,6 +44,14 @@ fn reach(addr: &str) -> bool {
     TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok()
 }
 
+fn dump(tag: &str) {
+    println!("--- kill switch filters: {tag}");
+    match KillSwitch::describe() {
+        Ok(l) => l.iter().for_each(|x| println!("{x}")),
+        Err(e) => println!("describe failed: {e}"),
+    }
+}
+
 #[test]
 fn killswitch_blocks_and_restores() {
     if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
@@ -61,21 +69,25 @@ fn killswitch_blocks_and_restores() {
     });
 
     KillSwitch::cleanup_stale().unwrap();
+    dump("baseline");
     assert!(reach("1.1.1.1:443"), "baseline: internet must work");
 
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let lo = l.local_addr().unwrap().to_string();
 
     KillSwitch::enable(&Allow::default()).unwrap();
+    dump("block-all only");
     assert!(KillSwitch::is_enabled());
     assert!(!reach("1.1.1.1:443"), "blocked");
     assert!(reach(&lo), "loopback allowed");
 
     let app = Allow { app_paths: vec![std::env::current_exe().unwrap()], ..Allow::default() };
     KillSwitch::enable(&app).unwrap();
+    dump("with app permit");
     assert!(reach("1.1.1.1:443"), "app allowed");
 
     KillSwitch::disable().unwrap();
+    dump("after disable");
     assert!(reach("1.1.1.1:443"));
     assert!(!KillSwitch::is_enabled());
     assert_eq!(KillSwitch::filter_count().unwrap(), 0);

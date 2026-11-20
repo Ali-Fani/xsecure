@@ -15,4 +15,4 @@ pub use links::{LinkError, parse_link, parse_many};
 pub use profile::{Profile, Protocol, Security, Transport};
 pub use protocol::ProtocolKind;
 pub use split_tunnel::{AppMatch, DomainMatch, SplitMode, SplitTunnel};
-pub use singbox::{BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, build_config};
+pub use singbox::{BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, build_config};

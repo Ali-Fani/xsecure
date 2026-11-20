@@ -191,36 +191,43 @@ impl Drop for Txn<'_> {
     }
 }
 
+/// Calls `f` for every filter on `layer`: ours only, or all providers' when `ours` is false.
+fn for_each_filter(e: &Engine, layer: Layer, ours: bool, mut f: impl FnMut(&FWPM_FILTER0)) -> io::Result<()> {
+    let mut prov = PROVIDER_KEY;
+    let mut t = FWPM_FILTER_ENUM_TEMPLATE0::default();
+    if ours {
+        t.providerKey = &mut prov;
+    }
+    t.layerKey = layer.key();
+    t.enumType = FWP_FILTER_ENUM_OVERLAPPING;
+    t.actionMask = 0xFFFF_FFFF;
+    let mut eh: HANDLE = null_mut();
+    // SAFETY: template outlives the call.
+    check("FwpmFilterCreateEnumHandle0", unsafe { FwpmFilterCreateEnumHandle0(e.0, &t, &mut eh) })?;
+    let r = (|| loop {
+        let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
+        let mut n = 0u32;
+        // SAFETY: eh is a live enum handle; entries is freed below.
+        check("FwpmFilterEnum0", unsafe { FwpmFilterEnum0(e.0, eh, 100, &mut entries, &mut n) })?;
+        for i in 0..n as usize {
+            // SAFETY: entries has n valid pointers.
+            f(unsafe { &**entries.add(i) });
+        }
+        // SAFETY: entries was allocated by WFP (null is tolerated).
+        unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut c_void) };
+        if n < 100 {
+            return Ok::<(), io::Error>(());
+        }
+    })();
+    // SAFETY: eh came from CreateEnumHandle0.
+    unsafe { FwpmFilterDestroyEnumHandle0(e.0, eh) };
+    r
+}
+
 fn filter_ids(e: &Engine) -> io::Result<Vec<u64>> {
     let mut ids = Vec::new();
-    let mut prov = PROVIDER_KEY;
     for layer in Layer::ALL {
-        let mut t = FWPM_FILTER_ENUM_TEMPLATE0::default();
-        t.providerKey = &mut prov;
-        t.layerKey = layer.key();
-        t.enumType = FWP_FILTER_ENUM_OVERLAPPING;
-        t.actionMask = 0xFFFF_FFFF;
-        let mut eh: HANDLE = null_mut();
-        // SAFETY: template outlives the call.
-        check("FwpmFilterCreateEnumHandle0", unsafe { FwpmFilterCreateEnumHandle0(e.0, &t, &mut eh) })?;
-        let r = (|| loop {
-            let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
-            let mut n = 0u32;
-            // SAFETY: eh is a live enum handle; entries is freed below.
-            check("FwpmFilterEnum0", unsafe { FwpmFilterEnum0(e.0, eh, 100, &mut entries, &mut n) })?;
-            for i in 0..n as usize {
-                // SAFETY: entries has n valid pointers.
-                ids.push(unsafe { (**entries.add(i)).filterId });
-            }
-            // SAFETY: entries was allocated by WFP (null is tolerated).
-            unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut c_void) };
-            if n < 100 {
-                return Ok::<(), io::Error>(());
-            }
-        })();
-        // SAFETY: eh came from CreateEnumHandle0.
-        unsafe { FwpmFilterDestroyEnumHandle0(e.0, eh) };
-        r?;
+        for_each_filter(e, layer, true, |f| ids.push(f.filterId))?;
     }
     Ok(ids)
 }
@@ -264,6 +271,15 @@ impl Drop for Storage {
     }
 }
 
+/// The plain DOS path WFP expects: resolved to the real file, without a `\\?\` prefix.
+fn dos_path(p: &std::path::Path) -> PathBuf {
+    let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(r) if !r.starts_with(r"UNC\") => PathBuf::from(r),
+        _ => c,
+    }
+}
+
 fn ffi_cond(s: &mut Storage, c: &Cond) -> io::Result<FWPM_FILTER_CONDITION0> {
     let mut f = FWPM_FILTER_CONDITION0::default();
     f.matchType = FWP_MATCH_EQUAL;
@@ -282,7 +298,7 @@ fn ffi_cond(s: &mut Storage, c: &Cond) -> io::Result<FWPM_FILTER_CONDITION0> {
         }
         Cond::App(p) => {
             f.fieldKey = FWPM_CONDITION_ALE_APP_ID;
-            let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            let w: Vec<u16> = dos_path(p).as_os_str().encode_wide().chain(Some(0)).collect();
             let mut blob: *mut FWP_BYTE_BLOB = null_mut();
             // SAFETY: w is NUL-terminated; blob freed in Storage::drop.
             check("FwpmGetAppIdFromFileName0", unsafe { FwpmGetAppIdFromFileName0(w.as_ptr(), &mut blob) })?;
@@ -323,7 +339,8 @@ fn add_filter(e: &Engine, d: &FilterDesc) -> io::Result<()> {
     let mut prov = PROVIDER_KEY;
     let mut f = FWPM_FILTER0::default();
     f.displayData.name = name.as_mut_ptr();
-    f.flags = FWPM_FILTER_FLAG_PERSISTENT;
+    // Hard permit: other vendors' lower-weight sublayers cannot override it.
+    f.flags = FWPM_FILTER_FLAG_PERSISTENT | if d.permit { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT } else { 0 };
     f.providerKey = &mut prov;
     f.layerKey = d.layer.key();
     f.subLayerKey = SUBLAYER_KEY;
@@ -388,15 +405,190 @@ impl KillSwitch {
         Self::filter_count().is_ok_and(|n| n > 0)
     }
 
+    /// Human-readable dump of our filters per layer, plus app-id and foreign-block diagnostics.
+    pub fn describe() -> io::Result<Vec<String>> {
+        describe_impl(&Engine::open()?)
+    }
+
     /// Number of filters currently installed under our provider.
     pub fn filter_count() -> io::Result<usize> {
         Ok(filter_ids(&Engine::open()?)?.len())
     }
 }
 
+fn gid(g: &GUID) -> u128 {
+    ((g.data1 as u128) << 96) | ((g.data2 as u128) << 80) | ((g.data3 as u128) << 64) | u64::from_be_bytes(g.data4) as u128
+}
+
+fn pwstr(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: WFP strings are NUL-terminated.
+    let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+fn blob_str(b: *const FWP_BYTE_BLOB) -> String {
+    if b.is_null() {
+        return "<null>".into();
+    }
+    // SAFETY: an app-id blob is `size` bytes of UTF-16 (incl. NUL).
+    let b = unsafe { &*b };
+    let w = unsafe { std::slice::from_raw_parts(b.data as *const u16, b.size as usize / 2) };
+    String::from_utf16_lossy(w).trim_end_matches('\0').to_string()
+}
+
+/// The app id WFP computes for `path` (a lowercase NT device path).
+pub fn app_id_of(path: &std::path::Path) -> io::Result<String> {
+    let mut st = Storage::default();
+    ffi_cond(&mut st, &Cond::App(path.to_path_buf()))?;
+    Ok(blob_str(st.apps[0]))
+}
+
+/// NT path of this process's image, i.e. what the kernel reports as its ALE app id.
+fn own_native_image() -> io::Result<String> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, QueryFullProcessImageNameW};
+    let mut buf = vec![0u16; 4096];
+    let mut n = buf.len() as u32;
+    // SAFETY: buf holds n u16s; flag 1 = PROCESS_NAME_NATIVE.
+    if unsafe { QueryFullProcessImageNameW(GetCurrentProcess(), 1, buf.as_mut_ptr(), &mut n) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+fn describe_filter(f: &FWPM_FILTER0) -> String {
+    let action = match f.action.r#type {
+        FWP_ACTION_PERMIT => "PERMIT".to_string(),
+        FWP_ACTION_BLOCK => "BLOCK".to_string(),
+        a => format!("action 0x{a:x}"),
+    };
+    // SAFETY: FWP_UINT8 weights carry a u8; the effective weight is a pointer to a u64.
+    let cfg = if f.weight.r#type == FWP_UINT8 {
+        format!("uint8 {}", unsafe { f.weight.Anonymous.uint8 })
+    } else {
+        format!("type {}", f.weight.r#type)
+    };
+    let eff = if f.effectiveWeight.r#type == FWP_UINT64 && !unsafe { f.effectiveWeight.Anonymous.uint64 }.is_null() {
+        format!("0x{:x}", unsafe { *f.effectiveWeight.Anonymous.uint64 })
+    } else {
+        "?".into()
+    };
+    let mut conds = Vec::new();
+    for i in 0..f.numFilterConditions as usize {
+        // SAFETY: filterCondition has numFilterConditions entries.
+        let c = unsafe { &*f.filterCondition.add(i) };
+        let k = c.fieldKey;
+        let field = if gid(&k) == gid(&FWPM_CONDITION_ALE_APP_ID) {
+            "app_id"
+        } else if gid(&k) == gid(&FWPM_CONDITION_FLAGS) {
+            "flags"
+        } else if gid(&k) == gid(&FWPM_CONDITION_IP_LOCAL_INTERFACE) {
+            "local_if"
+        } else if gid(&k) == gid(&FWPM_CONDITION_IP_PROTOCOL) {
+            "proto"
+        } else if gid(&k) == gid(&FWPM_CONDITION_IP_REMOTE_PORT) {
+            "remote_port"
+        } else if gid(&k) == gid(&FWPM_CONDITION_IP_REMOTE_ADDRESS) {
+            "remote_addr"
+        } else {
+            "other_field"
+        };
+        // SAFETY: the union member is chosen by the type tag.
+        let v = unsafe {
+            let a = &c.conditionValue.Anonymous;
+            match c.conditionValue.r#type {
+                FWP_UINT8 => a.uint8.to_string(),
+                FWP_UINT16 => a.uint16.to_string(),
+                FWP_UINT32 => format!("0x{:x}", a.uint32),
+                FWP_UINT64 => format!("0x{:x}", *a.uint64),
+                FWP_BYTE_BLOB_TYPE => blob_str(a.byteBlob),
+                FWP_V4_ADDR_MASK => format!("{:08x}/{:08x}", (*a.v4AddrMask).addr, (*a.v4AddrMask).mask),
+                FWP_V6_ADDR_MASK => format!("{:02x}../{}", (*a.v6AddrMask).addr[0], (*a.v6AddrMask).prefixLength),
+                t => format!("type {t}"),
+            }
+        };
+        conds.push(format!("{field} match={} {v}", c.matchType));
+    }
+    format!(
+        "{action} '{}' weight={cfg} effective={eff} flags=0x{:x} conds=[{}]",
+        pwstr(f.displayData.name),
+        f.flags,
+        conds.join("; ")
+    )
+}
+
+fn describe_impl(e: &Engine) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    // Decisive check for an app permit that "does not match": the kernel's id for this process
+    // versus what FwpmGetAppIdFromFileName0 yields for current_exe.
+    match (own_native_image(), std::env::current_exe().map(|p| app_id_of(&p))) {
+        (Ok(native), Ok(Ok(id))) => out.push(format!(
+            "self: native image '{native}', WFP app id for current_exe '{id}' -> {}",
+            if native.eq_ignore_ascii_case(&id) { "MATCH" } else { "MISMATCH" }
+        )),
+        (n, i) => out.push(format!("self: native image {n:?}, app id {i:?}")),
+    }
+    for layer in Layer::ALL {
+        let mut n = 0;
+        for_each_filter(e, layer, true, |f| {
+            n += 1;
+            out.push(format!("[{layer:?}] #{} {}", f.filterId, describe_filter(f)));
+        })?;
+        if n == 0 {
+            out.push(format!("[{layer:?}] (no xsecure filters)"));
+        }
+    }
+    // Foreign sublayers that arbitrate at or before ours, and their BLOCK filters on connect-v4.
+    let mut heavy: Vec<(GUID, String, u16)> = Vec::new();
+    let mut eh: HANDLE = null_mut();
+    // SAFETY: a null template enumerates every sublayer.
+    check("FwpmSubLayerCreateEnumHandle0", unsafe { FwpmSubLayerCreateEnumHandle0(e.0, null(), &mut eh) })?;
+    let mut entries: *mut *mut FWPM_SUBLAYER0 = null_mut();
+    let mut n = 0u32;
+    // SAFETY: eh is live; entries is freed below.
+    let rc = unsafe { FwpmSubLayerEnum0(e.0, eh, 1000, &mut entries, &mut n) };
+    if rc == 0 {
+        for i in 0..n as usize {
+            // SAFETY: entries has n valid pointers.
+            let s = unsafe { &**entries.add(i) };
+            if gid(&s.subLayerKey) != gid(&SUBLAYER_KEY) && s.weight >= SUBLAYER_WEIGHT {
+                heavy.push((s.subLayerKey, pwstr(s.displayData.name), s.weight));
+            }
+        }
+        // SAFETY: entries was allocated by WFP.
+        unsafe { FwpmFreeMemory0(&mut entries as *mut _ as *mut *mut c_void) };
+    }
+    // SAFETY: eh came from CreateEnumHandle0.
+    unsafe { FwpmSubLayerDestroyEnumHandle0(e.0, eh) };
+    check("FwpmSubLayerEnum0", rc)?;
+    for (_, name, w) in &heavy {
+        out.push(format!("foreign sublayer weight=0x{w:x} (>= ours) '{name}'"));
+    }
+    let mut shown = 0;
+    for_each_filter(e, Layer::ConnectV4, false, |f| {
+        if gid(&f.subLayerKey) != gid(&SUBLAYER_KEY)
+            && f.action.r#type == FWP_ACTION_BLOCK
+            && heavy.iter().any(|(k, _, _)| gid(k) == gid(&f.subLayerKey))
+            && shown < 30
+        {
+            shown += 1;
+            out.push(format!("foreign BLOCK in higher sublayer [ConnectV4] #{} {}", f.filterId, describe_filter(f)));
+        }
+    })?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dos_path_strips_verbatim_prefix() {
+        let p = dos_path(std::path::Path::new(r"\\?\C:\Windows\System32\cmd.exe"));
+        assert_eq!(p.to_str().unwrap().to_ascii_lowercase(), r"c:\windows\system32\cmd.exe");
+    }
 
     #[test]
     fn permits_outweigh_block_and_base_rules_always_present() {

@@ -48,6 +48,9 @@ impl Default for RuleSetUrls {
     }
 }
 
+/// Fixed name of the TUN adapter; the service finds its LUID by this alias.
+pub const TUN_NAME: &str = "xsecure-tun";
+
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
     pub mode: ConnectMode,
@@ -63,6 +66,10 @@ pub struct BuildOptions {
     /// `None` uses sing-box's system resolver (`local` DNS server type).
     pub local_dns: Option<String>,
     pub rule_set_base_url: RuleSetUrls,
+    /// Give the TUN an IPv6 address too. Turn off when the adapter refuses one (other VPN clients).
+    pub tun_ipv6: bool,
+    /// TUN interface name; `None` uses [`TUN_NAME`].
+    pub tun_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,11 +237,17 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
 
     // Inbound.
     let inbound = match opts.mode {
-        ConnectMode::Tun => json!({
-            "type": "tun", "tag": "tun-in",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-            "auto_route": true, "strict_route": true, "stack": "mixed",
-        }),
+        ConnectMode::Tun => {
+            let mut address = vec!["172.19.0.1/30"];
+            if opts.tun_ipv6 {
+                address.push("fdfe:dcba:9876::1/126");
+            }
+            json!({
+                "type": "tun", "tag": "tun-in", "interface_name": opts.tun_name.as_deref().unwrap_or(TUN_NAME),
+                "address": address,
+                "auto_route": true, "strict_route": true, "stack": "mixed",
+            })
+        }
         ConnectMode::SystemProxy => {
             json!({"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": opts.mixed_port})
         }
@@ -358,6 +371,10 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
     });
     if !dns_rules.is_empty() {
         dns["rules"] = json!(dns_rules);
+    }
+    // Without a v6 TUN address, AAAA answers lead apps to unreachable v6 routes and they hang.
+    if matches!(opts.mode, ConnectMode::Tun) && !opts.tun_ipv6 {
+        dns["strategy"] = json!("ipv4_only");
     }
 
     let mut cfg = json!({

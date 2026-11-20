@@ -37,7 +37,7 @@ fn tun_adapter_exists() -> bool {
             "-NoProfile",
             "-Command",
             "@(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | \
-             Where-Object { $_.InterfaceDescription -like '*sing-tun*' -or $_.Name -like '*sing-tun*' }).Count",
+             Where-Object { $_.Name -eq 'xsecure-tun' }).Count",
         ])
         .output()
         .expect("run powershell");
@@ -92,8 +92,11 @@ fn tun_traffic_flows_and_adapter_cleans_up() {
 
     let sup = Supervisor::start(&profile, &split, ConnectMode::Tun, &engine, &run).expect("start tun");
     assert_eq!(sup.state(), EngineState::Running);
-    assert!(tun_adapter_exists(), "no sing-tun adapter while running");
+    assert!(tun_adapter_exists(), "no xsecure-tun adapter while running");
+    eprintln!("TUN IPv6 mode used: {}", if sup.tun_ipv6() { "dual-stack" } else { "IPv4-only (IPv6 retry)" });
 
+    let addrs: Vec<_> = ("www.msftconnecttest.com", 80).to_socket_addrs().map(|it| it.collect()).unwrap_or_default();
+    eprintln!("www.msftconnecttest.com resolves to: {addrs:?}");
     let resp = http_get("www.msftconnecttest.com", "/connecttest.txt");
     sup.stop();
     let gone = wait_until(5, || !tun_adapter_exists());

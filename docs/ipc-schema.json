@@ -1,0 +1,751 @@
+{
+  "envelope": {
+    "event": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "data": true,
+        "event": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "data"
+      ],
+      "title": "Event",
+      "type": "object"
+    },
+    "request": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Request",
+      "type": "object"
+    },
+    "response": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "result": true
+      },
+      "required": [
+        "id"
+      ],
+      "title": "Response",
+      "type": "object"
+    }
+  },
+  "events": {
+    "state": {
+      "$defs": {
+        "State": {
+          "oneOf": [
+            {
+              "enum": [
+                "stopped",
+                "starting",
+                "running",
+                "failed"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "reconnecting",
+              "description": "The engine exited unexpectedly and is being restarted (attempt in `detail`).",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Result of `status` and data of the `state` event.",
+      "properties": {
+        "delay_ms": {
+          "description": "Round-trip through the proxy in ms (clash_api delay test); only in `status` while running.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        }
+      },
+      "required": [
+        "state",
+        "detail"
+      ],
+      "title": "Status",
+      "type": "object"
+    },
+    "traffic": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Data of the `traffic` event, pushed about once a second while running.",
+      "properties": {
+        "down_bps": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "down_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "up_bps": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "up_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "up_bps",
+        "down_bps",
+        "up_total",
+        "down_total"
+      ],
+      "title": "Traffic",
+      "type": "object"
+    }
+  },
+  "methods": {
+    "connect": {
+      "params": {
+        "$defs": {
+          "Mode": {
+            "enum": [
+              "tun",
+              "system_proxy"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "mode": {
+            "$ref": "#/$defs/Mode"
+          },
+          "profile_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile_id",
+          "mode"
+        ],
+        "title": "ConnectParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "disconnect": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "hello": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "protocol_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "protocol_version"
+        ],
+        "title": "HelloParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "protocol_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol_version",
+          "service_version"
+        ],
+        "title": "HelloResult",
+        "type": "object"
+      }
+    },
+    "profiles.import": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "ImportParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "added": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "added",
+          "errors"
+        ],
+        "title": "ImportResult",
+        "type": "object"
+      }
+    },
+    "profiles.list": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "ProfileSummary": {
+            "description": "What any interactive user may see about a profile. Never credentials, keys or uuids.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "protocol": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "server",
+              "port",
+              "protocol"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/ProfileSummary"
+        },
+        "title": "Array_of_ProfileSummary",
+        "type": "array"
+      }
+    },
+    "profiles.ping": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `profiles.ping`: at most 200 ids.",
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "title": "PingParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "PingEntry": {
+            "description": "TCP connect time to the profile's server:port, or an error.",
+            "properties": {
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "ms": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/PingEntry"
+        },
+        "title": "Array_of_PingEntry",
+        "type": "array"
+      }
+    },
+    "profiles.remove": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "routing.list": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "RoutingProfile": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "split": true
+            },
+            "required": [
+              "id",
+              "name",
+              "split"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `routing.list` and params of `routing.set`.",
+        "properties": {
+          "active": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "routing": {
+            "items": {
+              "$ref": "#/$defs/RoutingProfile"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "routing"
+        ],
+        "title": "RoutingSet",
+        "type": "object"
+      }
+    },
+    "routing.set": {
+      "params": {
+        "$defs": {
+          "RoutingProfile": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "split": true
+            },
+            "required": [
+              "id",
+              "name",
+              "split"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `routing.list` and params of `routing.set`.",
+        "properties": {
+          "active": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "routing": {
+            "items": {
+              "$ref": "#/$defs/RoutingProfile"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "routing"
+        ],
+        "title": "RoutingSet",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "settings.get": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `settings.get`, params of `settings.set`.",
+        "properties": {
+          "kill_switch": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kill_switch"
+        ],
+        "title": "Settings",
+        "type": "object"
+      }
+    },
+    "settings.set": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `settings.get`, params of `settings.set`.",
+        "properties": {
+          "kill_switch": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kill_switch"
+        ],
+        "title": "Settings",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "status": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "State": {
+            "oneOf": [
+              {
+                "enum": [
+                  "stopped",
+                  "starting",
+                  "running",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "reconnecting",
+                "description": "The engine exited unexpectedly and is being restarted (attempt in `detail`).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `status` and data of the `state` event.",
+        "properties": {
+          "delay_ms": {
+            "description": "Round-trip through the proxy in ms (clash_api delay test); only in `status` while running.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/State"
+          }
+        },
+        "required": [
+          "state",
+          "detail"
+        ],
+        "title": "Status",
+        "type": "object"
+      }
+    },
+    "subscriptions.add": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `subscriptions.add`. `url` must be https, at most 2048 chars; `name` at most 64.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url"
+        ],
+        "title": "SubscriptionAddParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
+      }
+    },
+    "subscriptions.list": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "SubscriptionSummary": {
+            "description": "Subscription as shown to clients. The URL is a credential: only its host is ever returned.",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "last_error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "last_updated_unix": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "profile_count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "host",
+              "profile_count"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/SubscriptionSummary"
+        },
+        "title": "Array_of_SubscriptionSummary",
+        "type": "array"
+      }
+    },
+    "subscriptions.refresh": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `subscriptions.refresh`: one subscription, or all when `id` is absent.",
+        "properties": {
+          "id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "SubscriptionRefreshParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "RefreshItem": {
+            "properties": {
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "profiles": {
+                "description": "Profiles now held for this subscription (unchanged on error).",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "profiles"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/RefreshItem"
+        },
+        "title": "Array_of_RefreshItem",
+        "type": "array"
+      }
+    },
+    "subscriptions.remove": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    }
+  },
+  "protocol_version": 1
+}

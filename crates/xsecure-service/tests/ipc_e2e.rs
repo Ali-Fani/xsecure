@@ -20,11 +20,19 @@ fn start(pipe: &str) -> std::io::Result<Server> {
     start_with(pipe, true)
 }
 
+fn engine_dir() -> PathBuf {
+    std::env::var_os("XSECURE_ENGINE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"G:\projects\xsecure\engines\bin"))
+}
+
 fn start_with(pipe: &str, dev_owner_access: bool) -> std::io::Result<Server> {
     Server::new(
         Store::open(tmp("state")).unwrap(),
-        Config { pipe_name: pipe.to_string(), dev_owner_access, engine_dir: PathBuf::from(r"G:\projects\xsecure\engines\bin") },
+        Config { pipe_name: pipe.to_string(), dev_owner_access, engine_dir: engine_dir() },
     )
+}
+
+fn start_in(pipe: &str, state: PathBuf, engine_dir: PathBuf) -> std::io::Result<Server> {
+    Server::new(Store::open(state).unwrap(), Config { pipe_name: pipe.to_string(), dev_owner_access: true, engine_dir })
 }
 
 struct Conn {
@@ -188,4 +196,304 @@ fn normal_user_cannot_add_pipe_instances() {
         return;
     }
     assert_eq!(unsafe { GetLastError() }, 5, "expected ERROR_ACCESS_DENIED");
+}
+
+// ---- subscriptions, settings, ping, traffic, reconnecting -------------------------------------
+
+fn e2e_enabled() -> bool {
+    std::env::var("XSECURE_E2E").as_deref() == Ok("1")
+}
+
+/// A hung test must fail, not block CI forever.
+fn watchdog(secs: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        eprintln!("watchdog: test exceeded {secs}s");
+        std::process::exit(3);
+    });
+}
+
+fn clash_secret(state: &std::path::Path) -> String {
+    let cfg: Value = serde_json::from_slice(&std::fs::read(state.join("run").join("config.json")).unwrap()).unwrap();
+    cfg["experimental"]["clash_api"]["secret"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn subscriptions_settings_ping() {
+    if !e2e_enabled() {
+        return;
+    }
+    watchdog(120);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start(&pipe).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    // Validation.
+    let good = "https://sub.example.com/PATH-SECRET/x?token=TOK-SECRET";
+    for (name, url) in [
+        ("", good.to_string()),
+        (&"n".repeat(65), good.to_string()),
+        ("ok", "http://sub.example.com/x".to_string()),
+        ("ok", "https://127.0.0.1/x".to_string()),
+        ("ok", format!("https://sub.example.com/{}", "a".repeat(2048))),
+    ] {
+        let err = c.call("subscriptions.add", json!({ "name": name, "url": url })).unwrap_err();
+        assert!(!err.contains("TOK-SECRET") && !err.contains(r"\"), "{err}");
+    }
+    assert!(c.call("subscriptions.add", json!({ "name": "x" })).is_err());
+    assert!(c.call("subscriptions.remove", json!({ "id": "../x" })).is_err());
+    assert!(c.call("subscriptions.refresh", json!({ "id": "a b" })).is_err());
+    assert_eq!(c.call("subscriptions.remove", json!({ "id": "nope" })).unwrap_err(), "unknown subscription");
+
+    // add / list: only the host comes back.
+    let id = c.call("subscriptions.add", json!({ "name": "main", "url": good })).unwrap()["id"].as_str().unwrap().to_string();
+    let raw = c.call_raw("subscriptions.list", json!({}));
+    assert!(raw.contains("sub.example.com"), "{raw}");
+    for secret in ["PATH-SECRET", "TOK-SECRET", "https://", "token"] {
+        assert!(!raw.contains(secret), "{secret} leaked: {raw}");
+    }
+
+    // A manual profile must survive a failed refresh.
+    c.call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#manual" })).unwrap();
+    let before = c.call("profiles.list", json!({})).unwrap().as_array().unwrap().len();
+
+    // Refresh against a real host that is not a subscription (needs internet; a network error also counts as an error).
+    let ex = c.call("subscriptions.add", json!({ "name": "example", "url": "https://example.com/" })).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = c.call("subscriptions.refresh", json!({ "id": ex })).unwrap();
+    assert_eq!(r[0]["profiles"], 0);
+    assert!(r[0]["error"].is_string(), "{r}");
+    let list = c.call("subscriptions.list", json!({})).unwrap();
+    let e = list.as_array().unwrap().iter().find(|s| s["id"] == ex.as_str()).unwrap();
+    assert!(e["last_error"].is_string() && e["last_updated_unix"].is_null(), "{e}");
+    assert_eq!(c.call("profiles.list", json!({})).unwrap().as_array().unwrap().len(), before);
+    // Refresh-all runs the same path and never fails the call.
+    assert_eq!(c.call("subscriptions.refresh", json!({})).unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(c.call("subscriptions.refresh", json!({ "id": "unknownid" })).unwrap_err(), "unknown subscription");
+
+    c.call("subscriptions.remove", json!({ "id": id })).unwrap();
+    c.call("subscriptions.remove", json!({ "id": ex })).unwrap();
+    assert!(c.call("subscriptions.list", json!({})).unwrap().as_array().unwrap().is_empty());
+
+    // settings (kill switch is only persisted here: nothing is connected, no filters touched)
+    assert_eq!(c.call("settings.get", json!({})).unwrap()["kill_switch"], false);
+    c.call("settings.set", json!({ "kill_switch": true })).unwrap();
+    assert_eq!(c.call("settings.get", json!({})).unwrap()["kill_switch"], true);
+    c.call("settings.set", json!({ "kill_switch": false })).unwrap();
+    assert_eq!(c.call("settings.get", json!({})).unwrap()["kill_switch"], false);
+    assert!(c.call("settings.set", json!({ "kill_switch": "yes" })).is_err());
+
+    // ping: 127.0.0.1:9 refuses; unknown ids report an error; bad ids and too many are rejected.
+    let pid = c.call("profiles.list", json!({})).unwrap()[0]["id"].as_str().unwrap().to_string();
+    let t0 = std::time::Instant::now();
+    let r = c.call("profiles.ping", json!({ "ids": [pid, "unknownid"] })).unwrap();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "ping too slow");
+    assert!(r[0]["ms"].is_null() && r[0]["error"].is_string(), "{r}");
+    assert_eq!(r[1]["error"], "unknown profile");
+    assert!(c.call("profiles.ping", json!({ "ids": ["a/b"] })).is_err());
+    assert!(c.call("profiles.ping", json!({ "ids": vec!["a"; 201] })).is_err());
+    assert_eq!(c.call("profiles.ping", json!({ "ids": [] })).unwrap().as_array().unwrap().len(), 0);
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+impl Conn {
+    /// First event at or after index `from` matching `pred`, reading more lines if needed.
+    fn wait_event(&mut self, from: usize, pred: impl Fn(&Value) -> bool) -> Value {
+        let mut i = from;
+        loop {
+            while i < self.events.len() {
+                if pred(&self.events[i]) {
+                    return self.events[i].clone();
+                }
+                i += 1;
+            }
+            let line = self.next_line().expect("connection closed before event");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("event").is_some() {
+                self.events.push(v);
+            }
+        }
+    }
+}
+
+#[test]
+fn traffic_status_and_reconnecting() {
+    if !e2e_enabled() {
+        return;
+    }
+    watchdog(90);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("state");
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+    let mut c = Conn::open(&pipe);
+    c.hello();
+    let id = c.call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#t" })).unwrap()["added"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.call("connect", json!({ "profile_id": id, "mode": "system_proxy" })).unwrap();
+
+    // Traffic event within 3 s of running.
+    let from = c.events.len();
+    let t0 = std::time::Instant::now();
+    let ev = c.wait_event(from, |e| e["event"] == "traffic");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(3), "traffic event took {:?}", t0.elapsed());
+    for k in ["up_bps", "down_bps", "up_total", "down_total"] {
+        assert!(ev["data"][k].is_u64(), "{ev}");
+    }
+
+    // status: never carries the clash secret; delay_ms is absent or a number (the dead server gives no delay).
+    let secret = clash_secret(&state);
+    let raw = c.call_raw("status", json!({}));
+    assert!(!raw.contains(&secret), "clash secret leaked: {raw}");
+    assert!(raw.contains(r#""state":"running""#), "{raw}");
+    assert!(c.events.iter().all(|e| !e.to_string().contains(&secret)));
+
+    // Kill the engine: `reconnecting` (attempt in detail), then running again.
+    let from = c.events.len();
+    let dir = state.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe'\" | Where-Object {{ $_.CommandLine -like '*{dir}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+    );
+    assert!(std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status().unwrap().success());
+    let ev = c.wait_event(from, |e| e["event"] == "state" && e["data"]["state"] == "reconnecting");
+    assert!(ev["data"]["detail"].as_str().unwrap().contains("attempt 1"), "{ev}");
+    c.wait_event(from, |e| e["event"] == "state" && e["data"]["state"] == "running");
+
+    c.call("disconnect", json!({})).unwrap();
+    handle.stop();
+    t.join().unwrap();
+}
+
+// ---- kill switch wiring (needs Administrator, CUTS THE NETWORK while active) -----------------
+
+fn elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut tok: HANDLE = std::ptr::null_mut();
+    let mut el = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    // SAFETY: plain queries on the current process token.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let ok = GetTokenInformation(tok, TokenElevation, &mut el as *mut _ as *mut _, size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        CloseHandle(tok);
+        ok != 0 && el.TokenIsElevated != 0
+    }
+}
+
+struct KsGuard;
+impl Drop for KsGuard {
+    fn drop(&mut self) {
+        let _ = xsecure_service::killswitch::KillSwitch::disable();
+    }
+}
+
+fn reach(addr: &str) -> bool {
+    let a: std::net::SocketAddr = addr.parse().unwrap();
+    std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok()
+}
+
+#[test]
+fn killswitch_wiring() {
+    use xsecure_service::killswitch::KillSwitch;
+    if !e2e_enabled() {
+        println!("SKIPPED (XSECURE_E2E!=1)");
+        return;
+    }
+    if !elevated() {
+        println!("SKIPPED-NOT-ELEVATED");
+        return;
+    }
+    let _g = KsGuard;
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let _ = KillSwitch::disable();
+    });
+    // The 20 s watchdog above only lifts the block; also fail a hung test.
+    watchdog(60);
+    KillSwitch::cleanup_stale().unwrap();
+    assert!(reach("1.1.1.1:443"), "baseline: internet must work");
+
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start_in(&pipe, tmp("state"), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+    let mut c = Conn::open(&pipe);
+    c.hello();
+    let id = c.call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#t" })).unwrap()["added"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.call("settings.set", json!({ "kill_switch": true })).unwrap();
+    assert!(!KillSwitch::is_enabled(), "setting alone must not block anything while disconnected");
+
+    // System-proxy mode: engine-only rules are up once connected; the direct path is blocked.
+    c.call("connect", json!({ "profile_id": id, "mode": "system_proxy" })).unwrap();
+    assert!(KillSwitch::is_enabled());
+    assert!(!reach("1.1.1.1:443"), "blocked while the kill switch is on");
+    c.call("disconnect", json!({})).unwrap();
+    assert!(!KillSwitch::is_enabled());
+    assert!(reach("1.1.1.1:443"));
+
+    // TUN mode with an "everything direct" routing profile: the tunnel LUID is allowed, so traffic flows.
+    let split = serde_json::to_value(xsecure_core::SplitTunnel {
+        mode: xsecure_core::SplitMode::Include,
+        apps: vec![],
+        ips: vec![],
+        domains: vec![],
+        geoip: vec![],
+        geosite: vec![],
+    })
+    .unwrap();
+    c.call("routing.set", json!({ "routing": [{ "id": "all-direct", "name": "d", "split": split }], "active": "all-direct" })).unwrap();
+    c.call("connect", json!({ "profile_id": id, "mode": "tun" })).unwrap();
+    let detail = c.call("status", json!({})).unwrap()["detail"].as_str().unwrap().to_string();
+    println!("TUN status detail: {detail:?}");
+    assert!(detail.is_empty() || detail.starts_with("IPv6 unavailable"), "tunnel adapter must be found: {detail}");
+    assert!(xsecure_service::netif::tun_luid().is_some());
+    assert!(reach("1.1.1.1:443"), "traffic through the TUN must pass the kill switch");
+    c.call("disconnect", json!({})).unwrap();
+    assert!(!KillSwitch::is_enabled());
+
+    // Failed engine start (tampered exe dir): the kill switch stays on and the detail says so.
+    let bad = tmp("tamper");
+    let mut exe = std::fs::read(engine_dir().join("sing-box.exe")).unwrap();
+    exe[1000] ^= 1;
+    std::fs::write(bad.join("sing-box.exe"), exe).unwrap();
+    let pipe2 = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state2 = tmp("state2");
+    {
+        let mut st = Store::open(state2.clone()).unwrap();
+        let ids = st.add_from_links("trojan://pw@127.0.0.1:9?sni=example.com#t").unwrap().0;
+        st.set_kill_switch(true).unwrap();
+        drop(st);
+        let server2 = start_in(&pipe2, state2, bad).unwrap();
+        let h2 = server2.handle();
+        let t2 = std::thread::spawn(move || server2.run().unwrap());
+        let mut c2 = Conn::open(&pipe2);
+        c2.hello();
+        let err = c2.call("connect", json!({ "profile_id": ids[0], "mode": "system_proxy" })).unwrap_err();
+        assert!(err.contains("kill switch"), "{err}");
+        assert!(KillSwitch::is_enabled(), "fail-closed: filters stay after a failed start");
+        c2.call("disconnect", json!({})).unwrap();
+        assert!(!KillSwitch::is_enabled());
+        h2.stop();
+        t2.join().unwrap();
+    }
+
+    handle.stop();
+    t.join().unwrap();
 }
