@@ -10,7 +10,8 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -65,6 +66,8 @@ impl EnginePins {
 pub enum EngineState {
     Starting,
     Running,
+    /// Engine exited unexpectedly; waiting out the backoff before restart number `attempt` (1-based).
+    Restarting { attempt: u32 },
     Stopped,
     Failed(String),
 }
@@ -72,6 +75,7 @@ pub enum EngineState {
 struct Job(HANDLE);
 // SAFETY: a job handle is just a kernel object reference, usable from any thread.
 unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
 impl Drop for Job {
     fn drop(&mut self) {
         // Closing kills any process still in the job (KILL_ON_JOB_CLOSE).
@@ -104,11 +108,62 @@ fn new_job() -> Result<Job, String> {
 
 type Shared<T> = Arc<Mutex<T>>;
 
+/// State plus a condvar so `stop()` can cut a backoff wait short.
+struct StateCell {
+    state: Mutex<EngineState>,
+    cv: Condvar,
+}
+
 pub struct Supervisor {
     child: Shared<Child>,
-    state: Shared<EngineState>,
-    pid: u32,
-    _job: Job,
+    cell: Arc<StateCell>,
+    pid: Arc<AtomicU32>,
+    _job: Arc<Job>,
+}
+
+const MAX_RESTARTS: u32 = 5;
+const HEALTHY_RESET: Duration = Duration::from_secs(60);
+
+/// 1s, 2s, 4s, 8s, 16s, capped at 30s.
+fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << (attempt - 1).min(5)).min(30))
+}
+
+/// Spawns sing-box suspended, puts it in the job, resumes it and starts the log pumps.
+fn spawn_engine(exe: &Path, run_dir: &Path, job: &Job, lines: &Shared<VecDeque<String>>) -> Result<Child, String> {
+    let mut child = Command::new(exe)
+        .args(["run", "-c"])
+        .arg(run_dir.join("config.json"))
+        .arg("-D")
+        .arg(run_dir)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn sing-box: {e}"))?;
+    // The child is born suspended, so it runs no code until it is in the kill-on-close job:
+    // a service crash can never orphan a running engine.
+    let raw = child.as_raw_handle() as HANDLE;
+    // SAFETY: both handles are valid for the lifetime of this call; NtResumeProcess lowers
+    // the suspend count of the child's (only) initial thread.
+    let err = unsafe {
+        if AssignProcessToJobObject(job.0, raw) == 0 {
+            Some(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()))
+        } else if NtResumeProcess(raw) < 0 {
+            Some("NtResumeProcess failed".to_string())
+        } else {
+            None
+        }
+    };
+    if let Some(e) = err {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    pump(child.stdout.take().unwrap(), lines.clone());
+    pump(child.stderr.take().unwrap(), lines.clone());
+    Ok(child)
 }
 
 fn free_port() -> Result<u16, String> {
@@ -190,76 +245,33 @@ impl Supervisor {
         std::fs::write(run_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
 
-        let mut child = Command::new(&exe)
-            .args(["run", "-c"])
-            .arg(run_dir.join("config.json"))
-            .arg("-D")
-            .arg(run_dir)
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn sing-box: {e}"))?;
-        // The child is born suspended, so it runs no code until it is in the kill-on-close job:
-        // a service crash can never orphan a running engine.
-        let job = new_job().inspect_err(|_| {
-            let _ = child.kill();
-        })?;
-        let raw = child.as_raw_handle() as HANDLE;
-        // SAFETY: both handles are valid for the lifetime of this call; NtResumeProcess lowers
-        // the suspend count of the child's (only) initial thread.
-        let err = unsafe {
-            if AssignProcessToJobObject(job.0, raw) == 0 {
-                Some(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()))
-            } else if NtResumeProcess(raw) < 0 {
-                Some("NtResumeProcess failed".to_string())
-            } else {
-                None
-            }
-        };
-        if let Some(e) = err {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-
+        let job = Arc::new(new_job()?);
         let lines = Arc::new(Mutex::new(VecDeque::new()));
-        pump(child.stdout.take().unwrap(), lines.clone());
-        pump(child.stderr.take().unwrap(), lines.clone());
-
-        let pid = child.id();
+        let child = spawn_engine(&exe, run_dir, &job, &lines)?;
+        let pid = Arc::new(AtomicU32::new(child.id()));
         let child = Arc::new(Mutex::new(child));
-        let state = Arc::new(Mutex::new(EngineState::Starting));
-        {
-            // Watcher: an exit we did not ask for becomes Failed.
-            // shortcut: no auto-restart yet; backoff restart comes with the IPC layer.
-            let (child, state, lines) = (child.clone(), state.clone(), lines.clone());
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(200));
-                    let exited = child.lock().unwrap().try_wait();
-                    let mut st = state.lock().unwrap();
-                    if *st == EngineState::Stopped {
-                        return;
-                    }
-                    if let Ok(Some(code)) = exited {
-                        std::thread::sleep(Duration::from_millis(100)); // let pumps drain
-                        *st = EngineState::Failed(format!("sing-box exited ({code}):\n{}", lines_text(&lines)));
-                        return;
-                    }
-                }
-            });
-        }
+        let cell = Arc::new(StateCell { state: Mutex::new(EngineState::Starting), cv: Condvar::new() });
+        let w = Watcher {
+            child: child.clone(),
+            cell: cell.clone(),
+            pid: pid.clone(),
+            job: job.clone(),
+            lines: lines.clone(),
+            exe,
+            run_dir: run_dir.to_path_buf(),
+            port: clash_port,
+            secret: secret.clone(),
+        };
+        std::thread::spawn(move || w.run());
 
-        let sup = Self { child, state, pid, _job: job };
+        let sup = Self { child, cell, pid, _job: job };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let EngineState::Failed(msg) = sup.state() {
                 return Err(msg);
             }
             if health_ok(clash_port, &secret) {
-                let mut st = sup.state.lock().unwrap();
+                let mut st = sup.cell.state.lock().unwrap();
                 if *st == EngineState::Starting {
                     *st = EngineState::Running;
                 }
@@ -276,19 +288,129 @@ impl Supervisor {
     }
 
     pub fn state(&self) -> EngineState {
-        self.state.lock().unwrap().clone()
+        self.cell.state.lock().unwrap().clone()
     }
 
+    /// Pid of the current engine process; changes after an automatic restart.
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.pid.load(Ordering::SeqCst)
     }
 
-    /// Kill and wait. Idempotent.
+    /// Kill and wait; cancels a pending restart. Idempotent.
     pub fn stop(&self) {
         let mut child = self.child.lock().unwrap();
-        *self.state.lock().unwrap() = EngineState::Stopped;
+        *self.cell.state.lock().unwrap() = EngineState::Stopped;
+        self.cell.cv.notify_all();
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// Watches the engine and restarts it with backoff after an unexpected exit.
+struct Watcher {
+    child: Shared<Child>,
+    cell: Arc<StateCell>,
+    pid: Arc<AtomicU32>,
+    job: Arc<Job>,
+    lines: Shared<VecDeque<String>>,
+    exe: std::path::PathBuf,
+    run_dir: std::path::PathBuf,
+    port: u16,
+    secret: String,
+}
+
+impl Watcher {
+    /// Sets the state unless stop() already won.
+    fn set(&self, st: EngineState) {
+        let mut g = self.cell.state.lock().unwrap();
+        if *g != EngineState::Stopped {
+            *g = st;
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        *self.cell.state.lock().unwrap() == EngineState::Stopped
+    }
+
+    /// Blocks until the current child exits; None when stop() was called.
+    fn wait_exit(&self) -> Option<String> {
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let exited = self.child.lock().unwrap().try_wait();
+            if self.stopped() {
+                return None;
+            }
+            if let Ok(Some(code)) = exited {
+                std::thread::sleep(Duration::from_millis(100)); // let pumps drain
+                return Some(format!("sing-box exited ({code}):\n{}", lines_text(&self.lines)));
+            }
+        }
+    }
+
+    fn run(self) {
+        let mut failures = 0u32;
+        let mut healthy_since = Instant::now();
+        loop {
+            let Some(msg) = self.wait_exit() else { return };
+            if *self.cell.state.lock().unwrap() != EngineState::Running {
+                // Died while starting (or a restart that never got healthy): no further restart.
+                self.set(EngineState::Failed(msg));
+                return;
+            }
+            if healthy_since.elapsed() >= HEALTHY_RESET {
+                failures = 0;
+            }
+            failures += 1;
+            if failures > MAX_RESTARTS {
+                self.set(EngineState::Failed(format!("giving up after {MAX_RESTARTS} restarts; {msg}")));
+                return;
+            }
+            // Backoff; stop() sets Stopped and notifies, which ends the wait at once.
+            let mut g = self.cell.state.lock().unwrap();
+            if *g == EngineState::Stopped {
+                return;
+            }
+            *g = EngineState::Restarting { attempt: failures };
+            let (g, _) = self
+                .cell
+                .cv
+                .wait_timeout_while(g, backoff(failures), |s| matches!(s, EngineState::Restarting { .. }))
+                .unwrap();
+            if *g == EngineState::Stopped {
+                return;
+            }
+            drop(g);
+            match spawn_engine(&self.exe, &self.run_dir, &self.job, &self.lines) {
+                Ok(c) => {
+                    self.pid.store(c.id(), Ordering::SeqCst);
+                    *self.child.lock().unwrap() = c;
+                    self.set(EngineState::Starting);
+                }
+                Err(e) => {
+                    self.set(EngineState::Failed(e));
+                    return;
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.stopped() && Instant::now() < deadline && !health_ok(self.port, &self.secret) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if self.stopped() {
+                let _ = self.child.lock().unwrap().kill(); // spawned after stop() ran
+                return;
+            }
+            if health_ok(self.port, &self.secret) {
+                self.set(EngineState::Running);
+                healthy_since = Instant::now();
+            } else {
+                self.set(EngineState::Failed(format!(
+                    "sing-box restart did not become healthy in 10s:\n{}",
+                    lines_text(&self.lines)
+                )));
+                let _ = self.child.lock().unwrap().kill();
+                return;
+            }
+        }
     }
 }
 
