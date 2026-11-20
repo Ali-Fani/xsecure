@@ -77,7 +77,7 @@ fn tun_traffic_flows_and_adapter_cleans_up() {
     }
     let engine = std::env::var_os("XSECURE_ENGINE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"G:\projects\xsecure\engines\bin"));
+        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\engines\bin")));
     let run = std::env::temp_dir().join(format!("xsecure-tun-e2e-{}", xsecure_service::store::new_id()));
     // Include with no matchers: everything takes the `direct` outbound, through the TUN.
     let split = SplitTunnel {

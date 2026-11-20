@@ -21,7 +21,7 @@ fn start(pipe: &str) -> std::io::Result<Server> {
 }
 
 fn engine_dir() -> PathBuf {
-    std::env::var_os("XSECURE_ENGINE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"G:\projects\xsecure\engines\bin"))
+    std::env::var_os("XSECURE_ENGINE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\engines\bin")))
 }
 
 fn start_with(pipe: &str, dev_owner_access: bool) -> std::io::Result<Server> {
