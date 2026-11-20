@@ -4,6 +4,8 @@
 pub mod ipc_server;
 pub mod store;
 #[cfg(windows)]
+pub mod subscriptions;
+#[cfg(windows)]
 pub mod supervisor;
 #[cfg(windows)]
 mod winsec;
