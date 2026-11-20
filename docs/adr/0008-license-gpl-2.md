@@ -28,7 +28,14 @@ That repo is licensed **GPL-2.0**. Its LICENSE file is GPL v2, and the source he
 ### Dependencies and bundled engines
 
 - **Rust crates:** allowed licenses are MIT, BSD-2/3, ISC, Zlib, Unicode-3.0, MPL-2.0, and dual "MIT OR Apache-2.0" crates (we take MIT). **Apache-2.0-only and GPL-3.0-only crates are not allowed**, because they are incompatible with GPL-2.0. `cargo-deny` enforces this in CI.
-- **.NET packages (WinUI 3 UI):** Windows App SDK, WinUI and CommunityToolkit are MIT, which is fine. NuGet licenses are checked in CI too.
+- **The WinUI 3 UI (`ui/windows`) is licensed MIT, not GPL** (decided 2026-11-20).
+  - **Why:** the UI bundles the Windows App SDK runtime, and that runtime is **not** MIT. It's under the *Microsoft Software License Terms – Windows App SDK*. Those allow redistributing the binplaced files, but require distributors and end users to agree to terms protecting Microsoft. That is an added restriction a GPL-licensed program can't carry.
+  - **Why MIT works:** the UI is a separate program that only talks to the service over the named pipe. It contains no GPL code and no ported Windscribe code, so it's aggregation and can be MIT. License text: `ui/windows/LICENSE`, SPDX `MIT` in every UI file.
+  - **Rules:**
+    - Never copy GPL or ported code into `ui/`.
+    - The installer must show Microsoft's Windows App SDK terms for that component.
+    - Package versions are pinned in the csproj.
+  - **Other packages:** CommunityToolkit.Mvvm is MIT. Microsoft.Windows.SDK.BuildTools is build-time only and not redistributed.
 - **Bundled engines run as separate processes and are not linked:**
   - sing-box (GPL-3.0-or-later), xray (MPL-2.0), tor (BSD-3), psiphon (GPL-3.0, to verify), openvpn (GPL-2.0), openconnect (LGPL-2.1), tunsocks (to verify), wintun (prebuilt, redistributable under its own license)
   - Drivers: ovpn-dco-win (MIT), WindscribeSplitTunnel (GPL-2.0), mullvad-split-tunnel (MPL-2.0 option)

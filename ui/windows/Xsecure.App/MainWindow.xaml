@@ -1,0 +1,12 @@
+<Window x:Class="Xsecure.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="xsecure">
+  <Window.SystemBackdrop>
+    <MicaBackdrop />
+  </Window.SystemBackdrop>
+  <StackPanel Spacing="12" Padding="24" VerticalAlignment="Center" HorizontalAlignment="Center">
+    <TextBlock x:Name="StatusText" Text="..." Style="{ThemeResource SubtitleTextBlockStyle}" />
+    <Button Content="Connect test" Click="OnConnectTest" />
+  </StackPanel>
+</Window>

@@ -2,9 +2,11 @@
 
 A desktop-first proxy/VPN client with proper split tunneling: apps, IPs, domains and geo rules, in both include and exclude modes. It uses a Rust core and service, and a native UI on each platform (WinUI 3 first).
 
-Status: planning. No code yet.
+Status: M1 backend done (Rust core, service, CLI); WinUI app started.
 
-License: [GPL-2.0](LICENSE) (our code is GPL-2.0-or-later; files ported from Windscribe Desktop-App are GPL-2.0-only).
+License:
+- **Rust core and service:** [GPL-2.0](LICENSE). Our code is GPL-2.0-or-later, and files ported from Windscribe Desktop-App are GPL-2.0-only.
+- **WinUI app (`ui/windows`):** [MIT](ui/windows/LICENSE). It's a separate program over IPC, and it's MIT because of the Windows App SDK runtime terms ([ADR 0008](docs/adr/0008-license-gpl-2.md)).
 
 ## Docs
 

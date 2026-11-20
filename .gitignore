@@ -2,3 +2,6 @@
 /engines/bin/
 /.claude/worktrees/
 /elevated-*.txt
+
+ui/windows/**/bin/
+ui/windows/**/obj/
