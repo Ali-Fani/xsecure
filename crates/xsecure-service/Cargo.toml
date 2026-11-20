@@ -1,0 +1,12 @@
+[package]
+name = "xsecure-service"
+version = "0.1.0"
+description = "Privileged xsecure service host"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+xsecure-core = { path = "../xsecure-core" }
+xsecure-ipc = { path = "../xsecure-ipc" }

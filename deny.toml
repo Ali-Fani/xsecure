@@ -1,0 +1,18 @@
+# License policy for cargo-deny. See docs/adr/0008-license-gpl-2.md.
+# Apache-2.0-only and GPL-3.0-only crates are banned: they are incompatible
+# with our GPL-2.0 (dual "MIT OR Apache-2.0" crates are fine, we take MIT).
+[licenses]
+allow = [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+# Our own crates are unpublished and GPL-2.0-or-later, so exempt them.
+[licenses.private]
+ignore = true
