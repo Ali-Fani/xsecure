@@ -8,4 +8,6 @@ pub mod subscriptions;
 #[cfg(windows)]
 pub mod supervisor;
 #[cfg(windows)]
+pub mod killswitch;
+#[cfg(windows)]
 mod winsec;
