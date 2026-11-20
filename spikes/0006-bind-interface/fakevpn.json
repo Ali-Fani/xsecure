@@ -1,0 +1,15 @@
+{
+  "log": { "level": "info", "timestamp": true, "output": "fakevpn.log" },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-fakevpn",
+      "interface_name": "xs-fakevpn",
+      "address": ["172.20.0.1/30"],
+      "auto_route": false,
+      "stack": "gvisor"
+    }
+  ],
+  "outbounds": [{ "type": "direct", "tag": "out" }],
+  "route": { "final": "out", "auto_detect_interface": true }
+}

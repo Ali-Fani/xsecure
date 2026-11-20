@@ -1,0 +1,138 @@
+# Features and engine scope
+
+Legend:
+- **v1:** the first Windows release
+- **v1.x:** after v1, still Windows
+- **Later:** after Linux and macOS ship
+- **No:** not planned
+
+## Engines
+
+Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.md)):
+- **A. Outbound:** sing-box speaks the protocol itself and owns the TUN, DNS and split tunneling.
+- **B. SOCKS sidecar:** a separate engine exposes a local SOCKS port behind sing-box ([ADR 0002](adr/0002-socks-sidecar-engines.md)). Split tunneling works the same as A.
+- **C. Kernel tunnel:** OpenVPN and IKEv2 own their adapter and routing, without sing-box. Split tunneling uses routes plus a reused signed driver: Windscribe's, or Mullvad's as the fallback.
+
+| Engine | Kind | Scope | Used for |
+|---|---|---|---|
+| sing-box (pinned upstream) | Router + outbounds | **v1** | TUN, routing, DNS, most protocols ([ADR 0001](adr/0001-sing-box-primary-engine.md)) |
+| xray-core | SOCKS sidecar | **v1** | XHTTP and other Xray-only VLESS variants, `fragment` |
+| tor.exe + lyrebird (obfs4, Snowflake, Conjure) | SOCKS sidecar | **v1** | Censorship fallback, TCP only |
+| psiphon-tunnel-core | SOCKS sidecar | **v1** | Censorship fallback (check the license) |
+| `xsecure-awg` (our Go helper on amneziawg-go's userspace netstack) | SOCKS sidecar | **v1** | AmneziaWG |
+| openconnect.exe `--script-tun` + tunsocks | SOCKS sidecar | **v1** | AnyConnect, GlobalProtect, Fortinet, Pulse |
+| openvpn.exe 2.6+ (ovpn-dco / Wintun) | Kernel tunnel | **v1** | OpenVPN (.ovpn) |
+| Windows RAS (built in) | Kernel tunnel | **v1** | IKEv2 |
+| Windscribe split-tunnel driver (signed, unmodified) | Driver for kind C | **v1** | App include and exclude for OpenVPN and IKEv2 |
+| Mullvad split-tunnel driver ≥ 1.3 (signed, unmodified) | Driver for kind C | **v1** | Fallback: app exclude only |
+| DNS tunnels (DNSTT and similar) | SOCKS sidecar | Later | |
+
+## Protocols
+
+| Protocol | Engine | Scope |
+|---|---|---|
+| VLESS + TLS / REALITY / Vision | sing-box | v1 |
+| VLESS + XHTTP | xray | v1 |
+| VMess | sing-box | v1 |
+| Trojan | sing-box | v1 |
+| Shadowsocks (incl. 2022) | sing-box | v1 |
+| Hysteria / Hysteria2 | sing-box | v1 |
+| TUIC v5 | sing-box | v1 |
+| WireGuard | sing-box (`endpoints`, userspace) | v1 |
+| SSH | sing-box | v1 |
+| AnyTLS, ShadowTLS | sing-box | v1 |
+| Naive | sing-box, if the pinned version supports it | v1 |
+| SOCKS5 / HTTP upstream proxies | sing-box | v1 |
+| Tor (+ bridges) | tor sidecar | v1 |
+| Psiphon | psiphon sidecar | v1 |
+| AmneziaWG | xsecure-awg sidecar | v1 |
+| OpenConnect (AnyConnect, GlobalProtect, Fortinet, Pulse) | openconnect + tunsocks sidecar | v1 |
+| OpenVPN UDP/TCP | kernel tunnel | v1 |
+| IKEv2 (EAP-MSCHAPv2, certificate) | kernel tunnel | v1 |
+
+Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC, with TLS options (uTLS fingerprint, ALPN, SNI, allowInsecure) and mux.
+
+## Import and profiles
+
+| Feature | Scope |
+|---|---|
+| Share links: `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://` / `hy2://`, `tuic://`, `wireguard://`, `ssh://`, `anytls://`, Amnezia `vpn://` | v1 |
+| Files: `.ovpn`, WireGuard/AmneziaWG `.conf`, Tor bridge lines | v1 |
+| Manual forms: IKEv2, OpenConnect (server, auth type, credentials stored with DPAPI) | v1 |
+| Paste from clipboard (one or many links) | v1 |
+| Subscriptions: base64 link list, auto refresh, custom User-Agent | v1 |
+| Subscriptions in sing-box JSON and Clash YAML formats | v1.x |
+| Raw Xray / sing-box JSON import (parsed or allowlisted, see [ADR 0003](adr/0003-rust-core-privileged-service.md)) | v1.x |
+| QR codes: scan from screen or image file | v1.x |
+| Export a profile as a share link or QR code | v1 |
+| Groups, sorting, search, duplicate detection | v1 |
+
+## Connection
+
+| Feature | Scope |
+|---|---|
+| TUN mode (system-wide), `strict_route` on. Kinds A and B; OpenVPN and IKEv2 use their own adapter | v1 |
+| System proxy mode (HTTP + SOCKS on localhost, no TUN). Kinds A and B only | v1 |
+| Latency test: TCP ping for every protocol; real URL test through the proxy for kinds A and B | v1 |
+| Auto-select the fastest server in a group, with failover (sing-box `urltest`). Kinds A and B | v1 |
+| Kill switch (WFP filters in the service, blocking everything except the active tunnel adapter, the engine binaries and excluded apps, while connected or connecting) | v1 |
+| Boot-time firewall (block until connected) | v1.x |
+| Auto-connect at boot / on untrusted Wi-Fi | v1 / Later |
+| Chained proxies (A → B) | Later |
+| TLS fragment / anti-censorship tweaks | v1.x, Xray `fragment`, for profiles that need it |
+
+## Split tunneling (headline feature, [ADR 0005](adr/0005-split-tunneling-model.md))
+
+| Feature | Scope |
+|---|---|
+| Modes: Off / Include / Exclude | v1 |
+| Match apps (picked from installed or running apps, or browse to an exe) | v1 |
+| Match IP / CIDR (v4 and v6) | v1 |
+| Match domains: exact, suffix, keyword, regex | v1 |
+| GeoIP and GeoSite (remote rule-sets, cached) | v1 |
+| Several routing profiles, switchable from the tray | v1 |
+| Presets (for example "Iran direct", "Bypass LAN", "Only browsers") | v1 |
+| Import and export rules as a file | v1.x |
+| Block list (ads, trackers) | v1.x |
+| Full feature set for kinds A and B (all protocols except OpenVPN and IKEv2) | v1 |
+| OpenVPN and IKEv2: apps (include and exclude through Windscribe's driver; exclude only on the Mullvad fallback), IP/CIDR, GeoIP, exact hostnames. No domain suffix/keyword/regex, no GeoSite ([ADR 0006](adr/0006-interface-tunnels.md)) | v1 |
+| A WFP driver of our own | No, unless both reused drivers fail ([ADR 0007](adr/0007-wfp-driver-deferred.md)) |
+
+## DNS
+
+| Feature | Scope |
+|---|---|
+| Split DNS that follows the routing split (remote DoH for proxied traffic, local DNS for direct traffic). Kinds A and B. OpenVPN/IKEv2 use the VPN's pushed DNS plus WFP DNS-leak filters | v1 |
+| Custom DNS servers (UDP, DoT, DoH, DoQ) | v1 |
+| FakeIP mode | v1.x |
+| DNS resolver scanner | Later |
+
+## App and UX (WinUI 3)
+
+| Feature | Scope |
+|---|---|
+| Tray icon: connect, switch server, switch routing profile, quit | v1 |
+| Light, dark, high contrast and accent colour following the system; Mica backdrop | v1 |
+| Live traffic speed (all kinds) and per-connection list (from `clash_api`, kinds A and B) | v1 |
+| Log viewer (service + engine) with level filter | v1 |
+| Start with Windows (UI minimized to the tray) | v1 |
+| Toast notifications on connect, disconnect and errors | v1 |
+| App update check (signed; engine pins only change through app updates) | v1.x |
+| Localisation: English, Persian (RTL) | v1 |
+| Encrypted profile backup/export (password-protected file) | Later |
+
+## Not planned
+
+- Root-only Android tricks (SNI spoofing and similar)
+- Running engine binaries downloaded at runtime (supply-chain risk; engines only ship inside signed app updates)
+- Our own server infrastructure or accounts: xsecure is a client only
+
+## Decisions to revisit
+
+- v1 scope is now large. Suggested internal milestones, all before the v1 release:
+  - **M1:** sing-box outbounds + split tunneling
+  - **M2:** SOCKS sidecars (xray, tor, psiphon)
+  - **M3:** AmneziaWG and OpenConnect sidecars, OpenVPN and IKEv2 kernel tunnels, and the Windscribe/Mullvad driver backends (after the VM spike in ADR 0006)
+- Installer: MSIX or MSI. This affects service registration and auto-update. The DCO driver and the two split-tunnel kernel services favour MSI.
+- Verify the psiphon-tunnel-core and tunsocks licenses ([ADR 0008](adr/0008-license-gpl-2.md)).
+- License decided: GPL-2.0, so Windscribe code can be ported ([ADR 0008](adr/0008-license-gpl-2.md)). ZedSecure is AGPL-3.0, which is incompatible with GPL-2.0, so **we do not copy ZedSecure code**.
