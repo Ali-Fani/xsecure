@@ -28,7 +28,9 @@ The UIs contain no business logic. They send requests and render state.
 
 ### Security rules (trust boundary = the pipe)
 
-- **Pipe ACL:** SYSTEM, Administrators and interactive users only. No network or anonymous access, and remote pipe clients are rejected.
+- **Pipe ACL:** SYSTEM, Administrators and interactive users only. No network or anonymous access, and remote pipe clients are rejected (`PIPE_REJECT_REMOTE_CLIENTS`). The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` (anti-squatting).
+  - Interactive users get mask `0x12018b`: read and write data, read attributes and EA, write attributes, READ_CONTROL, SYNCHRONIZE. They do **not** get `FILE_APPEND_DATA`, which is also `FILE_CREATE_PIPE_INSTANCE`. Otherwise any user could add instances and impersonate the service.
+  - Clients, including the C# UI, must therefore open the pipe with exactly `FILE_READ_DATA | FILE_WRITE_DATA`, not `GENERIC_READ | GENERIC_WRITE`.
 - **The service never accepts paths, binaries or raw engine config from the client to open, write or execute.** It generates engine config itself from validated profile data.
   - **Exception: app-rule exe paths** (split tunneling) are accepted as **match data only**. They're normalised, must be absolute local paths, and are only ever compared with process image paths. The service never opens, reads or runs them. Icons for the app picker are loaded by the UI, not the service.
   - Raw sing-box/Xray JSON import is parsed into our model, or else stored as a profile but passed through an allowlist. This blocks fields such as `log.output`, `cache_file.path` and `experimental.*`, which would otherwise allow arbitrary file writes as SYSTEM.

@@ -72,6 +72,24 @@ xsecure/
 - **`xsecure-core`, kind C:** golden tests for the route and app-rule plans in every mode.
 - **`xsecure-service`:** an integration test that starts sing-box against a local test server (CI on Windows).
 - **Driver backends:** a Windows VM test run (never on a dev machine with another VPN client) covering Windscribe/Mullvad driver loading, the fallback, and include/exclude with OpenVPN-DCO and IKEv2, with memory integrity (HVCI) on.
+- **Known test gaps (to do before v1, noted 2026-11-20):**
+  - Fuzz/property tests for `links::parse_link` / `parse_many`: subscription text is untrusted, and today we only have a fixed list of about 24 bad inputs.
+  - A Pester test for `scripts/fetch-engines.ps1` (download, skip, wrong-checksum refusal). These were only checked by hand.
+  - The `KernelTunnel` error in `singbox::build_config` is tested only by its message. Test it through `build_config` once OpenVPN/IKEv2 profiles exist.
+  - End-to-end: run each generated config in sing-box and push traffic through it. This comes with the service.
+  - Gaps the generator can't catch yet: invalid `domain_regex` values and unreachable rule-set URLs only fail at sing-box start, so the service must surface them as clear errors.
+  - Subscription input has no size cap in `links`. The service must cap subscription downloads.
+  - `cargo-deny` (ADR 0008 license check) is not installed or wired into CI yet.
+  - Service (added 2026-11-20):
+    - ✅ The `store::secure_dir` lockdown was verified elevated on 2026-11-20: the read-back SDDL was `O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, and the planted-folder wipe test passed. These tests only run fully from an Administrator shell (`cargo test -p xsecure-service --test store -- --nocapture`). Otherwise they print `SKIPPED-NOT-ELEVATED`, so CI needs an elevated runner.
+    - **Destructive step:** `secure_dir` deletes the folder's contents if its previous owner wasn't SYSTEM or Administrators (anti-planting). It is tested, but it should also log loudly to the event log.
+    - **Never exercised:** the real SCM service path (`sc.exe create`, start, stop, shutdown) and Ctrl+C in `--console` mode.
+    - **IPC fuzzing:** not done (ADR 0003 asks for it on the pipe surface).
+    - **Not built yet:** the JSON schema export of the IPC types for the C# client.
+  - Service shortcuts to revisit:
+    - Each connection thread polls `PeekNamedPipe` every 20 ms instead of using overlapped I/O.
+    - The engine hash check isn't atomic with the spawn.
+    - A Stop that arrives during server start-up is ignored.
 - **Manual release checklist:**
   - DNS leak test
   - every split mode × matcher type

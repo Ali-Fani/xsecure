@@ -1,0 +1,211 @@
+{
+  "dns": {
+    "final": "local",
+    "rules": [
+      {
+        "action": "route",
+        "domain": [
+          "tj.example.org"
+        ],
+        "server": "local"
+      },
+      {
+        "action": "route",
+        "process_path": [
+          "C:\\Program Files\\App\\app.exe"
+        ],
+        "server": "remote"
+      },
+      {
+        "action": "route",
+        "process_name": [
+          "other.exe"
+        ],
+        "server": "remote"
+      },
+      {
+        "action": "route",
+        "domain": [
+          "example.com"
+        ],
+        "domain_keyword": [
+          "tracker"
+        ],
+        "domain_regex": [
+          "^ads\\..*\\.com$"
+        ],
+        "domain_suffix": [
+          "example.net"
+        ],
+        "server": "remote"
+      },
+      {
+        "action": "route",
+        "rule_set": [
+          "geosite-category-ads-all",
+          "geosite-ir"
+        ],
+        "server": "remote"
+      }
+    ],
+    "servers": [
+      {
+        "detour": "proxy",
+        "path": "/dns-query",
+        "server": "1.1.1.1",
+        "tag": "remote",
+        "type": "https"
+      },
+      {
+        "server": "192.168.1.1",
+        "tag": "local",
+        "type": "udp"
+      }
+    ]
+  },
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "secret"
+    }
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "info",
+    "output": "C:\\ProgramData\\xsecure\\sing-box.log",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "password": "pw",
+      "server": "tj.example.org",
+      "server_port": 443,
+      "tag": "proxy",
+      "tls": {
+        "alpn": [
+          "h2"
+        ],
+        "enabled": true,
+        "server_name": "example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "service_name": "svc",
+        "type": "grpc"
+      },
+      "type": "trojan"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "local",
+    "final": "direct",
+    "rule_set": [
+      {
+        "download_detour": "proxy",
+        "format": "binary",
+        "tag": "geoip-ir",
+        "type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs"
+      },
+      {
+        "download_detour": "proxy",
+        "format": "binary",
+        "tag": "geosite-category-ads-all",
+        "type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+      },
+      {
+        "download_detour": "proxy",
+        "format": "binary",
+        "tag": "geosite-ir",
+        "type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-ir.srs"
+      }
+    ],
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "action": "hijack-dns",
+        "protocol": "dns"
+      },
+      {
+        "outbound": "direct",
+        "process_path": [
+          "C:\\Program Files\\xsecure\\engines\\xray.exe"
+        ]
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "domain": [
+          "tj.example.org"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "outbound": "proxy",
+        "process_path": [
+          "C:\\Program Files\\App\\app.exe"
+        ]
+      },
+      {
+        "outbound": "proxy",
+        "process_name": [
+          "other.exe"
+        ]
+      },
+      {
+        "domain": [
+          "example.com"
+        ],
+        "domain_keyword": [
+          "tracker"
+        ],
+        "domain_regex": [
+          "^ads\\..*\\.com$"
+        ],
+        "domain_suffix": [
+          "example.net"
+        ],
+        "ip_cidr": [
+          "1.2.3.4/32",
+          "2001:db8::/32",
+          "9.9.9.9"
+        ],
+        "outbound": "proxy"
+      },
+      {
+        "outbound": "proxy",
+        "rule_set": [
+          "geoip-ir",
+          "geosite-category-ads-all",
+          "geosite-ir"
+        ]
+      }
+    ]
+  }
+}

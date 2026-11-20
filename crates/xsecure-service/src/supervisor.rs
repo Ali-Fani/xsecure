@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Runs sing-box (ADR 0001/0003): hash-checked exe, generated config, Job Object, health check.
+//! No user/profile string ever reaches a command line or a file path.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
+use xsecure_core::singbox::{BuildOptions, ConnectMode, RuleSetUrls, build_config};
+use xsecure_core::{Profile, SplitTunnel};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+// std's Command cannot resume a thread (it drops the thread handle); NtResumeProcess resumes
+// every suspended thread of the process, i.e. the initial one. Stable since Windows XP.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+const PINS: &str = include_str!("../../../engines/versions.toml");
+
+/// Pins from `engines/versions.toml`: `[table]` headers and `key = "value"` lines only.
+pub struct EnginePins(HashMap<(String, String), String>);
+
+impl EnginePins {
+    pub fn embedded() -> Self {
+        Self::parse(PINS)
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut map = HashMap::new();
+        let mut table = String::new();
+        for line in text.lines().map(str::trim) {
+            if let Some(t) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                table = t.to_string();
+            } else if let Some((k, v)) = line.split_once('=')
+                && !line.starts_with('#')
+            {
+                map.insert((table.clone(), k.trim().to_string()), v.trim().trim_matches('"').to_string());
+            }
+        }
+        Self(map)
+    }
+
+    pub fn get(&self, table: &str, key: &str) -> Option<&str> {
+        self.0.get(&(table.to_string(), key.to_string())).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineState {
+    Starting,
+    Running,
+    Stopped,
+    Failed(String),
+}
+
+struct Job(HANDLE);
+// SAFETY: a job handle is just a kernel object reference, usable from any thread.
+unsafe impl Send for Job {}
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Closing kills any process still in the job (KILL_ON_JOB_CLOSE).
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn new_job() -> Result<Job, String> {
+    // SAFETY: plain Win32 calls with valid, initialised arguments.
+    unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h.is_null() {
+            return Err(format!("CreateJobObject: {}", std::io::Error::last_os_error()));
+        }
+        let job = Job(h);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return Err(format!("SetInformationJobObject: {}", std::io::Error::last_os_error()));
+        }
+        Ok(job)
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+pub struct Supervisor {
+    child: Shared<Child>,
+    state: Shared<EngineState>,
+    pid: u32,
+    _job: Job,
+}
+
+fn free_port() -> Result<u16, String> {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    Ok(l.local_addr().map_err(|e| e.to_string())?.port())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn lines_text(lines: &Shared<VecDeque<String>>) -> String {
+    lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn pump(src: impl Read + Send + 'static, lines: Shared<VecDeque<String>>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(src).lines().map_while(Result::ok) {
+            let mut l = lines.lock().unwrap();
+            if l.len() >= 20 {
+                l.pop_front();
+            }
+            l.push_back(line);
+        }
+    });
+}
+
+fn health_ok(port: u16, secret: &str) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+    let req = format!(
+        "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    );
+    let mut resp = String::new();
+    s.write_all(req.as_bytes()).is_ok() && s.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200")
+}
+
+impl Supervisor {
+    pub fn start(
+        profile: &Profile,
+        split: &SplitTunnel,
+        mode: ConnectMode,
+        engine_dir: &Path,
+        run_dir: &Path,
+    ) -> Result<Self, String> {
+        let pins = EnginePins::embedded();
+        let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
+        let exe = engine_dir.join("sing-box.exe");
+        let bytes = std::fs::read(&exe).map_err(|e| format!("read sing-box.exe: {e}"))?;
+        if hex(&Sha256::digest(&bytes)) != want {
+            return Err("sing-box.exe does not match the pinned SHA-256; refusing to start".into());
+        }
+        drop(bytes);
+
+        let secret = {
+            let mut b = [0u8; 16];
+            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+            hex(&b)
+        };
+        let clash_port = free_port()?;
+        let opts = BuildOptions {
+            mode,
+            clash_api_port: clash_port,
+            clash_api_secret: secret.clone(),
+            mixed_port: free_port()?,
+            log_path: run_dir.join("sing-box.log").to_string_lossy().into_owned(),
+            sidecar: None,
+            sidecar_binaries: Vec::new(),
+            remote_dns: "https://1.1.1.1/dns-query".into(),
+            local_dns: None,
+            rule_set_base_url: RuleSetUrls::default(),
+        };
+        // shortcut: Sidecar-kind protocols (OpenVPN/IKEv2) land with ADR 0006 drivers.
+        let cfg = build_config(profile, split, &opts).map_err(|e| format!("{e:?}"))?;
+        std::fs::create_dir_all(run_dir).map_err(|e| e.to_string())?;
+        std::fs::write(run_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write config: {e}"))?;
+
+        let mut child = Command::new(&exe)
+            .args(["run", "-c"])
+            .arg(run_dir.join("config.json"))
+            .arg("-D")
+            .arg(run_dir)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn sing-box: {e}"))?;
+        // The child is born suspended, so it runs no code until it is in the kill-on-close job:
+        // a service crash can never orphan a running engine.
+        let job = new_job().inspect_err(|_| {
+            let _ = child.kill();
+        })?;
+        let raw = child.as_raw_handle() as HANDLE;
+        // SAFETY: both handles are valid for the lifetime of this call; NtResumeProcess lowers
+        // the suspend count of the child's (only) initial thread.
+        let err = unsafe {
+            if AssignProcessToJobObject(job.0, raw) == 0 {
+                Some(format!("AssignProcessToJobObject: {}", std::io::Error::last_os_error()))
+            } else if NtResumeProcess(raw) < 0 {
+                Some("NtResumeProcess failed".to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(e) = err {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        pump(child.stdout.take().unwrap(), lines.clone());
+        pump(child.stderr.take().unwrap(), lines.clone());
+
+        let pid = child.id();
+        let child = Arc::new(Mutex::new(child));
+        let state = Arc::new(Mutex::new(EngineState::Starting));
+        {
+            // Watcher: an exit we did not ask for becomes Failed.
+            // shortcut: no auto-restart yet; backoff restart comes with the IPC layer.
+            let (child, state, lines) = (child.clone(), state.clone(), lines.clone());
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let exited = child.lock().unwrap().try_wait();
+                    let mut st = state.lock().unwrap();
+                    if *st == EngineState::Stopped {
+                        return;
+                    }
+                    if let Ok(Some(code)) = exited {
+                        std::thread::sleep(Duration::from_millis(100)); // let pumps drain
+                        *st = EngineState::Failed(format!("sing-box exited ({code}):\n{}", lines_text(&lines)));
+                        return;
+                    }
+                }
+            });
+        }
+
+        let sup = Self { child, state, pid, _job: job };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let EngineState::Failed(msg) = sup.state() {
+                return Err(msg);
+            }
+            if health_ok(clash_port, &secret) {
+                let mut st = sup.state.lock().unwrap();
+                if *st == EngineState::Starting {
+                    *st = EngineState::Running;
+                }
+                drop(st);
+                return Ok(sup);
+            }
+            if Instant::now() > deadline {
+                let msg = format!("sing-box did not become healthy in 10s:\n{}", lines_text(&lines));
+                sup.stop();
+                return Err(msg);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn state(&self) -> EngineState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Kill and wait. Idempotent.
+    pub fn stop(&self) {
+        let mut child = self.child.lock().unwrap();
+        *self.state.lock().unwrap() = EngineState::Stopped;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pins_parse() {
+        let p = EnginePins::embedded();
+        assert_eq!(p.get("sing-box", "version"), Some("1.14.4"));
+        assert_eq!(p.get("sing-box", "exe_sha256").map(str::len), Some(64));
+    }
+}

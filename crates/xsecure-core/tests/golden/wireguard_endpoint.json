@@ -1,0 +1,101 @@
+{
+  "dns": {
+    "final": "remote",
+    "servers": [
+      {
+        "detour": "proxy",
+        "path": "/dns-query",
+        "server": "1.1.1.1",
+        "tag": "remote",
+        "type": "https"
+      },
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ]
+  },
+  "endpoints": [
+    {
+      "address": [
+        "10.8.0.2/32",
+        "fd00::2/128"
+      ],
+      "mtu": 1280,
+      "peers": [
+        {
+          "address": "198.51.100.1",
+          "allowed_ips": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "port": 443,
+          "pre_shared_key": "cHNr",
+          "public_key": "cHVibGlj",
+          "reserved": [
+            1,
+            2,
+            3
+          ]
+        }
+      ],
+      "private_key": "cHJpdmF0ZQ==",
+      "tag": "proxy",
+      "type": "wireguard"
+    }
+  ],
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "secret"
+    }
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "info",
+    "output": "C:\\ProgramData\\xsecure\\sing-box.log",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "local",
+    "final": "proxy",
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "action": "hijack-dns",
+        "protocol": "dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "ip_cidr": [
+          "198.51.100.1/32"
+        ],
+        "outbound": "direct"
+      }
+    ]
+  }
+}

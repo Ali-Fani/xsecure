@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#[cfg(windows)]
+pub mod ipc_server;
+pub mod store;
+#[cfg(windows)]
+pub mod supervisor;
+#[cfg(windows)]
+mod winsec;
