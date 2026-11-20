@@ -6,4 +6,6 @@ pub mod store;
 #[cfg(windows)]
 pub mod supervisor;
 #[cfg(windows)]
+pub mod killswitch;
+#[cfg(windows)]
 mod winsec;
