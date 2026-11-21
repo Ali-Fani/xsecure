@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Win32;
+using Xsecure.App.Ipc;
+
+namespace Xsecure.App;
+
+/// <summary>
+/// Manages HKCU Internet Settings proxy in the user session (the service runs as LocalSystem
+/// and cannot modify the interactive user's registry hive). Backs up prior user settings so a
+/// crash recovery or disconnect always restores the original configuration.
+/// </summary>
+public static class SystemProxy
+{
+    private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    private const int InternetOptionSettingsChanged = 39;
+    private const int InternetOptionRefresh = 37;
+
+    private static readonly string BackupPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "xsecure",
+        "proxy-backup.json");
+
+    private sealed class Backup
+    {
+        public int ProxyEnable { get; set; }
+        public string? ProxyServer { get; set; }
+        public string? ProxyOverride { get; set; }
+    }
+
+    private static bool _hooked;
+    private static ushort _appliedPort;
+
+    public static void Initialize()
+    {
+        if (_hooked) return;
+        _hooked = true;
+
+        var client = ServiceClient.Instance;
+        client.StatusChanged += OnStatus;
+        client.ConnectionChanged += OnConnection;
+
+        // Recover stale proxy settings left behind if the UI crashed while system_proxy was active.
+        if (File.Exists(BackupPath) && client.LastStatus?.IsActive != true)
+        {
+            Restore();
+        }
+    }
+
+    public static void Reapply()
+    {
+        if (!UiSettings.Current.AutoSetSystemProxy)
+        {
+            Restore();
+            return;
+        }
+
+        if (ServiceClient.Instance.LastStatus is { } status
+            && status.State == "running"
+            && status.Mode == "system_proxy"
+            && status.ProxyPort is > 0)
+        {
+            Apply(status.ProxyPort.Value, force: true);
+        }
+    }
+
+    public static string StatusSummary()
+    {
+        if (!UiSettings.Current.AutoSetSystemProxy)
+        {
+            if (ServiceClient.Instance.LastStatus is { State: "running", Mode: "system_proxy", ProxyPort: > 0 } st)
+                return $"Manual proxy — listening on 127.0.0.1:{st.ProxyPort}";
+            return "Disabled (manual proxy)";
+        }
+        if (_appliedPort > 0) return $"Active on 127.0.0.1:{_appliedPort}";
+        return "Inactive (enabled automatically when connecting in System proxy mode)";
+    }
+
+    private static void OnConnection(bool connected)
+    {
+        if (!connected && _appliedPort != 0)
+        {
+            Restore();
+        }
+    }
+
+    private static void OnStatus(Status status)
+    {
+        if (status.State == "running" && status.Mode == "system_proxy" && status.ProxyPort is > 0)
+        {
+            if (UiSettings.Current.AutoSetSystemProxy) Apply(status.ProxyPort.Value);
+            else Restore();
+        }
+        else if (status.State is "stopped" or "failed" || (status.State == "running" && status.Mode != "system_proxy"))
+        {
+            if (_appliedPort != 0 || File.Exists(BackupPath))
+            {
+                Restore();
+            }
+        }
+    }
+
+    private static void Apply(ushort port, bool force = false)
+    {
+        if (!force && _appliedPort == port) return;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
+            if (key is null) return;
+
+            if (!File.Exists(BackupPath))
+            {
+                var backup = new Backup
+                {
+                    ProxyEnable = key.GetValue("ProxyEnable") is int e ? e : 0,
+                    ProxyServer = key.GetValue("ProxyServer") as string,
+                    ProxyOverride = key.GetValue("ProxyOverride") as string,
+                };
+                var dir = Path.GetDirectoryName(BackupPath);
+                if (dir is not null) Directory.CreateDirectory(dir);
+                File.WriteAllText(BackupPath, JsonSerializer.Serialize(backup));
+            }
+
+            var bypass = string.IsNullOrWhiteSpace(UiSettings.Current.SystemProxyBypass)
+                ? UiSettings.DefaultProxyBypass
+                : UiSettings.Current.SystemProxyBypass.Trim();
+
+            key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+            key.SetValue("ProxyServer", $"127.0.0.1:{port}", RegistryValueKind.String);
+            key.SetValue("ProxyOverride", bypass, RegistryValueKind.String);
+            NotifyWinInet();
+            _appliedPort = port;
+            Log.Info($"Windows system proxy enabled at 127.0.0.1:{port}");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("failed to set Windows system proxy", ex);
+        }
+    }
+
+    public static void Restore()
+    {
+        try
+        {
+            if (!File.Exists(BackupPath))
+            {
+                _appliedPort = 0;
+                return;
+            }
+
+            var backup = JsonSerializer.Deserialize<Backup>(File.ReadAllText(BackupPath)) ?? new Backup();
+            using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
+            if (key is not null)
+            {
+                key.SetValue("ProxyEnable", backup.ProxyEnable, RegistryValueKind.DWord);
+                if (backup.ProxyServer is not null)
+                    key.SetValue("ProxyServer", backup.ProxyServer, RegistryValueKind.String);
+                else
+                    key.DeleteValue("ProxyServer", throwOnMissingValue: false);
+
+                if (backup.ProxyOverride is not null)
+                    key.SetValue("ProxyOverride", backup.ProxyOverride, RegistryValueKind.String);
+                else
+                    key.DeleteValue("ProxyOverride", throwOnMissingValue: false);
+
+                NotifyWinInet();
+            }
+
+            File.Delete(BackupPath);
+            _appliedPort = 0;
+            Log.Info("Windows system proxy restored");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("failed to restore Windows system proxy", ex);
+        }
+    }
+
+    private static void NotifyWinInet()
+    {
+        InternetSetOptionW(0, InternetOptionSettingsChanged, 0, 0);
+        InternetSetOptionW(0, InternetOptionRefresh, 0, 0);
+    }
+
+    [DllImport("wininet.dll", SetLastError = true)]
+    private static extern bool InternetSetOptionW(nint hInternet, int dwOption, nint lpBuffer, int dwBufferLength);
+}

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>xsecure</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon-48.png" alt="xsecure" class="brand-icon" />
+        <div>
+          <div class="brand-title" data-i18n="appName">xsecure</div>
+          <div id="traffic-line" class="traffic-line">0 B/s ↑ · 0 B/s ↓</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="status-pill" class="pill pill-muted">…</span>
+        <button id="lang-btn" class="btn-ghost" type="button">FA</button>
+      </div>
+    </header>
+
+    <section id="banner-warning" class="banner banner-warn hidden"></section>
+
+    <section id="import-banner" class="card card-import hidden">
+      <div id="import-title" class="section-title"></div>
+      <div id="import-preview" class="mono-preview"></div>
+      <input id="import-sub-name" class="input hidden" type="text" maxlength="64" />
+      <div class="row-actions">
+        <button id="import-confirm" class="btn btn-primary" type="button" data-i18n="confirmBtn">Confirm</button>
+        <button id="import-cancel" class="btn btn-secondary" type="button" data-i18n="cancelBtn">Cancel</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="connect-row">
+        <button id="connect-btn" class="btn btn-primary btn-connect" type="button">Connect</button>
+        <select id="mode-select" class="select select-mode" aria-label="Mode">
+          <option value="tun" data-i18n="modeTun">TUN</option>
+          <option value="system_proxy" data-i18n="modeSystemProxy">System proxy</option>
+          <option value="browser_only" data-i18n="modeBrowserOnly">Browser only</option>
+        </select>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <span class="section-title" data-i18n="serverLabel">Server</span>
+        <button id="ping-btn" class="btn-ghost" type="button" data-i18n="pingBtn">Ping</button>
+      </div>
+      <div class="filter-row">
+        <select id="group-select" class="select" aria-label="Group"></select>
+        <input id="server-search" class="input" type="search" />
+      </div>
+      <div id="server-list" class="server-list" role="listbox"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <label class="section-title" for="routing-select" data-i18n="routingProfileLabel">Routing profile</label>
+      </div>
+      <select id="routing-select" class="select full-width"></select>
+    </section>
+
+    <section id="site-card" class="card">
+      <div class="section-header">
+        <span class="section-title" data-i18n="currentSiteTitle">Current site</span>
+        <button id="scope-toggle" class="btn-ghost" type="button"></button>
+      </div>
+      <div id="site-empty" class="muted-text hidden" data-i18n="noSiteHint"></div>
+      <div id="site-controls">
+        <div class="site-host-row">
+          <span id="site-host" class="site-host"></span>
+          <span id="site-route-pill" class="pill pill-muted"></span>
+        </div>
+        <div id="site-rule-detail" class="muted-text"></div>
+        <div class="row-actions">
+          <button id="site-vpn-btn" class="btn btn-secondary" type="button" data-i18n="btnViaVpn">Via VPN</button>
+          <button id="site-direct-btn" class="btn btn-secondary" type="button" data-i18n="btnDirect">Direct</button>
+        </div>
+        <div id="site-feedback" class="feedback-text"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <span class="section-title" data-i18n="relatedDomainsTitle">Related domains</span>
+        <button id="enable-related-btn" class="btn-ghost hidden" type="button" data-i18n="enableRelatedBtn">Track tab domains</button>
+      </div>
+      <div id="related-list" class="related-list"></div>
+    </section>
+
+    <section class="card toggles-card">
+      <label class="toggle-row">
+        <span data-i18n="browserOnlyToggle">Browser-only SOCKS5 proxy</span>
+        <input id="toggle-browser-only" type="checkbox" />
+      </label>
+      <label class="toggle-row">
+        <span data-i18n="webrtcToggle">WebRTC leak protection</span>
+        <input id="toggle-webrtc" type="checkbox" />
+      </label>
+    </section>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

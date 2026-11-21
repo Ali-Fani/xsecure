@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+pub mod log;
 #[cfg(windows)]
 pub mod ipc_server;
 pub mod store;

@@ -3,9 +3,13 @@
 //! xsecure service host.
 //!
 //! * Service mode (no arguments, started by the SCM): engine dir = `<dir of this exe>\engines`,
-//!   state dir = `%ProgramData%\xsecure` (hardened by `Store::open_default`).
-//! * `xsecure-service --console [--engine-dir <path>] [--state-dir <path>]`: the same server in
-//!   the foreground for development. Ctrl+C stops it cleanly and kills sing-box.
+//!   state dir = `%ProgramData%\xsecure` (hardened by `Store::open_default`), log dir =
+//!   `%ProgramData%\xsecure\logs`.
+//! * `xsecure-service --console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>]`:
+//!   the same server in the foreground for development, logging to `<state dir>\logs` and mirroring
+//!   every line to stderr. Ctrl+C stops it cleanly and kills sing-box.
+//!
+//! Logs: see [`xsecure_service::log`]. `XSECURE_LOG=debug|info|warn|error` raises/lowers detail.
 //!
 //! Register for testing (elevated prompt):
 //!   `sc.exe create xsecure binPath= "<path>\xsecure-service.exe" start= demand`
@@ -30,6 +34,7 @@ fn main() {
 mod win {
     use std::ffi::OsString;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
@@ -39,9 +44,10 @@ mod win {
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     use windows_service::{define_windows_service, service_dispatcher};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    use xsecure_service::killswitch::KillSwitch;
     use xsecure_service::ipc_server::{Config, DEFAULT_PIPE, Server, ServerHandle};
+    use xsecure_service::killswitch::KillSwitch;
     use xsecure_service::store::Store;
+    use xsecure_service::{log, log_error, log_info, log_warn};
 
     const NAME: &str = "xsecure";
 
@@ -59,7 +65,7 @@ mod win {
             std::process::exit(match console(&args[1..]) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    log_error!("console mode failed: {e}");
                     1
                 }
             });
@@ -67,7 +73,7 @@ mod win {
             std::process::exit(match cleanup_killswitch() {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("error: {e} (this needs an elevated Administrator prompt)");
+                    log_error!("kill switch cleanup failed: {e} (this needs an elevated Administrator prompt)");
                     1
                 }
             });
@@ -83,15 +89,24 @@ mod win {
                 }
             });
         } else {
-            eprintln!("usage: xsecure-service --console [--engine-dir <path>] [--state-dir <path>] | --cleanup-killswitch | --killswitch-status");
+            eprintln!(
+                "usage: xsecure-service --console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --cleanup-killswitch | --killswitch-status"
+            );
             std::process::exit(2);
         }
     }
 
     fn cleanup_killswitch() -> std::io::Result<()> {
-        println!("kill switch filters before: {}", KillSwitch::filter_count()?);
+        // Logged too: this is the recovery path after a crash, so it belongs in the same file the
+        // crash did not get to write.
+        log::init(&log::default_dir(), true);
+        let before = KillSwitch::filter_count()?;
+        log_info!("kill switch cleanup: {before} filter(s) before");
         KillSwitch::cleanup_stale()?;
-        println!("kill switch filters after: {}", KillSwitch::filter_count()?);
+        let after = KillSwitch::filter_count();
+        log_info!("kill switch cleanup: {after:?} filter(s) after");
+        println!("kill switch filters before: {before}");
+        println!("kill switch filters after: {}", after?);
         Ok(())
     }
 
@@ -99,10 +114,15 @@ mod win {
     /// leave them alone. A crash then keeps the machine blocked (fail-closed) until the service
     /// is up again and the user connects, or runs `--cleanup-killswitch`.
     fn startup_killswitch(store: &Store) {
-        if !store.settings().kill_switch
-            && let Err(e) = KillSwitch::cleanup_stale()
-        {
-            eprintln!("kill switch cleanup failed: {e}");
+        if store.settings().kill_switch {
+            log_info!("startup: kill switch is on, leaving any existing filters in place");
+            return;
+        }
+        match KillSwitch::cleanup_stale() {
+            Ok(()) => log_info!("startup: kill switch is off, stale filters removed"),
+            Err(e) => {
+                log_warn!("startup: kill switch cleanup failed: {e}");
+            }
         }
     }
 
@@ -114,6 +134,7 @@ mod win {
     static CONSOLE_STOP: OnceLock<ServerHandle> = OnceLock::new();
 
     unsafe extern "system" fn on_ctrl(_kind: u32) -> i32 {
+        log_info!("console control event received, stopping");
         if let Some(h) = CONSOLE_STOP.get() {
             h.stop();
         }
@@ -121,13 +142,14 @@ mod win {
     }
 
     fn console(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut engine_dir, mut state_dir) = (None, None);
+        let (mut engine_dir, mut state_dir, mut log_dir) = (None, None, None);
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let v = it.next().ok_or("missing value")?;
             match a.as_str() {
                 "--engine-dir" => engine_dir = Some(PathBuf::from(v)),
                 "--state-dir" => state_dir = Some(PathBuf::from(v)),
+                "--log-dir" => log_dir = Some(PathBuf::from(v)),
                 _ => return Err(format!("unknown argument {a}").into()),
             }
         }
@@ -139,28 +161,52 @@ mod win {
             Some(d) => Store::open(d)?,
             None => Store::open_default()?,
         };
+        let log_dir = log_dir.unwrap_or_else(|| store.dir().join("logs"));
+        log::init(&log_dir, true);
+        log_info!("xsecure-service {} starting in console mode", env!("CARGO_PKG_VERSION"));
+        log_info!("engine dir: {}", engine_dir.display());
+        log_info!("state dir: {}", store.dir().display());
+        log_info!("log dir: {}", log_dir.display());
         startup_killswitch(&store);
-        let server = Server::new(store, Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: true, engine_dir })?;
+        let server = match Server::new(
+            store,
+            Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: true, engine_dir: engine_dir.clone() },
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                log_error!("cannot create the service pipe {DEFAULT_PIPE}: {e}");
+                return Err(e.into());
+            }
+        };
         let _ = CONSOLE_STOP.set(server.handle());
         // SAFETY: on_ctrl matches PHANDLER_ROUTINE.
         unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
         println!("xsecure-service listening on {DEFAULT_PIPE} (Ctrl+C to stop)");
+        log_info!("listening on {DEFAULT_PIPE}");
         server.run()?;
+        log_info!("server loop returned, engine stopping");
         println!("stopped");
         Ok(())
     }
 
     fn service_main(_args: Vec<OsString>) {
         if let Err(e) = run_service() {
-            eprintln!("service failed: {e}");
+            log_error!("service failed: {e}");
         }
     }
 
     fn run_service() -> Result<(), Box<dyn std::error::Error>> {
+        log::init(&log::default_dir(), false);
+        log_info!("xsecure-service {} starting as a Windows service", env!("CARGO_PKG_VERSION"));
+
         let slot: Arc<OnceLock<ServerHandle>> = Arc::new(OnceLock::new());
+        let early_stop = Arc::new(AtomicBool::new(false));
         let slot2 = slot.clone();
+        let early_stop2 = early_stop.clone();
         let status = service_control_handler::register(NAME, move |ctl| match ctl {
             ServiceControl::Stop | ServiceControl::Shutdown => {
+                log_info!("SCM stop request");
+                early_stop2.store(true, Ordering::SeqCst);
                 if let Some(h) = slot2.get() {
                     h.stop();
                 }
@@ -183,19 +229,30 @@ mod win {
         set(ServiceState::StartPending, ServiceControlAccept::empty(), 0);
         let started = (|| -> Result<Server, Box<dyn std::error::Error>> {
             let store = Store::open_default()?;
+            log_info!("state dir: {}", store.dir().display());
             startup_killswitch(&store);
-            Ok(Server::new(store, Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: false, engine_dir: exe_engine_dir()? })?)
+            let engine_dir = exe_engine_dir()?;
+            log_info!("engine dir: {}", engine_dir.display());
+            Ok(Server::new(store, Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: false, engine_dir })?)
         })();
         let server = match started {
             Ok(s) => s,
             Err(e) => {
+                log_error!("service startup failed: {e}");
                 set(ServiceState::Stopped, ServiceControlAccept::empty(), 1);
                 return Err(e);
             }
         };
-        let _ = slot.set(server.handle());
+        let handle = server.handle();
+        let _ = slot.set(handle.clone());
+        if early_stop.load(Ordering::SeqCst) {
+            log_info!("SCM stop received during startup; shutting down before accept loop");
+            handle.stop();
+        }
         set(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, 0);
+        log_info!("service is running");
         let r = server.run();
+        log_info!("service loop returned ({:?}), reporting stopped", r.as_ref().err());
         set(ServiceState::Stopped, ServiceControlAccept::empty(), u32::from(r.is_err()));
         Ok(r?)
     }

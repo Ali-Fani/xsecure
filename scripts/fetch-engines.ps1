@@ -2,16 +2,21 @@
 # Fetches the engines pinned in engines/versions.toml into engines/bin/ and verifies each SHA-256 (ADR 0001/0003).
 # Nothing is extracted or copied into engines/bin/ until the downloaded file's hash matches the pinned value.
 [CmdletBinding()]
-param([switch]$Force)
+param(
+    [switch]$Force,
+    [string]$ManifestPath = '',
+    [string]$OutDir = '',
+    [string]$TempRoot = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$repo    = Split-Path -Parent $PSScriptRoot
-$tomlPath = Join-Path $repo 'engines\versions.toml'
-$binDir  = Join-Path $repo 'engines\bin'
-$tmpRoot = Join-Path $env:TEMP 'xsecure-engines'
+$repo     = Split-Path -Parent $PSScriptRoot
+$tomlPath = if ($ManifestPath) { $ManifestPath } else { Join-Path $repo 'engines\versions.toml' }
+$binDir   = if ($OutDir)       { $OutDir }       else { Join-Path $repo 'engines\bin' }
+$tmpRoot  = if ($TempRoot)     { $TempRoot }     else { Join-Path $env:TEMP 'xsecure-engines' }
 
 function Fail([string]$msg) {
     Write-Host "error: $msg" -ForegroundColor Red

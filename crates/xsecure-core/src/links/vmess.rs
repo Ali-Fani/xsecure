@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use super::{LinkError, Res, b64_decode, default_name, list, non_empty, parse_port, require, transport};
+use super::{LinkError, Res, b64_decode, default_name, list, non_empty, parse_port, require, transport, truthy};
 use crate::profile::{Profile, Protocol, Security};
 
 /// String or number field; null/missing/other -> None.
@@ -41,11 +41,12 @@ pub(super) fn parse(rest: &str) -> Res<Profile> {
             sni: field(&v, "sni"),
             alpn: list(field(&v, "alpn").as_deref()),
             fingerprint: field(&v, "fp"),
-            insecure: false,
+            insecure: truthy(field(&v, "allowInsecure").or_else(|| field(&v, "insecure")).as_deref()),
         },
         Some(_) => return Err(LinkError::BadValue("tls")),
     };
+    let mux = truthy(field(&v, "mux").as_deref());
     let name = field(&v, "ps").unwrap_or_else(|| default_name(&server, port));
     let cipher = field(&v, "scy").unwrap_or_else(|| "auto".into());
-    Ok(Profile { name, server, port, protocol: Protocol::Vmess { uuid, alter_id, cipher, security, transport } })
+    Ok(Profile { name, server, port, protocol: Protocol::Vmess { uuid, alter_id, cipher, security, transport, mux } })
 }

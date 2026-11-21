@@ -15,7 +15,12 @@ use url::Url;
 
 use crate::profile::{Profile, Protocol, Security, Transport};
 
+mod export;
 mod vmess;
+mod wireguard;
+
+pub use export::to_link;
+pub use wireguard::parse_wireguard_conf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
@@ -113,15 +118,33 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
         "trojan" => trojan(s),
         "ss" => shadowsocks(rest),
         "hysteria2" | "hy2" => hysteria2(s),
+        "hysteria" => hysteria(s),
         "tuic" => tuic(s),
-        "wireguard" | "wg" => wireguard(s),
+        "wireguard" | "wg" => wireguard_link(s),
         "ssh" => ssh(s),
+        "anytls" => anytls(s),
+        "shadowtls" => shadowtls(s),
+        "naive+https" => naive(s, false),
+        "naive+quic" => naive(s, true),
+        "socks" | "socks5" => socks(s),
+        "http" => http_proxy(s, false),
+        "https" => http_proxy(s, true),
         other => Err(LinkError::UnknownScheme(other.chars().take(16).collect())),
     }
 }
 
-/// Parse newline-separated links, or a base64 subscription body of them.
+/// Parse newline-separated links, a base64 subscription body of them, or a WireGuard `.conf`.
 pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
+    let trimmed = text.trim();
+    if !trimmed.contains("://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("[interface]") && lower.contains("[peer]") {
+            return match parse_wireguard_conf(trimmed, "WireGuard") {
+                Ok(p) => (vec![p], vec![]),
+                Err(e) => (vec![], vec![e]),
+            };
+        }
+    }
     let mut body = text.to_string();
     if !text.contains("://") {
         let squashed: String = text.split_whitespace().collect();
@@ -139,7 +162,7 @@ pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
     (ok, bad)
 }
 
-/// Generic `scheme://user[:pass]@host:port?query#name` pieces.
+/// Generic `scheme://[user[:pass]@]host[:port]?query#name` pieces.
 struct Parts {
     user: String,
     pass: Option<String>,
@@ -202,6 +225,7 @@ fn transport(
         "grpc" => Transport::Grpc { service_name: service.unwrap_or_default() },
         "h2" | "http" => Transport::H2 { path: path(), host },
         "httpupgrade" => Transport::HttpUpgrade { path: path(), host },
+        "quic" => Transport::Quic,
         "xhttp" | "splithttp" => Transport::Xhttp { path: path(), host, mode },
         _ => return Err(LinkError::BadValue("transport type")),
     })
@@ -233,15 +257,16 @@ fn query_security(p: &Parts, default: &str) -> Res<Security> {
 fn vless(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let uuid = require(p.user.clone(), "uuid")?;
-    let (flow, security, transport) = (p.qs("flow"), query_security(&p, "none")?, query_transport(&p)?);
-    Ok(p.profile(Protocol::Vless { uuid, flow, security, transport }))
+    let (flow, security, transport, mux) =
+        (p.qs("flow"), query_security(&p, "none")?, query_transport(&p)?, truthy(p.q("mux")));
+    Ok(p.profile(Protocol::Vless { uuid, flow, security, transport, mux }))
 }
 
 fn trojan(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let password = require(p.user.clone(), "password")?;
-    let (security, transport) = (query_security(&p, "tls")?, query_transport(&p)?);
-    Ok(p.profile(Protocol::Trojan { password, security, transport }))
+    let (security, transport, mux) = (query_security(&p, "tls")?, query_transport(&p)?, truthy(p.q("mux")));
+    Ok(p.profile(Protocol::Trojan { password, security, transport, mux }))
 }
 
 fn hysteria2(s: &str) -> Res<Profile> {
@@ -261,6 +286,28 @@ fn hysteria2(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Hysteria2 { password, sni, insecure, obfs_password }))
 }
 
+fn hysteria(s: &str) -> Res<Profile> {
+    let p = Parts::parse(s, None)?;
+    let parse_mbps = |k: &str, default: u32| -> Res<u32> {
+        match p.q(k) {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or(LinkError::BadValue("bandwidth")),
+        }
+    };
+    let auth = p.qs("auth").or_else(|| non_empty(Some(p.user.clone())));
+    let up_mbps = parse_mbps("upmbps", 50)?;
+    let down_mbps = parse_mbps("downmbps", 100)?;
+    let obfs = p.qs("obfsParam").or_else(|| p.qs("obfs"));
+    let sni = p.qs("sni").or_else(|| p.qs("peer"));
+    let alpn = list(p.q("alpn"));
+    let insecure = truthy(p.q("insecure").or(p.q("allowInsecure")));
+    Ok(p.profile(Protocol::Hysteria { auth, up_mbps, down_mbps, obfs, sni, alpn, insecure }))
+}
+
 fn tuic(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let uuid = require(p.user.clone(), "uuid")?;
@@ -271,7 +318,7 @@ fn tuic(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Tuic { uuid, password, congestion_control, alpn, sni, insecure }))
 }
 
-fn wireguard(s: &str) -> Res<Profile> {
+fn wireguard_link(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let private_key = require(p.user.clone(), "private key")?;
     // '+' in base64 keys arrives as a space after query decoding.
@@ -298,6 +345,63 @@ fn ssh(s: &str) -> Res<Profile> {
     let user = require(p.user.clone(), "user")?;
     let (password, private_key) = (non_empty(p.pass.clone()), p.qs("privateKey"));
     Ok(p.profile(Protocol::Ssh { user, password, private_key }))
+}
+
+fn anytls(s: &str) -> Res<Profile> {
+    let p = Parts::parse(s, None)?;
+    let password = require(p.user.clone(), "password")?;
+    let security = query_security(&p, "tls")?;
+    Ok(p.profile(Protocol::AnyTls { password, security }))
+}
+
+fn shadowtls(s: &str) -> Res<Profile> {
+    let p = Parts::parse(s, None)?;
+    let version = match p.q("version") {
+        None => 3,
+        Some(v) => match v.parse::<u8>() {
+            Ok(n @ 1..=3) => n,
+            _ => return Err(LinkError::BadValue("shadowtls version")),
+        },
+    };
+    let password = non_empty(Some(p.user.clone()));
+    if version >= 2 && password.is_none() {
+        return Err(LinkError::Missing("password"));
+    }
+    let security = query_security(&p, "tls")?;
+    Ok(p.profile(Protocol::ShadowTls { version, password, security }))
+}
+
+fn naive(s: &str, quic: bool) -> Res<Profile> {
+    let p = Parts::parse(s, Some(443))?;
+    let username = non_empty(Some(p.user.clone()));
+    let password = non_empty(p.pass.clone());
+    let sni = p.qs("sni");
+    let insecure = truthy(p.q("insecure").or(p.q("allowInsecure")));
+    Ok(p.profile(Protocol::Naive { username, password, quic, sni, insecure }))
+}
+
+fn socks(s: &str) -> Res<Profile> {
+    let p = Parts::parse(s, None)?;
+    let (username, password) = if p.pass.is_none() && !p.user.is_empty() {
+        if let Ok(decoded) = b64_decode(&p.user)
+            && let Some((u, pw)) = decoded.split_once(':')
+        {
+            (non_empty(Some(u.to_string())), non_empty(Some(pw.to_string())))
+        } else {
+            (non_empty(Some(p.user.clone())), None)
+        }
+    } else {
+        (non_empty(Some(p.user.clone())), non_empty(p.pass.clone()))
+    };
+    Ok(p.profile(Protocol::Socks { username, password }))
+}
+
+fn http_proxy(s: &str, https: bool) -> Res<Profile> {
+    let p = Parts::parse(s, Some(if https { 443 } else { 80 }))?;
+    let username = non_empty(Some(p.user.clone()));
+    let password = non_empty(p.pass.clone());
+    let tls = query_security(&p, if https { "tls" } else { "none" })?;
+    Ok(p.profile(Protocol::Http { username, password, tls }))
 }
 
 /// `[v6]:port` or `host:port`.
@@ -331,16 +435,18 @@ fn shadowsocks(rest: &str) -> Res<Profile> {
     let (method, password) = cred.split_once(':').ok_or(LinkError::Missing("password"))?;
     let (method, password) = (require(method.into(), "method")?, require(password.into(), "password")?);
     let (server, port) = host_port(&hp)?;
-    let plugin_val = url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == "plugin")
-        .map(|(_, v)| v.into_owned());
-    let (plugin, plugin_opts) = match plugin_val.as_deref().filter(|v| !v.is_empty()) {
+    let pairs: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let plugin_val = pairs.get("plugin").map(String::as_str);
+    let (plugin, plugin_opts) = match plugin_val.filter(|v| !v.is_empty()) {
         None => (None, None),
         Some(v) => match v.split_once(';') {
             Some((n, o)) => (non_empty(Some(n.into())), non_empty(Some(o.into()))),
             None => (Some(v.to_string()), None),
         },
     };
+    let mux = truthy(pairs.get("mux").map(String::as_str));
     let name = non_empty(frag.map(pct)).unwrap_or_else(|| default_name(&server, port));
-    Ok(Profile { name, server, port, protocol: Protocol::Shadowsocks { method, password, plugin, plugin_opts } })
+    Ok(Profile { name, server, port, protocol: Protocol::Shadowsocks { method, password, plugin, plugin_opts, mux } })
 }

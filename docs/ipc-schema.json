@@ -60,8 +60,40 @@
     }
   },
   "events": {
+    "log": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "level": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ts",
+        "level",
+        "source",
+        "message"
+      ],
+      "title": "LogEntry",
+      "type": "object"
+    },
     "state": {
       "$defs": {
+        "Mode": {
+          "enum": [
+            "tun",
+            "system_proxy"
+          ],
+          "type": "string"
+        },
         "State": {
           "oneOf": [
             {
@@ -84,6 +116,12 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Result of `status` and data of the `state` event.",
       "properties": {
+        "active_profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "delay_ms": {
           "description": "Round-trip through the proxy in ms (clash_api delay test); only in `status` while running.",
           "format": "uint32",
@@ -96,8 +134,33 @@
         "detail": {
           "type": "string"
         },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proxy_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "state": {
           "$ref": "#/$defs/State"
+        },
+        "warning": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -156,6 +219,12 @@
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
             "$ref": "#/$defs/Mode"
           },
@@ -174,6 +243,78 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "null",
         "type": "null"
+      }
+    },
+    "connections.list": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "ConnectionInfo": {
+            "properties": {
+              "chains": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "download": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "dst_ip": {
+                "type": "string"
+              },
+              "dst_port": {
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "network": {
+                "type": "string"
+              },
+              "process": {
+                "type": "string"
+              },
+              "rule": {
+                "type": "string"
+              },
+              "upload": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "host",
+              "dst_ip",
+              "dst_port",
+              "network",
+              "process",
+              "rule",
+              "chains",
+              "upload",
+              "download"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/ConnectionInfo"
+        },
+        "title": "Array_of_ConnectionInfo",
+        "type": "array"
       }
     },
     "disconnect": {
@@ -225,6 +366,85 @@
         "type": "object"
       }
     },
+    "logs.tail": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "limit": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "LogsTailParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "LogEntry": {
+            "properties": {
+              "level": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "ts": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ts",
+              "level",
+              "source",
+              "message"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/LogEntry"
+        },
+        "title": "Array_of_LogEntry",
+        "type": "array"
+      }
+    },
+    "profiles.export": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "link": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "link"
+        ],
+        "title": "ExportResult",
+        "type": "object"
+      }
+    },
     "profiles.import": {
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -247,6 +467,12 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "duplicates": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "errors": {
             "items": {
@@ -275,6 +501,12 @@
           "ProfileSummary": {
             "description": "What any interactive user may see about a profile. Never credentials, keys or uuids.",
             "properties": {
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "id": {
                 "type": "string"
               },
@@ -387,6 +619,143 @@
         "type": "null"
       }
     },
+    "profiles.urltest": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `profiles.ping`: at most 200 ids.",
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "title": "PingParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "PingEntry": {
+            "description": "TCP connect time to the profile's server:port, or an error.",
+            "properties": {
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "ms": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/PingEntry"
+        },
+        "title": "Array_of_PingEntry",
+        "type": "array"
+      }
+    },
+    "routing.activate": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ActivateRoutingParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
+      }
+    },
+    "routing.add_domains": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "domains": true,
+          "id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domains"
+        ],
+        "title": "DomainEditParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
+      }
+    },
     "routing.list": {
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -437,6 +806,121 @@
         "type": "object"
       }
     },
+    "routing.match": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "host": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "host"
+        ],
+        "title": "RouteMatchParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "outbound": {
+            "type": "string"
+          },
+          "rule": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "outbound"
+        ],
+        "title": "RouteMatchResult",
+        "type": "object"
+      }
+    },
+    "routing.remove": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
+      }
+    },
+    "routing.remove_domains": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "domains": true,
+          "id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domains"
+        ],
+        "title": "DomainEditParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
+      }
+    },
     "routing.set": {
       "params": {
         "$defs": {
@@ -481,9 +965,71 @@
         "type": "object"
       },
       "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "null",
-        "type": "null"
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
+      }
+    },
+    "routing.upsert": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "split": true
+        },
+        "required": [
+          "id",
+          "name",
+          "split"
+        ],
+        "title": "RoutingProfile",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
       }
     },
     "settings.get": {
@@ -494,11 +1040,75 @@
         "type": "object"
       },
       "result": {
+        "$defs": {
+          "Mode": {
+            "enum": [
+              "tun",
+              "system_proxy"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Result of `settings.get`, params of `settings.set`.",
         "properties": {
+          "allow_lan": {
+            "default": false,
+            "type": "boolean"
+          },
+          "auto_connect": {
+            "default": false,
+            "type": "boolean"
+          },
+          "geoip_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "geosite_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kill_switch": {
             "type": "boolean"
+          },
+          "last_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Mode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_dns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remote_dns": {
+            "default": "https://1.1.1.1/dns-query",
+            "type": "string"
           }
         },
         "required": [
@@ -510,11 +1120,75 @@
     },
     "settings.set": {
       "params": {
+        "$defs": {
+          "Mode": {
+            "enum": [
+              "tun",
+              "system_proxy"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Result of `settings.get`, params of `settings.set`.",
         "properties": {
+          "allow_lan": {
+            "default": false,
+            "type": "boolean"
+          },
+          "auto_connect": {
+            "default": false,
+            "type": "boolean"
+          },
+          "geoip_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "geosite_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kill_switch": {
             "type": "boolean"
+          },
+          "last_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Mode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "local_dns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remote_dns": {
+            "default": "https://1.1.1.1/dns-query",
+            "type": "string"
           }
         },
         "required": [
@@ -524,9 +1198,27 @@
         "type": "object"
       },
       "result": {
+        "$defs": {
+          "AppliedKind": {
+            "enum": [
+              "live",
+              "restarting",
+              "next_connect"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "null",
-        "type": "null"
+        "properties": {
+          "applied": {
+            "$ref": "#/$defs/AppliedKind"
+          }
+        },
+        "required": [
+          "applied"
+        ],
+        "title": "ApplyResult",
+        "type": "object"
       }
     },
     "status": {
@@ -538,6 +1230,13 @@
       },
       "result": {
         "$defs": {
+          "Mode": {
+            "enum": [
+              "tun",
+              "system_proxy"
+            ],
+            "type": "string"
+          },
           "State": {
             "oneOf": [
               {
@@ -560,6 +1259,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Result of `status` and data of the `state` event.",
         "properties": {
+          "active_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "delay_ms": {
             "description": "Round-trip through the proxy in ms (clash_api delay test); only in `status` while running.",
             "format": "uint32",
@@ -572,8 +1277,33 @@
           "detail": {
             "type": "string"
           },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Mode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proxy_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "state": {
             "$ref": "#/$defs/State"
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -594,6 +1324,12 @@
           },
           "url": {
             "type": "string"
+          },
+          "user_agent": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -656,6 +1392,12 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "user_agent": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [

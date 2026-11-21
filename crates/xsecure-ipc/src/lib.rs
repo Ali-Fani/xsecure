@@ -7,10 +7,14 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use xsecure_core::{Profile, Protocol, SplitTunnel};
+use xsecure_core::{Profile, SplitTunnel};
 
 /// Protocol major version exchanged on connect.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+pub fn default_remote_dns() -> String {
+    "https://1.1.1.1/dns-query".to_string()
+}
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,21 +64,24 @@ pub struct ProfileSummary {
     pub server: String,
     pub port: u16,
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl ProfileSummary {
     pub fn new(id: &str, p: &Profile) -> Self {
-        let protocol = match p.protocol {
-            Protocol::Vless { .. } => "vless",
-            Protocol::Vmess { .. } => "vmess",
-            Protocol::Trojan { .. } => "trojan",
-            Protocol::Shadowsocks { .. } => "shadowsocks",
-            Protocol::Hysteria2 { .. } => "hysteria2",
-            Protocol::Tuic { .. } => "tuic",
-            Protocol::WireGuard { .. } => "wireguard",
-            Protocol::Ssh { .. } => "ssh",
-        };
-        Self { id: id.into(), name: p.name.clone(), server: p.server.clone(), port: p.port, protocol: protocol.into() }
+        Self::with_group(id, p, None)
+    }
+
+    pub fn with_group(id: &str, p: &Profile, group: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: p.name.clone(),
+            server: p.server.clone(),
+            port: p.port,
+            protocol: p.protocol_name().into(),
+            group,
+        }
     }
 }
 
@@ -89,12 +96,20 @@ pub struct ImportParams {
 pub struct ImportResult {
     pub added: Vec<String>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub duplicates: usize,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IdParams {
     pub id: String,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportResult {
+    pub link: String,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -115,6 +130,51 @@ pub struct RoutingSet {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ActivateRoutingParams {
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppliedKind {
+    Live,
+    Restarting,
+    NextConnect,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyResult {
+    pub applied: AppliedKind,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DomainEditParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))]
+    pub domains: Vec<xsecure_core::DomainMatch>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteMatchParams {
+    pub host: String,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteMatchResult {
+    pub outbound: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -127,6 +187,8 @@ pub enum Mode {
 pub struct ConnectParams {
     pub profile_id: String,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -150,6 +212,14 @@ pub struct Status {
     /// Round-trip through the proxy in ms (clash_api delay test); only in `status` while running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Subscription as shown to clients. The URL is a credential: only its host is ever returned.
@@ -162,6 +232,8 @@ pub struct SubscriptionSummary {
     pub last_updated_unix: Option<u64>,
     pub last_error: Option<String>,
     pub profile_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 /// Params of `subscriptions.add`. `url` must be https, at most 2048 chars; `name` at most 64.
@@ -170,6 +242,8 @@ pub struct SubscriptionSummary {
 pub struct SubscriptionAddParams {
     pub name: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 /// Params of `subscriptions.refresh`: one subscription, or all when `id` is absent.
@@ -194,6 +268,41 @@ pub struct RefreshItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub kill_switch: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default = "default_remote_dns")]
+    pub remote_dns: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geosite_url: Option<String>,
+    #[serde(default)]
+    pub auto_connect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mode: Option<Mode>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            kill_switch: false,
+            allow_lan: false,
+            remote_dns: default_remote_dns(),
+            local_dns: None,
+            geoip_url: None,
+            geosite_url: None,
+            auto_connect: false,
+            proxy_port: None,
+            last_profile_id: None,
+            last_mode: None,
+        }
+    }
 }
 
 /// Params of `profiles.ping`: at most 200 ids.
@@ -222,6 +331,37 @@ pub struct Traffic {
     pub down_total: u64,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionInfo {
+    pub id: String,
+    pub host: String,
+    pub dst_ip: String,
+    pub dst_port: String,
+    pub network: String,
+    pub process: String,
+    pub rule: String,
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LogsTailParams {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub ts: String,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+}
+
 /// Empty object, for methods without params.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,8 +386,16 @@ pub fn schema() -> Value {
             "profiles.import": m(s::<ImportParams>(), s::<ImportResult>()),
             "profiles.remove": m(s::<IdParams>(), s::<()>()),
             "profiles.ping": m(s::<PingParams>(), s::<Vec<PingEntry>>()),
+            "profiles.urltest": m(s::<PingParams>(), s::<Vec<PingEntry>>()),
+            "profiles.export": m(s::<IdParams>(), s::<ExportResult>()),
             "routing.list": m(s::<Empty>(), s::<RoutingSet>()),
-            "routing.set": m(s::<RoutingSet>(), s::<()>()),
+            "routing.set": m(s::<RoutingSet>(), s::<ApplyResult>()),
+            "routing.upsert": m(s::<RoutingProfile>(), s::<ApplyResult>()),
+            "routing.remove": m(s::<IdParams>(), s::<ApplyResult>()),
+            "routing.activate": m(s::<ActivateRoutingParams>(), s::<ApplyResult>()),
+            "routing.add_domains": m(s::<DomainEditParams>(), s::<ApplyResult>()),
+            "routing.remove_domains": m(s::<DomainEditParams>(), s::<ApplyResult>()),
+            "routing.match": m(s::<RouteMatchParams>(), s::<RouteMatchResult>()),
             "connect": m(s::<ConnectParams>(), s::<()>()),
             "disconnect": m(s::<Empty>(), s::<()>()),
             "subscriptions.add": m(s::<SubscriptionAddParams>(), s::<IdParams>()),
@@ -255,9 +403,15 @@ pub fn schema() -> Value {
             "subscriptions.remove": m(s::<IdParams>(), s::<()>()),
             "subscriptions.refresh": m(s::<SubscriptionRefreshParams>(), s::<Vec<RefreshItem>>()),
             "settings.get": m(s::<Empty>(), s::<Settings>()),
-            "settings.set": m(s::<Settings>(), s::<()>()),
+            "settings.set": m(s::<Settings>(), s::<ApplyResult>()),
+            "connections.list": m(s::<Empty>(), s::<Vec<ConnectionInfo>>()),
+            "logs.tail": m(s::<LogsTailParams>(), s::<Vec<LogEntry>>()),
         },
-        "events": { "state": s::<Status>(), "traffic": s::<Traffic>() },
+        "events": {
+            "state": s::<Status>(),
+            "traffic": s::<Traffic>(),
+            "log": s::<LogEntry>(),
+        },
     })
 }
 
@@ -295,5 +449,14 @@ mod tests {
     fn enums_use_snake_case() {
         assert_eq!(serde_json::to_string(&Mode::SystemProxy).unwrap(), r#""system_proxy""#);
         assert_eq!(serde_json::to_string(&State::Running).unwrap(), r#""running""#);
+    }
+
+    #[test]
+    fn minimal_settings_deserializes_with_defaults() {
+        let s: Settings = serde_json::from_value(json!({ "kill_switch": true })).unwrap();
+        assert!(s.kill_switch);
+        assert!(!s.allow_lan);
+        assert_eq!(s.proxy_port, None);
+        assert_eq!(s.remote_dns, "https://1.1.1.1/dns-query");
     }
 }

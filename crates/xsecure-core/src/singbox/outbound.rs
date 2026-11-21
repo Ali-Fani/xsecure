@@ -56,7 +56,7 @@ fn tls(sec: &Security) -> Option<Value> {
     }
 }
 
-fn transport(t: &Transport) -> Result<Option<Value>, BuildError> {
+fn transport(t: &Transport, security: &Security) -> Result<Option<Value>, BuildError> {
     let host = |h: &Option<String>| h.as_ref().filter(|h| !h.is_empty()).cloned();
     Ok(match t {
         Transport::Tcp => None,
@@ -82,53 +82,89 @@ fn transport(t: &Transport) -> Result<Option<Value>, BuildError> {
             }
             Some(v)
         }
+        Transport::Quic => {
+            if matches!(security, Security::None) {
+                return Err(BuildError::Unsupported("quic transport requires TLS"));
+            }
+            Some(json!({"type": "quic"}))
+        }
         Transport::Xhttp { .. } => return Err(BuildError::Unsupported("xhttp transport (needs the xray sidecar)")),
     })
 }
 
+fn put_mux(o: &mut Map<String, Value>, mux: bool) {
+    if mux {
+        o.insert("multiplex".into(), json!({"enabled": true, "protocol": "h2mux"}));
+    }
+}
+
 pub(super) fn build(p: &Profile) -> Result<Proxy, BuildError> {
+    build_tagged(p, "proxy")
+}
+
+pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> {
     if p.server.is_empty() {
         return Err(BuildError::Empty("profile server"));
     }
     let mut o = Map::new();
-    o.insert("tag".into(), json!("proxy"));
+    o.insert("tag".into(), json!(tag));
     o.insert("server".into(), json!(p.server));
     o.insert("server_port".into(), json!(p.port));
     let ty = |o: &mut Map<String, Value>, t: &str| o.insert("type".into(), json!(t));
     match &p.protocol {
-        Protocol::Vless { uuid, flow, security, transport: tr } => {
+        Protocol::Vless { uuid, flow, security, transport: tr, mux } => {
             ty(&mut o, "vless");
             o.insert("uuid".into(), json!(uuid));
             put(&mut o, "flow", some_str(flow));
             put(&mut o, "tls", tls(security));
-            put(&mut o, "transport", transport(tr)?);
+            put(&mut o, "transport", transport(tr, security)?);
+            put_mux(&mut o, *mux);
         }
-        Protocol::Vmess { uuid, alter_id, cipher, security, transport: tr } => {
+        Protocol::Vmess { uuid, alter_id, cipher, security, transport: tr, mux } => {
             ty(&mut o, "vmess");
             o.insert("uuid".into(), json!(uuid));
             o.insert("alter_id".into(), json!(alter_id));
             o.insert("security".into(), json!(if cipher.is_empty() { "auto" } else { cipher }));
             put(&mut o, "tls", tls(security));
-            put(&mut o, "transport", transport(tr)?);
+            put(&mut o, "transport", transport(tr, security)?);
+            put_mux(&mut o, *mux);
         }
-        Protocol::Trojan { password, security, transport: tr } => {
+        Protocol::Trojan { password, security, transport: tr, mux } => {
             ty(&mut o, "trojan");
             o.insert("password".into(), json!(password));
             put(&mut o, "tls", tls(security));
-            put(&mut o, "transport", transport(tr)?);
+            put(&mut o, "transport", transport(tr, security)?);
+            put_mux(&mut o, *mux);
         }
-        Protocol::Shadowsocks { method, password, plugin, plugin_opts } => {
+        Protocol::Shadowsocks { method, password, plugin, plugin_opts, mux } => {
             ty(&mut o, "shadowsocks");
             o.insert("method".into(), json!(method));
             o.insert("password".into(), json!(password));
             put(&mut o, "plugin", some_str(plugin));
             put(&mut o, "plugin_opts", some_str(plugin_opts));
+            put_mux(&mut o, *mux);
         }
         Protocol::Hysteria2 { password, sni, insecure, obfs_password } => {
             ty(&mut o, "hysteria2");
             o.insert("password".into(), json!(password));
             put(&mut o, "obfs", some_str(obfs_password).map(|pw| json!({"type": "salamander", "password": pw})));
             let mut t = json!({"enabled": true, "alpn": ["h3"]});
+            put(t.as_object_mut().expect("object"), "server_name", some_str(sni));
+            if *insecure {
+                t["insecure"] = json!(true);
+            }
+            o.insert("tls".into(), t);
+        }
+        Protocol::Hysteria { auth, up_mbps, down_mbps, obfs, sni, alpn, insecure } => {
+            ty(&mut o, "hysteria");
+            o.insert("up_mbps".into(), json!(up_mbps));
+            o.insert("down_mbps".into(), json!(down_mbps));
+            put(&mut o, "auth_str", some_str(auth));
+            put(&mut o, "obfs", some_str(obfs));
+            let mut t = json!({"enabled": true});
+            if !alpn.is_empty() {
+                t["alpn"] = json!(alpn);
+            }
             put(t.as_object_mut().expect("object"), "server_name", some_str(sni));
             if *insecure {
                 t["insecure"] = json!(true);
@@ -150,6 +186,36 @@ pub(super) fn build(p: &Profile) -> Result<Proxy, BuildError> {
             // Inline key material, never `private_key_path`: no service-side file reads (ADR 0003).
             put(&mut o, "private_key", some_str(private_key));
         }
+        Protocol::AnyTls { password, security } => {
+            let t = tls(security).ok_or(BuildError::Unsupported("anytls requires TLS"))?;
+            ty(&mut o, "anytls");
+            o.insert("password".into(), json!(password));
+            o.insert("tls".into(), t);
+        }
+        Protocol::ShadowTls { version, password, security } => {
+            let t = tls(security).ok_or(BuildError::Unsupported("shadowtls requires TLS"))?;
+            ty(&mut o, "shadowtls");
+            o.insert("version".into(), json!(version));
+            put(&mut o, "password", some_str(password));
+            o.insert("tls".into(), t);
+        }
+        Protocol::Naive { .. } => {
+            return Err(BuildError::Unsupported(
+                "naive outbound requires libcronet.dll (not bundled with sing-box 1.14.4)",
+            ));
+        }
+        Protocol::Socks { username, password } => {
+            ty(&mut o, "socks");
+            o.insert("version".into(), json!("5"));
+            put(&mut o, "username", some_str(username));
+            put(&mut o, "password", some_str(password));
+        }
+        Protocol::Http { username, password, tls: sec } => {
+            ty(&mut o, "http");
+            put(&mut o, "username", some_str(username));
+            put(&mut o, "password", some_str(password));
+            put(&mut o, "tls", tls(sec));
+        }
         Protocol::WireGuard { private_key, peer_public_key, pre_shared_key, local_addresses, mtu, reserved } => {
             let mut peer = Map::new();
             peer.insert("address".into(), json!(p.server));
@@ -160,7 +226,7 @@ pub(super) fn build(p: &Profile) -> Result<Proxy, BuildError> {
             put(&mut peer, "reserved", reserved.map(|r| json!(r)));
             let mut e = Map::new();
             e.insert("type".into(), json!("wireguard"));
-            e.insert("tag".into(), json!("proxy"));
+            e.insert("tag".into(), json!(tag));
             e.insert("address".into(), json!(local_addresses));
             e.insert("private_key".into(), json!(private_key));
             put(&mut e, "mtu", mtu.map(|m| json!(m)));

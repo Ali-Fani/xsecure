@@ -3,7 +3,7 @@
 //! Data-only model for `xsecure-core`.
 //!
 //! This crate makes no OS calls. It holds the profile and split-tunnel models,
-//! plus (later) the share-link parsers and config generators.
+//! share-link/WireGuard parsers, share-link exporter, and sing-box config generator.
 
 pub mod links;
 pub mod profile;
@@ -11,8 +11,12 @@ pub mod protocol;
 pub mod singbox;
 pub mod split_tunnel;
 
-pub use links::{LinkError, parse_link, parse_many};
+pub use links::{LinkError, parse_link, parse_many, parse_wireguard_conf, to_link};
 pub use profile::{Profile, Protocol, Security, Transport};
 pub use protocol::ProtocolKind;
-pub use split_tunnel::{AppMatch, DomainMatch, SplitMode, SplitTunnel};
-pub use singbox::{BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, build_config};
+pub use singbox::{
+    BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, build_config,
+    build_group_config, build_urltest_config, build_user_rule_sets, validate_dns_url,
+    validate_rule_set_template, validate_split,
+};
+pub use split_tunnel::{AppMatch, DomainMatch, RouteMatch, SplitMode, SplitTunnel, match_host};

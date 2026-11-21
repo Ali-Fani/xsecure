@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Finds the sing-box TUN adapter's LUID for the kill switch: by its fixed alias
-//! (`xsecure_core::TUN_NAME`), falling back to the address core assigns it (`TUN_ADDR`).
+//! Finds the sing-box TUN adapter's LUID for the kill switch and checks for conflicting VPN adapters.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+    IP_ADAPTER_ADDRESSES_LH,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
 
 /// First address of the TUN inbound in `xsecure_core::singbox` (`172.19.0.1/30`).
@@ -32,7 +33,16 @@ pub fn luid_by_alias(name: &str) -> Option<u64> {
     (unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut l) } == 0).then_some(unsafe { l.Value })
 }
 
-fn luid_by_addr() -> Option<u64> {
+fn pwstr(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: Windows API strings are NUL-terminated.
+    let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+fn for_each_adapter(mut f: impl FnMut(&IP_ADAPTER_ADDRESSES_LH) -> bool) {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut len = 16 * 1024u32;
     // u64 backing keeps the buffer 8-byte aligned for IP_ADAPTER_ADDRESSES_LH.
@@ -45,29 +55,66 @@ fn luid_by_addr() -> Option<u64> {
         match rc {
             0 => {
                 // SAFETY: on success the buffer holds a valid linked list living as long as buf.
-                let mut a = p as *const windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
+                let mut a = p as *const IP_ADAPTER_ADDRESSES_LH;
                 while !a.is_null() {
                     let ad = unsafe { &*a };
-                    let mut u = ad.FirstUnicastAddress;
-                    while !u.is_null() {
-                        let ua = unsafe { &*u };
-                        let sa = ua.Address.lpSockaddr;
-                        if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
-                            let v4 = unsafe { &*(sa as *const SOCKADDR_IN) };
-                            let ip = Ipv4Addr::from(u32::from_be(unsafe { v4.sin_addr.S_un.S_addr }));
-                            if ip == TUN_ADDR {
-                                return Some(unsafe { ad.Luid.Value });
-                            }
-                        }
-                        u = ua.Next;
+                    if !f(ad) {
+                        return;
                     }
                     a = ad.Next;
                 }
-                return None;
+                return;
             }
             111 => continue, // ERROR_BUFFER_OVERFLOW: len now holds the size needed
-            _ => return None,
+            _ => return,
         }
     }
-    None
+}
+
+fn luid_by_addr() -> Option<u64> {
+    let mut found = None;
+    for_each_adapter(|ad| {
+        let mut u = ad.FirstUnicastAddress;
+        while !u.is_null() {
+            let ua = unsafe { &*u };
+            let sa = ua.Address.lpSockaddr;
+            if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
+                let v4 = unsafe { &*(sa as *const SOCKADDR_IN) };
+                let ip = Ipv4Addr::from(u32::from_be(unsafe { v4.sin_addr.S_un.S_addr }));
+                if ip == TUN_ADDR {
+                    found = Some(unsafe { ad.Luid.Value });
+                    return false;
+                }
+            }
+            u = ua.Next;
+        }
+        true
+    });
+    found
+}
+
+/// Detect active third-party VPN adapters/drivers that can interfere with sing-box process matching
+/// or TUN routing (ADR 0005). Ignores xsecure's own TUN adapters.
+pub fn detect_conflicting_vpns() -> Vec<String> {
+    const VENDORS: [&str; 7] =
+        ["windscribe", "mullvad", "expressvpn", "nordlynx", "protonvpn", "openvpn", "wintun"];
+    let mut found = BTreeSet::new();
+    for_each_adapter(|ad| {
+        let friendly = pwstr(ad.FriendlyName);
+        let desc = pwstr(ad.Description);
+        let fl = friendly.to_ascii_lowercase();
+        if fl == xsecure_core::TUN_NAME || fl == "xsecure-tun2" {
+            return true;
+        }
+        let dl = desc.to_ascii_lowercase();
+        let active = ad.OperStatus == IfOperStatusUp;
+        if let Some(v) = VENDORS.iter().find(|&&k| fl.contains(k) || dl.contains(k))
+            && (active || *v == "windscribe")
+        {
+            let label = if !friendly.is_empty() { friendly } else { desc };
+            found.insert(label);
+        }
+        true
+    });
+    found.into_iter().collect()
 }

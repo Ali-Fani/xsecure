@@ -555,6 +555,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xsecure-native-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys",
+ "xsecure-ipc",
+]
+
+[[package]]
 name = "xsecure-service"
 version = "0.1.0"
 dependencies = [

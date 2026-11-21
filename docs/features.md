@@ -41,7 +41,7 @@ Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.m
 | WireGuard | sing-box (`endpoints`, userspace) | v1 |
 | SSH | sing-box | v1 |
 | AnyTLS, ShadowTLS | sing-box | v1 |
-| Naive | sing-box, if the pinned version supports it | v1 |
+| Naive | sing-box, if the pinned version supports it (`naive+https://`/`naive+quic://` links parse & export; connecting deferred until `libcronet.dll` is bundled) | v1 |
 | SOCKS5 / HTTP upstream proxies | sing-box | v1 |
 | Tor (+ bridges) | tor sidecar | v1 |
 | Psiphon | psiphon sidecar | v1 |
@@ -91,6 +91,7 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | Match domains: exact, suffix, keyword, regex | v1 |
 | GeoIP and GeoSite (remote rule-sets, cached) | v1 |
 | Several routing profiles, switchable from the tray | v1 |
+| Changes apply while connected: matcher edits live, server switch live, other changes by an automatic engine restart ([ADR 0005](adr/0005-split-tunneling-model.md)) | v1 (spike first) |
 | Presets (for example "Iran direct", "Bypass LAN", "Only browsers") | v1 |
 | Import and export rules as a file | v1.x |
 | Block list (ads, trackers) | v1.x |
@@ -121,6 +122,27 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | Localisation: English, Persian (RTL) | v1 |
 | Encrypted profile backup/export (password-protected file) | Later |
 
+## Browser extension (Chrome, Edge, Firefox, [ADR 0009](adr/0009-browser-extension.md))
+
+Talks to the service through a native-messaging host (`xsecure-native-host.exe`) that only allows a fixed set of methods. It never reads credentials or exports profiles.
+
+| Feature | Scope |
+|---|---|
+| Toolbar badge with connection state and latency | v1 |
+| Popup: connect/disconnect, server picker (groups, search, ping, Auto fastest), mode, routing-profile switcher | v1 |
+| Current site: route indicator (via VPN / direct, and which rule matched) | v1 |
+| One-click **Via VPN** / **Direct** for the current site (registrable domain or exact host), mapped onto the active routing profile | v1 |
+| Related domains: add the CDN/API hosts the tab loaded with one click | v1 |
+| Context menus: route site, import a selected share link, add a selected URL as a subscription (with confirmation) | v1 |
+| Browser-only mode: proxy just this browser through the local SOCKS port, Windows proxy untouched | v1 |
+| WebRTC leak protection while connected | v1 |
+| Keyboard shortcut to toggle; English and Persian (RTL) | v1 |
+| Rule edits apply live without reconnecting (service-wide, [ADR 0005](adr/0005-split-tunneling-model.md)) | v1 |
+| "Blocked here? Try via VPN" hint on failed page loads | v1.x |
+| Temporary rules (session / 1 hour) | v1.x |
+| Per-site PAC routing in browser-only mode | v1.x |
+| Safari | Later |
+
 ## Not planned
 
 - Root-only Android tricks (SNI spoofing and similar)
@@ -132,6 +154,7 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 - v1 scope is now large. Suggested internal milestones, all before the v1 release:
   - **M1:** sing-box outbounds + split tunneling
   - **M2:** SOCKS sidecars (xray, tor, psiphon)
+  - **M1b:** live apply of routing/settings changes while connected (service-wide, used by the app and the extension, [ADR 0005](adr/0005-split-tunneling-model.md)), then the browser extension and native-messaging host ([ADR 0009](adr/0009-browser-extension.md)). It only needs M1 features, so it can land before M2; it starts with the live rule-set reload spike.
   - **M3:** AmneziaWG and OpenConnect sidecars, OpenVPN and IKEv2 kernel tunnels, and the Windscribe/Mullvad driver backends (after the VM spike in ADR 0006)
 - Installer: MSIX or MSI. This affects service registration and auto-update. The DCO driver and the two split-tunnel kernel services favour MSI.
 - Verify the psiphon-tunnel-core and tunsocks licenses ([ADR 0008](adr/0008-license-gpl-2.md)).

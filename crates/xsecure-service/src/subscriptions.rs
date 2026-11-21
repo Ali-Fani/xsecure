@@ -4,12 +4,14 @@
 //!
 //! The URL is user input and the body is untrusted, while we run as SYSTEM: only public
 //! https hosts are accepted, redirects are followed manually (max 5) with each hop validated,
+//! DNS resolutions are checked against private/loopback ranges before connecting directly,
 //! and the body is size-capped while streaming.
 
 use std::ffi::c_void;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -18,6 +20,7 @@ use xsecure_core::{LinkError, Profile};
 use crate::store::MAX_INPUT;
 
 const MAX_REDIRECTS: usize = 5;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
@@ -25,6 +28,8 @@ pub struct FetchOptions {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub allow_http: bool,
+    /// Optional HTTP proxy (`http://127.0.0.1:port`) used when fetching through the active engine.
+    pub proxy: Option<String>,
 }
 
 impl Default for FetchOptions {
@@ -34,6 +39,7 @@ impl Default for FetchOptions {
             timeout: Duration::from_secs(20),
             max_bytes: MAX_INPUT,
             allow_http: false,
+            proxy: None,
         }
     }
 }
@@ -106,10 +112,46 @@ fn v6_blocked(a: Ipv6Addr) -> bool {
         || (s[0] & 0xFFC0) == 0xFE80 // link local
 }
 
+pub fn ip_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4_blocked(v4),
+        IpAddr::V6(v6) => v6_blocked(v6),
+    }
+}
+
+/// Validate a resolved IP slice (reject empty or any private/loopback/link-local/CGNAT address).
+pub fn validate_resolved_ips(ips: &[IpAddr]) -> Result<(), FetchError> {
+    if ips.is_empty() {
+        return bad("cannot resolve host");
+    }
+    if ips.iter().copied().any(ip_blocked) {
+        return bad("host resolves to private address");
+    }
+    Ok(())
+}
+
+/// Resolve a non-literal hostname with a bounded timeout and reject private targets before connecting.
+fn verify_resolved_host(host: &str, port: u16) -> Result<(), FetchError> {
+    let bare = host.trim_matches(['[', ']']);
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let h = bare.to_string();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let res = (h.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.map(|sa| sa.ip()).collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(DNS_TIMEOUT) {
+        Ok(Ok(ips)) => validate_resolved_ips(&ips),
+        Ok(Err(_)) => bad("cannot resolve host"),
+        Err(_) => Err(FetchError::Timeout),
+    }
+}
+
 /// Validate a subscription URL (initial or redirect target) and split it for WinHTTP.
-// shortcut: only IP *literals* and `localhost` are checked; a public hostname that resolves
-// to a private address (DNS rebinding) is not. Fix by resolving first and connecting to the
-// vetted IP (or a WinHTTP resolve hook) before this ships beyond user-supplied URLs.
 pub fn validate_url(url: &str, allow_http: bool) -> Result<ParsedUrl, FetchError> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
         return bad("illegal character");
@@ -198,13 +240,26 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn open_session(ua: &str, timeout: Duration) -> Result<Handle, FetchError> {
+fn open_session(ua: &str, timeout: Duration, proxy: Option<&str>) -> Result<Handle, FetchError> {
     let ua = wide(ua);
-    let mut s = Handle(unsafe { WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0) });
-    if s.0.is_null() {
-        // Automatic proxy needs Windows 8.1+; fall back to the default proxy config.
-        s = Handle(unsafe { WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0) });
-    }
+    let mut s = if let Some(p) = proxy {
+        let pw = wide(p);
+        let bypass = wide("<local>");
+        Handle(unsafe {
+            WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw.as_ptr(), bypass.as_ptr(), 0)
+        })
+    } else {
+        let mut h = Handle(unsafe {
+            WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
+        });
+        if h.0.is_null() {
+            // Automatic proxy needs Windows 8.1+; fall back to the default proxy config.
+            h = Handle(unsafe {
+                WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0)
+            });
+        }
+        h
+    };
     if s.0.is_null() {
         return Err(last_err());
     }
@@ -212,6 +267,7 @@ fn open_session(ua: &str, timeout: Duration) -> Result<Handle, FetchError> {
     if unsafe { WinHttpSetTimeouts(s.0, ms, ms, ms, ms) } == 0 {
         return Err(last_err());
     }
+    let _ = &mut s;
     Ok(s)
 }
 
@@ -219,8 +275,11 @@ fn open_session(ua: &str, timeout: Duration) -> Result<Handle, FetchError> {
 pub fn fetch(url: &str, opts: &FetchOptions) -> Result<String, FetchError> {
     let deadline = Instant::now() + opts.timeout;
     let mut target = validate_url(url, opts.allow_http)?;
-    let session = open_session(&opts.user_agent, opts.timeout)?;
+    let session = open_session(&opts.user_agent, opts.timeout, opts.proxy.as_deref())?;
     for _ in 0..=MAX_REDIRECTS {
+        if opts.proxy.is_none() {
+            verify_resolved_host(&target.host, target.port)?;
+        }
         match fetch_once(&session, &target, opts, deadline)? {
             Hop::Body(b) => return String::from_utf8(b).map_err(|_| FetchError::NotUtf8),
             Hop::Redirect(loc) => {
@@ -313,5 +372,20 @@ fn fetch_once(session: &Handle, t: &ParsedUrl, opts: &FetchOptions, deadline: In
             return Err(FetchError::TooLarge(opts.max_bytes));
         }
         body.extend_from_slice(&chunk[..n as usize]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_ip_ssrf_check() {
+        assert!(validate_resolved_ips(&[]).is_err());
+        assert!(validate_resolved_ips(&["127.0.0.1".parse().unwrap()]).is_err());
+        assert!(validate_resolved_ips(&["1.1.1.1".parse().unwrap(), "10.0.0.1".parse().unwrap()]).is_err());
+        assert!(validate_resolved_ips(&["::1".parse().unwrap()]).is_err());
+        assert!(validate_resolved_ips(&["::ffff:192.168.1.1".parse().unwrap()]).is_err());
+        assert!(validate_resolved_ips(&["1.1.1.1".parse().unwrap(), "2606:4700::1111".parse().unwrap()]).is_ok());
     }
 }

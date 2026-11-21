@@ -5,3 +5,4 @@
 
 ui/windows/**/bin/
 ui/windows/**/obj/
+/extensions/browser/dist/

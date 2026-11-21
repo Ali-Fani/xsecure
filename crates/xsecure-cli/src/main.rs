@@ -21,9 +21,10 @@ fn main() {
 }
 
 #[cfg(windows)]
-const USAGE: &str = "usage: xsecure status | list | import <file> | remove <id> | connect <id> [--tun] | disconnect | watch
-       xsecure subs add <name> <url> | subs list | subs remove <id> | subs refresh [id]
-       xsecure ping [id...] | killswitch on|off|status";
+const USAGE: &str = "usage: xsecure status | list | import <file> | export <id> | remove <id> | connect <id|auto> [--tun] | disconnect | watch
+       xsecure subs add <name> <url> [user-agent] | subs list | subs remove <id> | subs refresh [id]
+       xsecure ping [id...] | urltest [id...] | killswitch on|off|status | proxy-port [auto|<1024-65535>]
+       xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]";
 
 #[cfg(windows)]
 struct Client {
@@ -101,10 +102,41 @@ fn parse<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> Result<T, Stri
 }
 
 #[cfg(windows)]
+fn probe_profiles(method: &str, ids: &[&str], chunk_size: usize) -> Result<(), String> {
+    let mut c = Client::open()?;
+    let ids: Vec<String> = if ids.is_empty() {
+        let list: Vec<ipc::ProfileSummary> = parse(c.call("profiles.list", serde_json::json!({}))?)?;
+        list.into_iter().map(|p| p.id).collect()
+    } else {
+        ids.iter().map(|s| s.to_string()).collect()
+    };
+    for chunk in ids.chunks(chunk_size) {
+        let r: Vec<ipc::PingEntry> = parse(c.call(method, serde_json::json!({ "ids": chunk }))?)?;
+        for e in r {
+            match (e.ms, e.error) {
+                (Some(ms), _) => println!("{}  {ms} ms", e.id),
+                (None, err) => println!("{}  {}", e.id, err.unwrap_or_default()),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn show_status(s: &ipc::Status) {
     let state = serde_json::to_value(s.state).unwrap();
+    let mode = s
+        .mode
+        .map(|m| match m {
+            ipc::Mode::Tun => " mode=tun",
+            ipc::Mode::SystemProxy => " mode=system_proxy",
+        })
+        .unwrap_or("");
+    let proxy = s.proxy_port.map(|p| format!(" proxy=127.0.0.1:{p}")).unwrap_or_default();
     let delay = s.delay_ms.map(|d| format!(" delay={d}ms")).unwrap_or_default();
-    println!("state: {}{delay}{}", state.as_str().unwrap_or("?"), if s.detail.is_empty() { String::new() } else { format!(" ({})", s.detail) });
+    let detail = if s.detail.is_empty() { String::new() } else { format!(" ({})", s.detail) };
+    let warning = s.warning.as_deref().map(|w| format!(" [warning: {w}]")).unwrap_or_default();
+    println!("state: {}{mode}{proxy}{delay}{detail}{warning}", state.as_str().unwrap_or("?"));
 }
 
 #[cfg(windows)]
@@ -125,7 +157,8 @@ fn run(args: &[String]) -> Result<(), String> {
         ["list"] => {
             let list: Vec<ipc::ProfileSummary> = parse(Client::open()?.call("profiles.list", json!({}))?)?;
             for p in list {
-                println!("{}  {:<11} {}:{}  {}", p.id, p.protocol, p.server, p.port, p.name);
+                let grp = p.group.as_deref().map(|g| format!(" [{g}]")).unwrap_or_default();
+                println!("{}  {:<11} {}:{}  {}{grp}", p.id, p.protocol, p.server, p.port, p.name);
             }
         }
         ["import", file] => {
@@ -134,9 +167,16 @@ fn run(args: &[String]) -> Result<(), String> {
             for id in &r.added {
                 println!("added {id}");
             }
+            if r.duplicates > 0 {
+                println!("skipped {} duplicate(s)", r.duplicates);
+            }
             for e in &r.errors {
                 println!("rejected: {e}");
             }
+        }
+        ["export", id] => {
+            let r: ipc::ExportResult = parse(Client::open()?.call("profiles.export", json!({ "id": id }))?)?;
+            println!("{}", r.link);
         }
         ["remove", id] => {
             Client::open()?.call("profiles.remove", json!({ "id": id }))?;
@@ -144,8 +184,9 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         ["connect", id, rest @ ..] if rest.is_empty() || rest == ["--tun"] => {
             let mode = if rest.is_empty() { "system_proxy" } else { "tun" };
+            let profile_id = if *id == "auto" { "__auto__" } else { *id };
             let mut c = Client::open()?;
-            c.call("connect", json!({ "profile_id": id, "mode": mode }))?;
+            c.call("connect", json!({ "profile_id": profile_id, "mode": mode }))?;
             show_status(&parse(c.call("status", json!({}))?)?);
         }
         ["disconnect"] => {
@@ -154,6 +195,11 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         ["subs", "add", name, url] => {
             let r: ipc::IdParams = parse(Client::open()?.call("subscriptions.add", json!({ "name": name, "url": url }))?)?;
+            println!("added {}", r.id);
+        }
+        ["subs", "add", name, url, ua] => {
+            let r: ipc::IdParams =
+                parse(Client::open()?.call("subscriptions.add", json!({ "name": name, "url": url, "user_agent": ua }))?)?;
             println!("added {}", r.id);
         }
         ["subs", "list"] => {
@@ -178,32 +224,87 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        ["ping", ids @ ..] => {
-            let mut c = Client::open()?;
-            let ids: Vec<String> = if ids.is_empty() {
-                let list: Vec<ipc::ProfileSummary> = parse(c.call("profiles.list", json!({}))?)?;
-                list.into_iter().map(|p| p.id).collect()
-            } else {
-                ids.iter().map(|s| s.to_string()).collect()
-            };
-            // The service caps one request at 200 ids.
-            for chunk in ids.chunks(200) {
-                let r: Vec<ipc::PingEntry> = parse(c.call("profiles.ping", json!({ "ids": chunk }))?)?;
-                for e in r {
-                    match (e.ms, e.error) {
-                        (Some(ms), _) => println!("{}  {ms} ms", e.id),
-                        (None, err) => println!("{}  {}", e.id, err.unwrap_or_default()),
-                    }
-                }
-            }
-        }
+        ["ping", ids @ ..] => probe_profiles("profiles.ping", ids, 200)?,
+        ["urltest", ids @ ..] => probe_profiles("profiles.urltest", ids, 50)?,
         ["killswitch", "status"] => {
             let s: ipc::Settings = parse(Client::open()?.call("settings.get", json!({}))?)?;
             println!("kill switch: {}", if s.kill_switch { "on" } else { "off" });
         }
         ["killswitch", v @ ("on" | "off")] => {
-            Client::open()?.call("settings.set", json!({ "kill_switch": *v == "on" }))?;
+            let mut c = Client::open()?;
+            let mut s: ipc::Settings = parse(c.call("settings.get", json!({}))?)?;
+            s.kill_switch = *v == "on";
+            c.call("settings.set", serde_json::to_value(s).unwrap())?;
             println!("kill switch: {v}");
+        }
+        ["proxy-port"] => {
+            let s: ipc::Settings = parse(Client::open()?.call("settings.get", json!({}))?)?;
+            match s.proxy_port {
+                Some(p) => println!("proxy port: {p}"),
+                None => println!("proxy port: auto"),
+            }
+        }
+        ["proxy-port", v] => {
+            let port = if *v == "auto" {
+                None
+            } else {
+                let p = v
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p >= 1024)
+                    .ok_or("proxy port must be 1024-65535 or 'auto'")?;
+                Some(p)
+            };
+            let mut c = Client::open()?;
+            let mut s: ipc::Settings = parse(c.call("settings.get", json!({}))?)?;
+            s.proxy_port = port;
+            c.call("settings.set", serde_json::to_value(s).unwrap())?;
+            match port {
+                Some(p) => println!("proxy port: {p}"),
+                None => println!("proxy port: auto"),
+            }
+        }
+        ["match", host] => {
+            let r: ipc::RouteMatchResult = parse(Client::open()?.call("routing.match", json!({ "host": host }))?)?;
+            match r.rule {
+                Some(rule) => println!("{} ({rule})", r.outbound),
+                None => println!("{}", r.outbound),
+            }
+        }
+        ["route-add", kind @ ("exact" | "suffix" | "keyword"), domain] => {
+            let entry = match *kind {
+                "exact" => json!({ "Exact": domain }),
+                "suffix" => json!({ "Suffix": domain }),
+                _ => json!({ "Keyword": domain }),
+            };
+            let r: ipc::ApplyResult =
+                parse(Client::open()?.call("routing.add_domains", json!({ "domains": [entry] }))?)?;
+            let applied = serde_json::to_value(r.applied).unwrap();
+            println!("applied: {}", applied.as_str().unwrap_or("?"));
+        }
+        ["connections"] => {
+            let list: Vec<ipc::ConnectionInfo> = parse(Client::open()?.call("connections.list", json!({}))?)?;
+            for c in list {
+                let dst = if c.host.is_empty() { c.dst_ip } else { c.host };
+                println!(
+                    "{}  {}  {}:{}  {}  {}  ↑{} ↓{}",
+                    c.network,
+                    c.process,
+                    dst,
+                    c.dst_port,
+                    c.rule,
+                    c.chains.join("->"),
+                    human(c.upload),
+                    human(c.download)
+                );
+            }
+        }
+        ["logs", rest @ ..] if rest.len() <= 1 => {
+            let limit = rest.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
+            let list: Vec<ipc::LogEntry> = parse(Client::open()?.call("logs.tail", json!({ "limit": limit }))?)?;
+            for l in list {
+                println!("{} {:<5} [{}] {}", l.ts, l.level, l.source, l.message);
+            }
         }
         ["watch"] => {
             let mut c = Client::open()?;
@@ -214,6 +315,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     Some("traffic") => {
                         let t: ipc::Traffic = parse(v["data"].clone())?;
                         println!("traffic: up {}/s down {}/s (total up {} down {})", human(t.up_bps), human(t.down_bps), human(t.up_total), human(t.down_total));
+                    }
+                    Some("log") => {
+                        let l: ipc::LogEntry = parse(v["data"].clone())?;
+                        println!("log: {} {} [{}] {}", l.ts, l.level, l.source, l.message);
                     }
                     _ => {}
                 }

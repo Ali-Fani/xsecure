@@ -20,6 +20,8 @@ fn opts(mode: ConnectMode) -> BuildOptions {
         rule_set_base_url: RuleSetUrls::default(),
         tun_ipv6: true,
         tun_name: None,
+        cache_path: None,
+        user_rule_set_paths: None,
     }
 }
 
@@ -68,6 +70,7 @@ fn vless_reality_tun_off() {
                 fingerprint: None,
             },
             transport: Transport::Tcp,
+            mux: false,
         },
     );
     golden("vless_reality_tun_off", &build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap());
@@ -83,13 +86,14 @@ fn vmess_ws_system_proxy() {
             cipher: "auto".into(),
             security: tls(),
             transport: Transport::Ws { path: "/ws".into(), host: Some("cdn.example.org".into()) },
+            mux: false,
         },
     );
     golden("vmess_ws_system_proxy", &build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::SystemProxy)).unwrap());
 }
 
 fn trojan() -> Profile {
-    profile("tj.example.org", Protocol::Trojan { password: "pw".into(), security: tls(), transport: Transport::Grpc { service_name: "svc".into() } })
+    profile("tj.example.org", Protocol::Trojan { password: "pw".into(), security: tls(), transport: Transport::Grpc { service_name: "svc".into() }, mux: false })
 }
 
 #[test]
@@ -155,6 +159,7 @@ fn xhttp_vless_sidecar() {
             flow: None,
             security: tls(),
             transport: Transport::Xhttp { path: "/x".into(), host: None, mode: None },
+            mux: false,
         },
     );
     assert_eq!(build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::Tun)), Err(BuildError::MissingSidecar));
@@ -228,7 +233,9 @@ fn check_refs(name: &str, cfg: &Value) {
         }
     }
     for s in cfg["route"]["rule_set"].as_array().into_iter().flatten() {
-        must(&outs, &s["download_detour"], "download_detour");
+        if s["type"] == "remote" {
+            must(&outs, &s["download_detour"], "download_detour");
+        }
     }
 }
 
@@ -245,4 +252,278 @@ fn tun_without_ipv6() {
 fn tun_dual_stack_has_no_dns_strategy() {
     let cfg = build_config(&trojan(), &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap();
     assert!(cfg["dns"].get("strategy").is_none());
+}
+
+#[test]
+fn unsupported_outbound_guards() {
+    let o = opts(ConnectMode::SystemProxy);
+    let s = split(SplitMode::Off);
+    let naive = Profile {
+        name: "n".into(),
+        server: "n.example".into(),
+        port: 443,
+        protocol: Protocol::Naive { username: None, password: None, quic: false, sni: None, insecure: false },
+    };
+    assert!(matches!(build_config(&naive, &s, &o), Err(BuildError::Unsupported(_))));
+
+    let quic_no_tls = Profile {
+        name: "q".into(),
+        server: "q.example".into(),
+        port: 443,
+        protocol: Protocol::Vless {
+            uuid: "u".into(),
+            flow: None,
+            security: Security::None,
+            transport: Transport::Quic,
+            mux: false,
+        },
+    };
+    assert!(matches!(build_config(&quic_no_tls, &s, &o), Err(BuildError::Unsupported(_))));
+
+    let anytls_no_tls = Profile {
+        name: "a".into(),
+        server: "a.example".into(),
+        port: 443,
+        protocol: Protocol::AnyTls { password: "pw".into(), security: Security::None },
+    };
+    assert!(matches!(build_config(&anytls_no_tls, &s, &o), Err(BuildError::Unsupported(_))));
+
+    let st_no_tls = Profile {
+        name: "st".into(),
+        server: "st.example".into(),
+        port: 443,
+        protocol: Protocol::ShadowTls { version: 3, password: Some("pw".into()), security: Security::None },
+    };
+    assert!(matches!(build_config(&st_no_tls, &s, &o), Err(BuildError::Unsupported(_))));
+}
+
+#[test]
+fn validators_accept_and_reject() {
+    assert!(validate_dns_url("https://1.1.1.1/dns-query").is_ok());
+    assert!(validate_dns_url("quic://dns.adguard-dns.com").is_ok());
+    assert!(validate_dns_url("tls://8.8.8.8:853").is_ok());
+    assert!(validate_dns_url("udp://1.1.1.1").is_ok());
+    assert!(validate_dns_url("ftp://1.1.1.1").is_err());
+
+    assert!(validate_rule_set_template("https://example.com/geoip-{name}.srs").is_ok());
+    assert!(validate_rule_set_template("http://example.com/geoip-{name}.srs").is_err());
+    assert!(validate_rule_set_template("https://example.com/geoip.srs").is_err());
+
+    let good_split = SplitTunnel {
+        mode: SplitMode::Exclude,
+        apps: vec![AppMatch::Name("chrome.exe".into())],
+        ips: vec!["10.0.0.0/8".into()],
+        domains: vec![DomainMatch::Suffix("ir".into())],
+        geoip: vec!["ir".into()],
+        geosite: vec!["ir".into()],
+    };
+    assert!(validate_split(&good_split).is_ok());
+    let bad_split = SplitTunnel { ips: vec!["999.999.0.1/24".into()], ..good_split };
+    assert!(matches!(validate_split(&bad_split), Err(BuildError::BadIp(_))));
+}
+
+#[test]
+fn group_urltest_new_outbounds_doq_and_cache() {
+    let tls = Security::Tls {
+        sni: Some("s.example".into()),
+        alpn: vec!["h2".into()],
+        fingerprint: Some("chrome".into()),
+        insecure: false,
+    };
+    let p0 = profile("a.example", Protocol::AnyTls { password: "pw".into(), security: tls.clone() });
+    let p1 = profile(
+        "b.example",
+        Protocol::Hysteria {
+            auth: Some("pw".into()),
+            up_mbps: 50,
+            down_mbps: 100,
+            obfs: Some("ob".into()),
+            sni: Some("b.example".into()),
+            alpn: vec!["h3".into()],
+            insecure: false,
+        },
+    );
+    let p2 = profile("c.example", Protocol::ShadowTls { version: 3, password: Some("pw".into()), security: tls.clone() });
+    let p3 = profile("d.example", Protocol::Socks { username: Some("u".into()), password: Some("p".into()) });
+    let p4 = profile("e.example", Protocol::Http { username: Some("u".into()), password: Some("p".into()), tls: tls.clone() });
+    let p5 = profile(
+        "f.example",
+        Protocol::Vless {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            flow: None,
+            security: tls,
+            transport: Transport::Quic,
+            mux: true,
+        },
+    );
+    let p6 = profile(
+        "198.51.100.1",
+        Protocol::WireGuard {
+            private_key: "cHJpdmF0ZQ==".into(),
+            peer_public_key: "cHVibGlj".into(),
+            pre_shared_key: None,
+            local_addresses: vec!["10.8.0.2/32".into()],
+            mtu: Some(1280),
+            reserved: None,
+        },
+    );
+    let mut o = opts(ConnectMode::Tun);
+    o.remote_dns = "quic://dns.adguard-dns.com".into();
+    o.cache_path = Some(r"C:\ProgramData\xsecure\cache.db".into());
+    let cfg = build_group_config(&[&p0, &p1, &p2, &p3, &p4, &p5, &p6], &split(SplitMode::Off), &o).unwrap();
+    golden("group_urltest_and_new_outbounds", &cfg);
+
+    // Single profile delegates directly to build_config (no urltest wrapper).
+    assert_eq!(build_group_config(&[&p0], &split(SplitMode::Off), &o).unwrap()["outbounds"][0]["type"], "anytls");
+    assert!(matches!(build_group_config(&[], &split(SplitMode::Off), &o), Err(BuildError::Empty(_))));
+}
+
+#[test]
+fn urltest_config_shape_and_singbox_check() {
+    let p_vless = profile(
+        "a.example",
+        Protocol::Vless {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            flow: None,
+            security: tls(),
+            transport: Transport::Tcp,
+            mux: false,
+        },
+    );
+    let p_wg = profile(
+        "198.51.100.1",
+        Protocol::WireGuard {
+            private_key: "cHJpdmF0ZQ==".into(),
+            peer_public_key: "cHVibGlj".into(),
+            pre_shared_key: None,
+            local_addresses: vec!["10.8.0.2/32".into()],
+            mtu: Some(1280),
+            reserved: None,
+        },
+    );
+
+    let cfg = build_urltest_config(
+        &[("id1", &p_vless), ("id2", &p_wg)],
+        19090,
+        "test-secret",
+        r"C:\ProgramData\xsecure\urltest.log",
+    )
+    .unwrap();
+
+    assert_eq!(cfg["inbounds"], serde_json::json!([]));
+    assert_eq!(cfg["dns"], serde_json::json!({"servers": [{"type": "local", "tag": "local"}]}));
+    assert_eq!(cfg["route"], serde_json::json!({"final": "direct", "default_domain_resolver": "local"}));
+    assert_eq!(cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:19090");
+    assert_eq!(cfg["experimental"]["clash_api"]["secret"], "test-secret");
+    assert_eq!(cfg["outbounds"][0]["tag"], "p-id1");
+    assert_eq!(cfg["outbounds"][1]["tag"], "direct");
+    assert_eq!(cfg["endpoints"][0]["tag"], "p-id2");
+
+    // Rejects empty, non-SingBox, Naive, and TLS-less Quic/AnyTls/ShadowTls.
+    assert!(matches!(build_urltest_config(&[], 19090, "s", "l.log"), Err(BuildError::Empty(_))));
+    let p_sidecar = profile(
+        "s.example",
+        Protocol::Vless {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            flow: None,
+            security: tls(),
+            transport: Transport::Xhttp { path: "/".into(), host: None, mode: None },
+            mux: false,
+        },
+    );
+    assert!(matches!(build_urltest_config(&[("s", &p_sidecar)], 19090, "s", "l.log"), Err(BuildError::NotSingBox)));
+    let p_naive = profile("n.example", Protocol::Naive { username: None, password: None, quic: false, sni: None, insecure: false });
+    assert!(matches!(build_urltest_config(&[("n", &p_naive)], 19090, "s", "l.log"), Err(BuildError::Unsupported(_))));
+
+    if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+        let tmp = std::env::temp_dir().join("xsecure-check-urltest.json");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "urltest: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn match_host_covers_modes_and_normalizes() {
+    let off = split(SplitMode::Off);
+    assert_eq!(match_host(&off, "example.com"), RouteMatch { outbound: "proxy".into(), rule: None });
+
+    let exc = SplitTunnel {
+        mode: SplitMode::Exclude,
+        apps: vec![],
+        ips: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+        domains: vec![
+            DomainMatch::Exact("Exact.Example.".into()),
+            DomainMatch::Suffix("ir".into()),
+            DomainMatch::Keyword("tracker".into()),
+        ],
+        geoip: vec![],
+        geosite: vec![],
+    };
+    assert_eq!(match_host(&exc, "10.1.2.3:443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:10.0.0.0/8".into()) });
+    assert_eq!(match_host(&exc, "[2001:db8::1]:8443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:2001:db8::/32".into()) });
+    assert_eq!(match_host(&exc, "EXACT.EXAMPLE.:443"), RouteMatch { outbound: "direct".into(), rule: Some("exact:Exact.Example.".into()) });
+    assert_eq!(match_host(&exc, "sub.shop.ir."), RouteMatch { outbound: "direct".into(), rule: Some("suffix:ir".into()) });
+    assert_eq!(match_host(&exc, "ir"), RouteMatch { outbound: "direct".into(), rule: Some("suffix:ir".into()) });
+    assert_eq!(match_host(&exc, "my-tracker.example.com"), RouteMatch { outbound: "direct".into(), rule: Some("keyword:tracker".into()) });
+    assert_eq!(match_host(&exc, "google.com"), RouteMatch { outbound: "proxy".into(), rule: None });
+
+    let inc = SplitTunnel {
+        mode: SplitMode::Include,
+        apps: vec![],
+        ips: vec![],
+        domains: vec![DomainMatch::Suffix("youtube.com".into()), DomainMatch::Regex(r"^ads\..*".into())],
+        geoip: vec!["ir".into()],
+        geosite: vec!["category-ads-all".into()],
+    };
+    assert_eq!(match_host(&inc, "www.youtube.com"), RouteMatch { outbound: "proxy".into(), rule: Some("suffix:youtube.com".into()) });
+    assert_eq!(match_host(&inc, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some(r"regex:^ads\..*".into()) });
+
+    let geo_only = SplitTunnel { geoip: vec!["ir".into()], geosite: vec![], ..split(SplitMode::Exclude) };
+    assert_eq!(match_host(&geo_only, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir".into()) });
+}
+
+#[test]
+fn user_rule_sets_build_and_pass_singbox_check() {
+    let s = SplitTunnel {
+        mode: SplitMode::Exclude,
+        apps: vec![AppMatch::Path(r"C:\Windows\notepad.exe".into()), AppMatch::Name("curl.exe".into())],
+        ips: vec!["10.0.0.0/8".into()],
+        domains: vec![DomainMatch::Exact("local.test".into()), DomainMatch::Suffix("ir".into())],
+        geoip: vec!["ir".into()],
+        geosite: vec!["ir".into()],
+    };
+    let (direct_rs, proxy_rs) = build_user_rule_sets(&s).unwrap();
+    assert_eq!(direct_rs["version"], 3);
+    assert_eq!(direct_rs["rules"].as_array().unwrap().len(), 3);
+    assert_eq!(proxy_rs, serde_json::json!({"version": 3, "rules": []}));
+
+    let tmp_dir = std::env::temp_dir().join(format!("xsecure-rs-unit-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let direct_path = tmp_dir.join("user-direct.json");
+    let proxy_path = tmp_dir.join("user-proxy.json");
+    std::fs::write(&direct_path, serde_json::to_vec(&direct_rs).unwrap()).unwrap();
+    std::fs::write(&proxy_path, serde_json::to_vec(&proxy_rs).unwrap()).unwrap();
+
+    let mut o = opts(ConnectMode::SystemProxy);
+    o.user_rule_set_paths = Some((
+        direct_path.to_string_lossy().into_owned(),
+        proxy_path.to_string_lossy().into_owned(),
+    ));
+    let cfg = build_config(&trojan(), &s, &o).unwrap();
+    check_refs("user_rule_sets", &cfg);
+
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["rule_set"] == serde_json::json!(["user-direct"]) && r["outbound"] == "direct"));
+    assert!(rules.iter().any(|r| r["rule_set"] == serde_json::json!(["user-proxy"]) && r["outbound"] == "proxy"));
+    assert!(!rules.iter().any(|r| !r["domain_suffix"].is_null()));
+
+    if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+        let cfg_path = tmp_dir.join("config.json");
+        std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&cfg_path).output().unwrap();
+        assert!(out.status.success(), "user_rule_sets: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

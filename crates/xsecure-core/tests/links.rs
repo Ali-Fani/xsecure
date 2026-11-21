@@ -2,7 +2,9 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use xsecure_core::{LinkError, Profile, Protocol, Security, Transport, parse_link, parse_many};
+use xsecure_core::{
+    LinkError, Profile, Protocol, Security, Transport, parse_link, parse_many, parse_wireguard_conf, to_link,
+};
 
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
 
@@ -16,7 +18,8 @@ fn vless_reality() {
         "vless://{UUID}@example.com:443?type=tcp&security=reality&sni=www.apple.com&fp=chrome&pbk=PUB&sid=ab12&flow=xtls-rprx-vision#My%20Node"
     ));
     assert_eq!((p.name.as_str(), p.server.as_str(), p.port), ("My Node", "example.com", 443));
-    let Protocol::Vless { uuid, flow, security, transport } = p.protocol else { panic!() };
+    let Protocol::Vless { uuid, flow, security, transport, mux } = p.protocol else { panic!() };
+    assert!(!mux);
     assert_eq!(uuid, UUID);
     assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
     assert_eq!(transport, Transport::Tcp);
@@ -79,7 +82,7 @@ fn vmess_numeric_and_string_port() {
 fn trojan_link() {
     let p = ok("trojan://p%40ss@host.io:443?sni=host.io&type=ws&path=/t#T");
     assert_eq!(p.name, "T");
-    let Protocol::Trojan { password, security, transport } = p.protocol else { panic!() };
+    let Protocol::Trojan { password, security, transport, .. } = p.protocol else { panic!() };
     assert_eq!(password, "p@ss");
     assert!(matches!(security, Security::Tls { .. })); // trojan defaults to tls
     assert!(matches!(transport, Transport::Ws { .. }));
@@ -92,7 +95,7 @@ fn shadowsocks_forms() {
     assert_eq!((p.server.as_str(), p.port, p.name.as_str()), ("1.1.1.1", 8388, "plain"));
     assert_eq!(
         p.protocol,
-        Protocol::Shadowsocks { method: "aes-256-gcm".into(), password: "pw".into(), plugin: None, plugin_opts: None }
+        Protocol::Shadowsocks { method: "aes-256-gcm".into(), password: "pw".into(), plugin: None, plugin_opts: None, mux: false }
     );
 
     let cred = URL_SAFE_NO_PAD.encode("chacha20-ietf-poly1305:pw");
@@ -232,4 +235,170 @@ fn parse_many_plain_and_base64() {
     assert!(ok_.is_empty() && bad.is_empty());
     let (ok_, bad) = parse_many("@@@@ garbage");
     assert!(ok_.is_empty() && !bad.is_empty());
+}
+
+#[test]
+fn quic_mux_and_new_protocols() {
+    let vl = ok(&format!("vless://{UUID}@h.example:443?type=quic&security=tls&sni=h.example&mux=1#Q"));
+    assert_eq!(
+        vl.protocol,
+        Protocol::Vless {
+            uuid: UUID.into(),
+            flow: None,
+            security: Security::Tls { sni: Some("h.example".into()), alpn: vec![], fingerprint: None, insecure: false },
+            transport: Transport::Quic,
+            mux: true,
+        }
+    );
+
+    let any = ok("anytls://p%3Aw@a.example:443?sni=a.example&fp=chrome&alpn=h2,http/1.1&insecure=1#A");
+    assert_eq!(
+        any.protocol,
+        Protocol::AnyTls {
+            password: "p:w".into(),
+            security: Security::Tls {
+                sni: Some("a.example".into()),
+                alpn: vec!["h2".into(), "http/1.1".into()],
+                fingerprint: Some("chrome".into()),
+                insecure: true,
+            },
+        }
+    );
+
+    let hy = ok("hysteria://hy.example:443?auth=secret&upmbps=20&downmbps=100&obfs=x&peer=s.example&alpn=h3&insecure=1#Hy1");
+    assert_eq!(
+        hy.protocol,
+        Protocol::Hysteria {
+            auth: Some("secret".into()),
+            up_mbps: 20,
+            down_mbps: 100,
+            obfs: Some("x".into()),
+            sni: Some("s.example".into()),
+            alpn: vec!["h3".into()],
+            insecure: true,
+        }
+    );
+
+    let st3 = ok("shadowtls://pw@st.example:443?version=3&sni=cdn.example#ST3");
+    assert!(matches!(st3.protocol, Protocol::ShadowTls { version: 3, password: Some(_), .. }));
+    let st1 = ok("shadowtls://st.example:443?version=1&sni=cdn.example#ST1");
+    assert!(matches!(st1.protocol, Protocol::ShadowTls { version: 1, password: None, .. }));
+    assert!(parse_link("shadowtls://st.example:443?version=4").is_err());
+
+    let nq = ok("naive+quic://u:p@n.example:443?sni=n.example&insecure=1#NQ");
+    assert_eq!(
+        nq.protocol,
+        Protocol::Naive { username: Some("u".into()), password: Some("p".into()), quic: true, sni: Some("n.example".into()), insecure: true }
+    );
+    let nh = ok("naive+https://n.example#NH");
+    assert_eq!(nh.port, 443);
+    assert!(matches!(nh.protocol, Protocol::Naive { quic: false, .. }));
+
+    let b64_cred = STANDARD.encode("u:p");
+    let sk = ok(&format!("socks5://{b64_cred}@127.0.0.1:1080#S5"));
+    assert_eq!(sk.protocol, Protocol::Socks { username: Some("u".into()), password: Some("p".into()) });
+
+    let hp = ok("http://u:p@proxy.example#HP");
+    assert_eq!(hp.port, 80);
+    assert!(matches!(hp.protocol, Protocol::Http { tls: Security::None, .. }));
+    let hps = ok("https://proxy.example:8443?sni=proxy.example#HPS");
+    assert!(matches!(hps.protocol, Protocol::Http { tls: Security::Tls { .. }, .. }));
+}
+
+#[test]
+fn wireguard_conf_import_and_parse_many() {
+    let conf = r#"
+# home vpn
+[Interface]
+PrivateKey = PRIVKEY=
+Address = 10.0.0.2/32, fd00::2/128
+MTU = 1380
+
+[Peer]
+PublicKey = PUBKEY=
+PresharedKey = PSK=
+Endpoint = [2001:db8::1]:51820
+Reserved = 1, 2, 3 ; comment
+AllowedIPs = 0.0.0.0/0
+"#;
+    let p = parse_wireguard_conf(conf, "home").unwrap();
+    assert_eq!((p.name.as_str(), p.server.as_str(), p.port), ("home", "2001:db8::1", 51820));
+    assert_eq!(
+        p.protocol,
+        Protocol::WireGuard {
+            private_key: "PRIVKEY=".into(),
+            peer_public_key: "PUBKEY=".into(),
+            pre_shared_key: Some("PSK=".into()),
+            local_addresses: vec!["10.0.0.2/32".into(), "fd00::2/128".into()],
+            mtu: Some(1380),
+            reserved: Some([1, 2, 3]),
+        }
+    );
+    let (ok_, bad) = parse_many(conf);
+    assert_eq!((ok_.len(), bad.len()), (1, 0));
+    assert!(parse_wireguard_conf("[Interface]\nPrivateKey=a\n", "x").is_err());
+}
+
+#[test]
+fn to_link_round_trips_all_protocols() {
+    let samples = [
+        format!("vless://{UUID}@a.example:443?flow=xtls-rprx-vision&security=reality&sni=www.apple.com&pbk=PUB&sid=ab&fp=chrome&type=tcp&mux=1#VL"),
+        vmess_link(r#"{"v":"2","ps":"VM","add":"b.example","port":443,"id":"11111111-2222-3333-4444-555555555555","aid":0,"scy":"auto","net":"ws","host":"cdn.b.example","path":"/ws","tls":"tls","sni":"b.example","mux":"1"}"#),
+        "trojan://p%40ss@c.example:443?security=tls&sni=c.example&type=quic&mux=1#TR".into(),
+        format!("ss://{}@d.example:8388?plugin=obfs-local%3Bobfs%3Dtls&mux=1#SS", STANDARD.encode("aes-256-gcm:pw")),
+        "hysteria2://u%3Ap@e.example:443?sni=e.example&insecure=1&obfs=salamander&obfs-password=ob#HY2".into(),
+        "hysteria://f.example:443?auth=secret&upmbps=30&downmbps=90&obfs=ob&sni=f.example&alpn=h3&insecure=1#HY1".into(),
+        format!("tuic://{UUID}:pw@g.example:443?congestion_control=bbr&alpn=h3&sni=g.example&allow_insecure=1#TU"),
+        "wireguard://PRIV%3D@h.example:51820?publickey=PUB%2BK%3D&presharedkey=PSK&address=10.0.0.2/32&mtu=1280&reserved=1,2,3#WG".into(),
+        "ssh://root:p%3Aw@i.example:2222?privateKey=KEY#SSh".into(),
+        "anytls://p%20w@j.example:443?security=tls&sni=j.example&alpn=h2&fp=chrome#ANY".into(),
+        "shadowtls://pw@k.example:443?version=3&security=tls&sni=cdn.example#ST".into(),
+        "naive+quic://u:p@l.example:443?sni=l.example&insecure=1#NQ".into(),
+        "socks5://u:p@m.example:1080#SK".into(),
+        "https://u:p@n.example:8443?sni=n.example&allowInsecure=1#HP".into(),
+    ];
+    for s in samples {
+        let p1 = ok(&s);
+        let exported = to_link(&p1);
+        let p2 = parse_link(&exported).unwrap_or_else(|e| panic!("round-trip failed for {exported}: {e}"));
+        assert_eq!(p1, p2, "exported {exported}");
+    }
+}
+
+#[test]
+fn deterministic_fuzz_never_panics() {
+    let seeds = [
+        "vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria://", "tuic://",
+        "wg://", "ssh://", "anytls://", "shadowtls://", "naive+quic://", "socks5://", "https://",
+        "[Interface]\n", "[Peer]\n", "://", "@", ":", "?", "#", "%", "=", "\0", "\r\n", "\u{202e}",
+    ];
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for i in 0..5500 {
+        let mut s = String::new();
+        let parts = (next() % 6) + 1;
+        for _ in 0..parts {
+            if next() % 3 == 0 {
+                s.push_str(seeds[(next() as usize) % seeds.len()]);
+            } else {
+                let len = (next() % 24) + 1;
+                for _ in 0..len {
+                    let b = (next() % 96 + 32) as u8;
+                    s.push(b as char);
+                }
+            }
+        }
+        if i % 10 == 0 {
+            let enc = STANDARD.encode(&s);
+            let _ = parse_many(&enc);
+        }
+        let _ = parse_link(&s);
+        let _ = parse_many(&s);
+        let _ = parse_wireguard_conf(&s, "fuzz");
+    }
 }

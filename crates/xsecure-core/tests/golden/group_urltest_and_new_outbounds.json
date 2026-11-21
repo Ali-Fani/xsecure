@@ -1,0 +1,247 @@
+{
+  "dns": {
+    "final": "remote",
+    "rules": [
+      {
+        "action": "route",
+        "domain": [
+          "a.example",
+          "b.example",
+          "c.example",
+          "d.example",
+          "e.example",
+          "f.example"
+        ],
+        "server": "local"
+      }
+    ],
+    "servers": [
+      {
+        "detour": "proxy",
+        "domain_resolver": "local",
+        "server": "dns.adguard-dns.com",
+        "tag": "remote",
+        "type": "quic"
+      },
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ]
+  },
+  "endpoints": [
+    {
+      "address": [
+        "10.8.0.2/32"
+      ],
+      "mtu": 1280,
+      "peers": [
+        {
+          "address": "198.51.100.1",
+          "allowed_ips": [
+            "0.0.0.0/0",
+            "::/0"
+          ],
+          "port": 443,
+          "public_key": "cHVibGlj"
+        }
+      ],
+      "private_key": "cHJpdmF0ZQ==",
+      "tag": "node-6",
+      "type": "wireguard"
+    }
+  ],
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "path": "C:\\ProgramData\\xsecure\\cache.db"
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "secret"
+    }
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "info",
+    "output": "C:\\ProgramData\\xsecure\\sing-box.log",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "interval": "3m",
+      "outbounds": [
+        "node-0",
+        "node-1",
+        "node-2",
+        "node-3",
+        "node-4",
+        "node-5",
+        "node-6"
+      ],
+      "tag": "proxy",
+      "tolerance": 50,
+      "type": "urltest",
+      "url": "https://www.gstatic.com/generate_204"
+    },
+    {
+      "password": "pw",
+      "server": "a.example",
+      "server_port": 443,
+      "tag": "node-0",
+      "tls": {
+        "alpn": [
+          "h2"
+        ],
+        "enabled": true,
+        "server_name": "s.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "type": "anytls"
+    },
+    {
+      "auth_str": "pw",
+      "down_mbps": 100,
+      "obfs": "ob",
+      "server": "b.example",
+      "server_port": 443,
+      "tag": "node-1",
+      "tls": {
+        "alpn": [
+          "h3"
+        ],
+        "enabled": true,
+        "server_name": "b.example"
+      },
+      "type": "hysteria",
+      "up_mbps": 50
+    },
+    {
+      "password": "pw",
+      "server": "c.example",
+      "server_port": 443,
+      "tag": "node-2",
+      "tls": {
+        "alpn": [
+          "h2"
+        ],
+        "enabled": true,
+        "server_name": "s.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "type": "shadowtls",
+      "version": 3
+    },
+    {
+      "password": "p",
+      "server": "d.example",
+      "server_port": 443,
+      "tag": "node-3",
+      "type": "socks",
+      "username": "u",
+      "version": "5"
+    },
+    {
+      "password": "p",
+      "server": "e.example",
+      "server_port": 443,
+      "tag": "node-4",
+      "tls": {
+        "alpn": [
+          "h2"
+        ],
+        "enabled": true,
+        "server_name": "s.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "type": "http",
+      "username": "u"
+    },
+    {
+      "multiplex": {
+        "enabled": true,
+        "protocol": "h2mux"
+      },
+      "server": "f.example",
+      "server_port": 443,
+      "tag": "node-5",
+      "tls": {
+        "alpn": [
+          "h2"
+        ],
+        "enabled": true,
+        "server_name": "s.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "quic"
+      },
+      "type": "vless",
+      "uuid": "11111111-2222-3333-4444-555555555555"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "local",
+    "final": "proxy",
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "action": "hijack-dns",
+        "protocol": "dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "ip_cidr": [
+          "198.51.100.1/32"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "domain": [
+          "a.example",
+          "b.example",
+          "c.example",
+          "d.example",
+          "e.example",
+          "f.example"
+        ],
+        "outbound": "direct"
+      }
+    ]
+  }
+}

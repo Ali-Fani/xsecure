@@ -1,0 +1,70 @@
+# xsecure — Agent Guide
+
+Read this file and the scoped guide for your area ([crates/AGENTS.md](crates/AGENTS.md) or [ui/windows/AGENTS.md](ui/windows/AGENTS.md)) before scanning the repo.
+
+## Overview & Status
+
+- **Product:** Windows-first proxy/VPN client with per-app, IP/CIDR, domain, and GeoIP/GeoSite split tunneling in `Off` / `Include` / `Exclude` modes.
+- **Architecture:** Split privilege model ([ADR 0003](docs/adr/0003-rust-core-privileged-service.md)) — unprivileged WinUI 3 app + CLI talk newline-delimited JSON over `\\.\pipe\xsecure` to a LocalSystem Rust service (`xsecure-service`) that supervises `sing-box.exe` ([ADR 0001](docs/adr/0001-sing-box-primary-engine.md)).
+- **Current milestone:** M1 & M1b complete (including URL latency test `profiles.urltest`, QR export, tray server switcher & icon, `fetch-engines` offline tests, service-wide live split-rule apply per [ADR 0005](docs/adr/0005-split-tunneling-model.md), `xsecure-native-host`, and the Chrome/Edge/Firefox MV3 extension per [ADR 0009](docs/adr/0009-browser-extension.md)). Next: **M2** (xray/tor/psiphon sidecars) -> **M3** (AWG/OpenConnect/OpenVPN/IKEv2 + signed split-tunnel drivers) -> `licenses/` + MSI installer.
+
+## Repository Map
+
+| Path | Purpose | License |
+|---|---|---|
+| `crates/xsecure-core/` | Pure Rust models, share-link/WireGuard parsers, exporter, sing-box config builder, host matcher | `GPL-2.0-or-later` |
+| `crates/xsecure-ipc/` | Shared IPC wire types (protocol v1) and JSON schema generator | `GPL-2.0-or-later` |
+| `crates/xsecure-native-host/` | Browser native-messaging stdio <-> pipe bridge with method allowlist | `GPL-2.0-or-later` |
+| `crates/xsecure-service/` | Privileged Windows service host, DPAPI store, WFP kill switch, supervisor, WinHTTP subs, pipe server | `GPL-2.0-or-later` |
+| `crates/xsecure-cli/` | `xsecure` command-line client talking to `\\.\pipe\xsecure` | `GPL-2.0-or-later` |
+| `extensions/browser/` | Zero-dep MV3 browser extension for Chrome, Edge, and Firefox (`dist/chrome`, `dist/firefox`) | `MIT` |
+| `ui/windows/Xsecure.App/` | Self-contained unpackaged WinUI 3 desktop app (C#, .NET 8, `win-x64`) | `MIT` |
+| `engines/` | `versions.toml` engine pins + `engines/bin/sing-box.exe` (`1.14.4`) & `.sha256` | Separate processes |
+| `scripts/` | `fetch-engines.ps1`, `test-fetch-engines.ps1`, `register-native-host.ps1`, `dev-service.ps1`, `elevated-checks.ps1` | `GPL-2.0-or-later` |
+| `docs/` | `architecture.md`, `features.md`, `known-issues.md`, `ipc-schema.json`, `adr/0001..0009` | — |
+
+See also:
+- Rust workspace details & gotchas: [crates/AGENTS.md](crates/AGENTS.md)
+- WinUI 3 app details & gotchas: [ui/windows/AGENTS.md](ui/windows/AGENTS.md)
+
+## Non-Negotiable Rules
+
+1. **Licensing ([ADR 0008](docs/adr/0008-license-gpl-2.md), [deny.toml](deny.toml)):**
+   - All Rust files under `crates/` carry `// SPDX-License-Identifier: GPL-2.0-or-later` (or `GPL-2.0-only` if ported from Windscribe Desktop-App, which also requires attribution and `NOTICE`).
+   - All C# files under `ui/windows/` carry `// SPDX-License-Identifier: MIT`. **Never** copy GPL or Windscribe code into `ui/`.
+   - Allowed Rust crate licenses: `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` (and dual `MIT OR Apache-2.0`). **Apache-2.0-only and GPL-3.0-only crates are forbidden.**
+   - **Never** copy code from ZedSecure (`AGPL-3.0`).
+   - Do **not** modify `Cargo.lock` or add new crates / NuGet packages without explicit user/plan approval; run Cargo commands with `--locked`.
+2. **Security & IPC ([ADR 0003](docs/adr/0003-rust-core-privileged-service.md)):**
+   - Named pipe `\\.\pipe\xsecure` is the only local IPC channel — never add TCP IPC listeners.
+   - Never expose secrets (passwords, UUIDs, private keys, subscription URLs, clash API secret) over `profiles.list`, `subscriptions.list`, `status`, logs, or error strings.
+   - User/profile strings never reach engine command lines or file paths.
+
+## Build, Test & Verification Commands (Windows PowerShell)
+
+```powershell
+# Rust lint (0 warnings required)
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Update docs/ipc-schema.json when IPC structs/methods change
+$env:UPDATE_SCHEMA="1"; cargo test -p xsecure-ipc --locked; Remove-Item Env:UPDATE_SCHEMA
+
+# Rust tests (with sing-box config checks + pipe E2E enabled)
+$env:XSECURE_SINGBOX="$PWD\engines\bin\sing-box.exe"
+$env:XSECURE_E2E="1"
+cargo test --workspace --locked
+
+# WinUI 3 Debug & Release builds (single-threaded per repo: never run two dotnet builds concurrently)
+dotnet build ui\windows\Xsecure.App\Xsecure.App.csproj -c Debug
+dotnet build ui\windows\Xsecure.App\Xsecure.App.csproj -p:Platform=x64 -c Release
+
+# Offline WinUI page-navigation smoke check (Debug build only)
+ui\windows\Xsecure.App\bin\Debug\net8.0-windows10.0.19041.0\win-x64\Xsecure.App.exe --smoke-pages
+
+# Download pinned engines with SHA-256 verification
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-engines.ps1
+```
+
+Notes:
+- Elevated Administrator tests (`killswitch`, `tun_e2e`, `store::secure_dir_*`, `killswitch_wiring`) and `normal_user_cannot_add_pipe_instances` print skip notices when run in the opposite privilege mode; `subscriptions` live network tests require `XSECURE_NET=1`.
+- Never commit changes to git unless asked.

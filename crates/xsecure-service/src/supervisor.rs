@@ -4,13 +4,15 @@
 //! No user/profile string ever reaches a command line or a file path.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,13 +22,18 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use xsecure_core::singbox::{BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config};
+use xsecure_core::singbox::{
+    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_group_config, build_urltest_config,
+    build_user_rule_sets,
+};
+use xsecure_core::{Profile, SplitMode, SplitTunnel};
 
 use crate::netif;
-use xsecure_core::{Profile, SplitTunnel};
+use crate::{log_info, log_warn};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 // std's Command cannot resume a thread (it drops the thread handle); NtResumeProcess resumes
 // every suspended thread of the process, i.e. the initial one. Stable since Windows XP.
@@ -72,6 +79,23 @@ pub enum EngineState {
     Restarting { attempt: u32 },
     Stopped,
     Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Target {
+    Single(Box<Profile>),
+    Group(Vec<Profile>),
+}
+
+#[derive(Debug, Clone)]
+pub struct StartOptions {
+    pub mode: ConnectMode,
+    pub mixed_port: Option<u16>,
+    pub remote_dns: String,
+    pub local_dns: Option<String>,
+    pub rule_set_urls: RuleSetUrls,
+    pub cancel: Arc<AtomicBool>,
+    pub prefer_ipv4_tun: bool,
 }
 
 struct Job(HANDLE);
@@ -123,7 +147,20 @@ pub struct Supervisor {
     clash: Clash,
     tun_ipv6: bool,
     tun_name: String,
+    mixed_port: Option<u16>,
+    active_mode: SplitMode,
+    active_geoip: Vec<String>,
+    active_geosite: Vec<String>,
+    user_rule_paths: (PathBuf, PathBuf),
+    _exe_lock: Arc<File>,
     _job: Arc<Job>,
+}
+
+fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
 const MAX_RESTARTS: u32 = 5;
@@ -132,6 +169,28 @@ const HEALTHY_RESET: Duration = Duration::from_secs(60);
 /// 1s, 2s, 4s, 8s, 16s, capped at 30s.
 fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << (attempt - 1).min(5)).min(30))
+}
+
+/// Open `exe` with read-only sharing (denying write/delete) and verify its SHA-256 without TOCTOU.
+fn open_verified_exe(exe: &Path, want: &str) -> Result<File, String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(exe)
+        .map_err(|e| format!("read sing-box.exe: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read sing-box.exe: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if hex(&hasher.finalize()) != want {
+        return Err("sing-box.exe does not match the pinned SHA-256; refusing to start".into());
+    }
+    Ok(f)
 }
 
 /// Spawns sing-box suspended, puts it in the job, resumes it and starts the log pumps.
@@ -217,22 +276,29 @@ const TUN_NAME_ALT: &str = "xsecure-tun2";
 
 /// Waits (up to 10 s) for the previous attempt's Wintun adapter to disappear; if it lingers,
 /// the retry uses another interface name instead of colliding with it.
-fn free_tun_name() -> &'static str {
+fn free_tun_name(cancel: &AtomicBool) -> Result<&'static str, String> {
     let t = Instant::now();
     while netif::luid_by_alias(TUN_NAME).is_some() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("connection cancelled".into());
+        }
         if t.elapsed() > Duration::from_secs(10) {
-            eprintln!("adapter {TUN_NAME} still present after 10s; retrying as {TUN_NAME_ALT}");
-            return TUN_NAME_ALT;
+            log_warn!("adapter {TUN_NAME} still present after 10s; retrying as {TUN_NAME_ALT}");
+            return Ok(TUN_NAME_ALT);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    eprintln!("adapter {TUN_NAME} gone after {:?}", t.elapsed());
-    TUN_NAME
+    log_info!("adapter {TUN_NAME} gone after {:?}", t.elapsed());
+    Ok(TUN_NAME)
 }
 
 fn pump(src: impl Read + Send + 'static, lines: Shared<VecDeque<String>>) {
     std::thread::spawn(move || {
         for line in BufReader::new(src).lines().map_while(Result::ok) {
+            let clean = strip_ansi(&line);
+            if !clean.trim().is_empty() {
+                crate::log::write_source(crate::log::Level::Info, "engine", format_args!("{clean}"));
+            }
             let mut l = lines.lock().unwrap();
             if l.len() >= 20 {
                 l.pop_front();
@@ -296,9 +362,26 @@ impl Supervisor {
         &self.tun_name
     }
 
-    /// Starts the engine. In TUN mode, if sing-box cannot set an IPv6 address on the adapter
-    /// (another VPN client disabling IPv6 binding), retries once IPv4-only: with strict_route
-    /// IPv6 is then blocked rather than leaked.
+    /// Loopback mixed proxy port when started in `SystemProxy` mode.
+    pub fn mixed_port(&self) -> Option<u16> {
+        self.mixed_port
+    }
+
+    /// True if `split` can be applied live by rewriting `user-direct.json` / `user-proxy.json`
+    /// without rebuilding `config.json` (same mode and same geoip/geosite lists).
+    pub fn can_live_update(&self, split: &SplitTunnel) -> bool {
+        split.mode == self.active_mode && split.geoip == self.active_geoip && split.geosite == self.active_geosite
+    }
+
+    /// Atomically rewrites `user-direct.json` and `user-proxy.json` so sing-box reloads them live.
+    pub fn update_user_rules(&self, split: &SplitTunnel) -> Result<(), String> {
+        let (direct_rs, proxy_rs) = build_user_rule_sets(split).map_err(|e| e.to_string())?;
+        write_json_atomic(&self.user_rule_paths.0, &direct_rs)?;
+        write_json_atomic(&self.user_rule_paths.1, &proxy_rs)?;
+        Ok(())
+    }
+
+    /// Starts a single profile with default DNS and rule-set URLs. Kept for existing tests/callers.
     pub fn start(
         profile: &Profile,
         split: &SplitTunnel,
@@ -306,20 +389,51 @@ impl Supervisor {
         engine_dir: &Path,
         run_dir: &Path,
     ) -> Result<Self, String> {
-        match Self::start_once(profile, split, mode, engine_dir, run_dir, true, TUN_NAME) {
-            Err(e) if mode == ConnectMode::Tun && e.contains("set ipv6 address") => {
-                eprintln!("TUN IPv6 address failed; retrying IPv4-only: {e}");
-                // The failed attempt is already dead and waited on (its Supervisor was dropped).
-                Self::start_once(profile, split, mode, engine_dir, run_dir, false, free_tun_name())
+        Self::start_with(
+            &Target::Single(Box::new(profile.clone())),
+            split,
+            &StartOptions {
+                mode,
+                mixed_port: None,
+                remote_dns: xsecure_ipc::default_remote_dns(),
+                local_dns: None,
+                rule_set_urls: RuleSetUrls::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefer_ipv4_tun: false,
+            },
+            engine_dir,
+            run_dir,
+        )
+    }
+
+    /// Starts the engine. In TUN mode, if sing-box cannot set an IPv6 address on the adapter
+    /// (another VPN client disabling IPv6 binding), retries once IPv4-only: with strict_route
+    /// IPv6 is then blocked rather than leaked.
+    pub fn start_with(
+        target: &Target,
+        split: &SplitTunnel,
+        opts: &StartOptions,
+        engine_dir: &Path,
+        run_dir: &Path,
+    ) -> Result<Self, String> {
+        if opts.cancel.load(Ordering::SeqCst) {
+            return Err("connection cancelled".into());
+        }
+        let try_v6 = !opts.prefer_ipv4_tun;
+        match Self::start_once(target, split, opts, engine_dir, run_dir, try_v6, TUN_NAME) {
+            Err(e) if try_v6 && opts.mode == ConnectMode::Tun && e.contains("set ipv6 address") && !opts.cancel.load(Ordering::SeqCst) => {
+                log_warn!("TUN IPv6 address failed; retrying IPv4-only: {e}");
+                let tun_name = free_tun_name(&opts.cancel)?;
+                Self::start_once(target, split, opts, engine_dir, run_dir, false, tun_name)
             }
             r => r,
         }
     }
 
     fn start_once(
-        profile: &Profile,
+        target: &Target,
         split: &SplitTunnel,
-        mode: ConnectMode,
+        start_opts: &StartOptions,
         engine_dir: &Path,
         run_dir: &Path,
         tun_ipv6: bool,
@@ -329,35 +443,68 @@ impl Supervisor {
         let pins = EnginePins::embedded();
         let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
         let exe = engine_dir.join("sing-box.exe");
-        let bytes = std::fs::read(&exe).map_err(|e| format!("read sing-box.exe: {e}"))?;
-        if hex(&Sha256::digest(&bytes)) != want {
-            return Err("sing-box.exe does not match the pinned SHA-256; refusing to start".into());
-        }
-        drop(bytes);
+        // Hold the read-shared handle across spawn and runtime so sing-box.exe cannot be swapped on disk.
+        let exe_lock = Arc::new(open_verified_exe(&exe, want)?);
 
         let secret = {
             let mut b = [0u8; 16];
             getrandom::fill(&mut b).map_err(|e| e.to_string())?;
             hex(&b)
         };
-        let clash_port = free_port()?;
+        let mixed_port = match (start_opts.mode, start_opts.mixed_port) {
+            (ConnectMode::SystemProxy, Some(port)) => {
+                let probe = TcpListener::bind(("127.0.0.1", port))
+                    .map_err(|e| format!("system proxy port {port} is unavailable: {e}"))?;
+                drop(probe);
+                port
+            }
+            _ => free_port()?,
+        };
+        let mut clash_port = None;
+        for _ in 0..16 {
+            let p = free_port()?;
+            if p != mixed_port {
+                clash_port = Some(p);
+                break;
+            }
+        }
+        let clash_port = clash_port.ok_or_else(|| "could not allocate clash api port".to_string())?;
+        std::fs::create_dir_all(run_dir).map_err(|e| e.to_string())?;
+        let user_direct = run_dir.join("user-direct.json");
+        let user_proxy = run_dir.join("user-proxy.json");
+        let (direct_rs, proxy_rs) = build_user_rule_sets(split).map_err(|e| format!("{e}"))?;
+        write_json_atomic(&user_direct, &direct_rs)?;
+        write_json_atomic(&user_proxy, &proxy_rs)?;
+
         let opts = BuildOptions {
-            mode,
+            mode: start_opts.mode,
             clash_api_port: clash_port,
             clash_api_secret: secret.clone(),
-            mixed_port: free_port()?,
+            mixed_port,
             log_path: run_dir.join("sing-box.log").to_string_lossy().into_owned(),
             sidecar: None,
             sidecar_binaries: Vec::new(),
-            remote_dns: "https://1.1.1.1/dns-query".into(),
-            local_dns: None,
-            rule_set_base_url: RuleSetUrls::default(),
+            remote_dns: start_opts.remote_dns.clone(),
+            local_dns: start_opts.local_dns.clone(),
+            rule_set_base_url: start_opts.rule_set_urls.clone(),
             tun_ipv6,
             tun_name: Some(tun_name.to_string()),
+            cache_path: Some(run_dir.join("cache.db").to_string_lossy().into_owned()),
+            user_rule_set_paths: Some((
+                user_direct.to_string_lossy().into_owned(),
+                user_proxy.to_string_lossy().into_owned(),
+            )),
         };
         // shortcut: Sidecar-kind protocols (OpenVPN/IKEv2) land with ADR 0006 drivers.
-        let cfg = build_config(profile, split, &opts).map_err(|e| format!("{e:?}"))?;
-        std::fs::create_dir_all(run_dir).map_err(|e| e.to_string())?;
+        let cfg = match target {
+            Target::Single(p) => build_config(p, split, &opts),
+            Target::Group(ps) => {
+                let refs: Vec<&Profile> = ps.iter().collect();
+                build_group_config(&refs, split, &opts)
+            }
+        }
+        .map_err(|e| format!("{e}"))?;
+
         std::fs::write(run_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
 
@@ -365,7 +512,7 @@ impl Supervisor {
         let job = Arc::new(new_job()?);
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let child = spawn_engine(&exe, run_dir, &job, &lines)?;
-        eprintln!("sing-box spawned pid {} (+{:?})", child.id(), t0.elapsed());
+        log_info!("sing-box spawned pid {} (+{:?})", child.id(), t0.elapsed());
         let pid = Arc::new(AtomicU32::new(child.id()));
         let child = Arc::new(Mutex::new(child));
         let cell = Arc::new(StateCell { state: Mutex::new(EngineState::Starting), cv: Condvar::new() });
@@ -376,26 +523,45 @@ impl Supervisor {
             job: job.clone(),
             lines: lines.clone(),
             exe,
+            _exe_lock: exe_lock.clone(),
             run_dir: run_dir.to_path_buf(),
             port: clash_port,
             secret: secret.clone(),
         };
         std::thread::spawn(move || w.run());
 
-        let sup = Self { child, cell, pid, clash: Clash { port: clash_port, secret: secret.clone() }, tun_ipv6, tun_name: tun_name.to_string(), _job: job };
-        let secs = if mode == ConnectMode::Tun { 20 } else { 10 };
+        let sup = Self {
+            child,
+            cell,
+            pid,
+            clash: Clash { port: clash_port, secret: secret.clone() },
+            tun_ipv6,
+            tun_name: tun_name.to_string(),
+            mixed_port: matches!(start_opts.mode, ConnectMode::SystemProxy).then_some(mixed_port),
+            active_mode: split.mode,
+            active_geoip: split.geoip.clone(),
+            active_geosite: split.geosite.clone(),
+            user_rule_paths: (user_direct, user_proxy),
+            _exe_lock: exe_lock,
+            _job: job,
+        };
+        let secs = if start_opts.mode == ConnectMode::Tun { 20 } else { 10 };
         let deadline = Instant::now() + Duration::from_secs(secs);
-        let mut adapter_seen = mode != ConnectMode::Tun;
+        let mut adapter_seen = start_opts.mode != ConnectMode::Tun;
         loop {
+            if start_opts.cancel.load(Ordering::SeqCst) {
+                sup.stop();
+                return Err("connection cancelled".into());
+            }
             if let EngineState::Failed(msg) = sup.state() {
                 return Err(msg);
             }
             if !adapter_seen && netif::luid_by_alias(tun_name).is_some() {
                 adapter_seen = true;
-                eprintln!("tun adapter {tun_name} up (+{:?})", t0.elapsed());
+                log_info!("tun adapter {tun_name} up (+{:?})", t0.elapsed());
             }
             if health_ok(clash_port, &secret) {
-                eprintln!("sing-box healthy (+{:?})", t0.elapsed());
+                log_info!("sing-box healthy (+{:?})", t0.elapsed());
                 let mut st = sup.cell.state.lock().unwrap();
                 if *st == EngineState::Starting {
                     *st = EngineState::Running;
@@ -413,6 +579,131 @@ impl Supervisor {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Spawn a temporary inbound-less `sing-box` instance and probe `/proxies/p-{id}/delay`
+    /// in parallel (up to 8 threads) for each profile. Cleans up its temp dir before returning.
+    #[allow(clippy::type_complexity)]
+    pub fn urltest(
+        profiles: &[(String, Profile)],
+        engine_dir: &Path,
+        run_dir: &Path,
+    ) -> Result<Vec<(String, Result<u32, String>)>, String> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        if profiles.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let nonce = {
+            let mut b = [0u8; 8];
+            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+            hex(&b)
+        };
+        let tmp_dir = run_dir.join(format!("urltest-{nonce}"));
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create urltest dir: {e}"))?;
+        let dir_guard = TempDirGuard(tmp_dir.clone());
+
+        let pins = EnginePins::embedded();
+        let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
+        let exe = engine_dir.join("sing-box.exe");
+        let exe_lock = open_verified_exe(&exe, want)?;
+
+        let clash_port = free_port()?;
+        let secret = {
+            let mut b = [0u8; 16];
+            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+            hex(&b)
+        };
+
+        let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
+        let log_path = tmp_dir.join("sing-box.log").to_string_lossy().into_owned();
+        let cfg = build_urltest_config(&refs, clash_port, &secret, &log_path).map_err(|e| e.to_string())?;
+        std::fs::write(tmp_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write config: {e}"))?;
+
+        let job = new_job()?;
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let mut child_guard = ChildGuard(Some(spawn_engine(&exe, &tmp_dir, &job, &lines)?));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child_guard
+                .0
+                .as_mut()
+                .expect("child present")
+                .try_wait()
+                .map_err(|e| e.to_string())?
+            {
+                let detail = engine_output(&lines, &tmp_dir);
+                return Err(format!("sing-box exited early ({status}): {detail}"));
+            }
+            if health_ok(clash_port, &secret) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let detail = engine_output(&lines, &tmp_dir);
+                return Err(format!("sing-box urltest health check timed out: {detail}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let clash = Clash { port: clash_port, secret };
+        let next = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<u32, String>>>> = (0..profiles.len()).map(|_| Mutex::new(None)).collect();
+        let workers = profiles.len().min(8);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= profiles.len() {
+                            break;
+                        }
+                        let path = format!(
+                            "/proxies/p-{}/delay?url=https://www.gstatic.com/generate_204&timeout=5000",
+                            profiles[i].0
+                        );
+                        let res = match clash.get(&path, Duration::from_secs(7)) {
+                            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                                .ok()
+                                .and_then(|v| v.get("delay").and_then(|d| d.as_u64()))
+                                .and_then(|d| u32::try_from(d).ok())
+                                .ok_or_else(|| "missing delay in engine response".to_string()),
+                            Err(e) => Err(e),
+                        };
+                        *slots[i].lock().unwrap() = Some(res);
+                    }
+                });
+            }
+        });
+
+        let out = profiles
+            .iter()
+            .zip(slots)
+            .map(|((id, _), slot)| (id.clone(), slot.into_inner().unwrap().expect("probed")))
+            .collect();
+
+        drop(child_guard);
+        drop(job);
+        drop(exe_lock);
+        drop(dir_guard);
+        Ok(out)
     }
 
     pub fn state(&self) -> EngineState {
@@ -442,6 +733,7 @@ struct Watcher {
     job: Arc<Job>,
     lines: Shared<VecDeque<String>>,
     exe: std::path::PathBuf,
+    _exe_lock: Arc<File>,
     run_dir: std::path::PathBuf,
     port: u16,
     secret: String,

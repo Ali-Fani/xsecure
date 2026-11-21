@@ -5,8 +5,54 @@
   <Window.SystemBackdrop>
     <MicaBackdrop />
   </Window.SystemBackdrop>
-  <StackPanel Spacing="12" Padding="24" VerticalAlignment="Center" HorizontalAlignment="Center">
-    <TextBlock x:Name="StatusText" Text="..." Style="{ThemeResource SubtitleTextBlockStyle}" />
-    <Button Content="Connect test" Click="OnConnectTest" />
-  </StackPanel>
+  <Grid x:Name="RootGrid">
+    <NavigationView x:Name="Nav"
+                    IsBackButtonVisible="Collapsed"
+                    IsSettingsVisible="False"
+                    PaneDisplayMode="Left"
+                    OpenPaneLength="208"
+                    AutomationProperties.Name="Navigation"
+                    SelectionChanged="OnNavSelectionChanged">
+      <NavigationView.MenuItems>
+        <NavigationViewItem x:Name="NavHome" Content="Home" Tag="home" IsSelected="True">
+          <NavigationViewItem.Icon>
+            <SymbolIcon Symbol="Home" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="NavServers" Content="Servers" Tag="profiles">
+          <NavigationViewItem.Icon>
+            <SymbolIcon Symbol="World" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="NavSplit" Content="Split tunneling" Tag="split">
+          <NavigationViewItem.Icon>
+            <SymbolIcon Symbol="Filter" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="NavSubscriptions" Content="Subscriptions" Tag="subscriptions">
+          <NavigationViewItem.Icon>
+            <SymbolIcon Symbol="Sync" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="NavLogs" Content="Logs" Tag="logs">
+          <NavigationViewItem.Icon>
+            <SymbolIcon Symbol="Document" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+        <NavigationViewItem x:Name="NavSettings" Content="Settings" Tag="settings">
+          <NavigationViewItem.Icon>
+            <SymbolIcon Symbol="Setting" />
+          </NavigationViewItem.Icon>
+        </NavigationViewItem>
+      </NavigationView.MenuItems>
+      <NavigationView.PaneFooter>
+        <StackPanel Padding="12,8" Spacing="2">
+          <TextBlock x:Name="FooterState" Text="Service not running" Style="{ThemeResource CaptionTextBlockStyle}" />
+          <TextBlock x:Name="FooterSpeed" Text="—" Style="{ThemeResource CaptionTextBlockStyle}"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+      </NavigationView.PaneFooter>
+      <Frame x:Name="ContentFrame" />
+    </NavigationView>
+  </Grid>
 </Window>

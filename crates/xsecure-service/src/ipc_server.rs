@@ -4,19 +4,18 @@
 //! no path or binary ever comes from a client, errors never carry internal paths.
 //!
 //! Threading: plain std threads, no async runtime. One thread accepts, one per connection, one
-//! monitors the engine. A connection thread never blocks in `ReadFile` (it polls
-//! `PeekNamedPipe`), because a synchronous pipe handle serialises reads and writes: a blocked
-//! read would stall event delivery on the same handle. Polling at 20 ms is plenty for a control
-//! channel and avoids overlapped I/O.
+//! monitors the engine. Long-running operations (starting the engine, DNS/TCP ping, subscription
+//! download) execute outside `Inner` so other IPC calls and `disconnect` never stall.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,16 +29,18 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
 };
-use xsecure_core::{AppMatch, ConnectMode, SplitMode, SplitTunnel};
+use xsecure_core::{AppMatch, ConnectMode, Protocol, ProtocolKind, RuleSetUrls, SplitMode, SplitTunnel};
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
 use crate::killswitch::{Allow, KillSwitch};
+use crate::log;
 use crate::netif;
 use crate::store::{self, Store};
 use crate::subscriptions::{self, FetchOptions};
-use crate::supervisor::{Clash, EngineState, Supervisor};
+use crate::supervisor::{Clash, EngineState, StartOptions, Supervisor, Target};
 use crate::winsec::Sd;
+use crate::{log_debug, log_error, log_info, log_warn};
 
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\xsecure";
 /// SYSTEM, Administrators: full. Interactive users: 0x12018B = FILE_READ_DATA 0x1 | FILE_WRITE_DATA 0x2 | FILE_WRITE_ATTRIBUTES 0x100 (std open needs it) |
@@ -64,6 +65,11 @@ struct Inner {
     sup: Option<Supervisor>,
     /// Mode of the running engine (the kill switch needs the TUN adapter only in TUN mode).
     mode: Option<ipc::Mode>,
+    mixed_port: Option<u16>,
+    active_profile_id: Option<String>,
+    connected_target: Option<ipc::ConnectParams>,
+    warning: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 const REFRESH_FIRST: Duration = Duration::from_secs(60);
@@ -72,10 +78,16 @@ const MAX_SUBSCRIPTIONS: usize = 50;
 const MAX_PING_IDS: usize = 200;
 const PING_THREADS: usize = 8;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_INFLIGHT_MAX: usize = 32;
 const DELAY_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
+const AUTO_PROFILE_ID: &str = "__auto__";
 
 struct Shared {
     inner: Mutex<Inner>,
+    /// Serializes connect/disconnect engine lifecycle transitions without holding `inner`.
+    connect_op: Mutex<()>,
+    connect_gen: AtomicU64,
+    ipv6_tun_failed: AtomicBool,
     status: Mutex<ipc::Status>,
     clients: Mutex<Vec<SyncSender<String>>>,
     pipe_name: String,
@@ -135,16 +147,52 @@ fn create_instance(name: &str, first: bool, sd: &Sd) -> io::Result<HANDLE> {
     if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
 }
 
+fn empty_status() -> ipc::Status {
+    ipc::Status {
+        state: ipc::State::Stopped,
+        detail: String::new(),
+        delay_ms: None,
+        mode: None,
+        proxy_port: None,
+        active_profile_id: None,
+        warning: None,
+    }
+}
+
 impl Server {
     /// Takes the pipe name (fails if it is already in use) and starts the engine monitor.
     pub fn new(store: Store, cfg: Config) -> io::Result<Self> {
         let sddl = if cfg.dev_owner_access { format!("{PIPE_SDDL}(A;;GA;;;OW)") } else { PIPE_SDDL.to_string() };
         let sd = Sd::from_sddl(&sddl)?;
         let pending = create_instance(&cfg.pipe_name, true, &sd)?;
+        log_info!("pipe accepted at {}", cfg.pipe_name);
         let run_dir = store.dir().join("run");
+        log_info!("pipe {} starting", cfg.pipe_name);
+        log_info!("engine dir: {}", cfg.engine_dir.display());
+        log_info!("run dir: {}", run_dir.display());
+        let auto = {
+            let s = store.settings();
+            if s.auto_connect {
+                s.last_profile_id.clone().zip(s.last_mode)
+            } else {
+                None
+            }
+        };
         let shared = Arc::new(Shared {
-            inner: Mutex::new(Inner { store, sup: None, mode: None }),
-            status: Mutex::new(ipc::Status { state: ipc::State::Stopped, detail: String::new(), delay_ms: None }),
+            inner: Mutex::new(Inner {
+                store,
+                sup: None,
+                mode: None,
+                mixed_port: None,
+                active_profile_id: None,
+                connected_target: None,
+                warning: None,
+                cancel: None,
+            }),
+            connect_op: Mutex::new(()),
+            connect_gen: AtomicU64::new(0),
+            ipv6_tun_failed: AtomicBool::new(false),
+            status: Mutex::new(empty_status()),
             clients: Mutex::new(Vec::new()),
             pipe_name: cfg.pipe_name,
             engine_dir: cfg.engine_dir,
@@ -153,9 +201,28 @@ impl Server {
             conns: AtomicUsize::new(0),
             refresh_lock: Mutex::new(()),
         });
+        let weak = Arc::downgrade(&shared);
+        log::set_listener(Some(Arc::new(move |entry| {
+            if let Some(sh) = weak.upgrade()
+                && let Ok(val) = serde_json::to_value(entry)
+            {
+                sh.push("log", val);
+            }
+        })));
         for f in [monitor, traffic_loop, refresher] {
             let s = shared.clone();
             std::thread::spawn(move || f(&s));
+        }
+        if let Some((profile_id, mode)) = auto {
+            let s = shared.clone();
+            std::thread::spawn(move || {
+                if !s.stop.load(Ordering::SeqCst) {
+                    log_info!("auto-connect: starting {profile_id}");
+                    if let Err(e) = connect(&s, ipc::ConnectParams { profile_id, mode, group: None }) {
+                        log_warn!("auto-connect failed: {e}");
+                    }
+                }
+            });
         }
         Ok(Self { shared, sd, pending })
     }
@@ -168,6 +235,10 @@ impl Server {
     pub fn run(self) -> io::Result<()> {
         let mut cur = self.pending;
         let result = loop {
+            if self.shared.stop.load(Ordering::SeqCst) {
+                unsafe { CloseHandle(cur) };
+                break Ok(());
+            }
             // SAFETY: cur is a valid pipe instance.
             let connected = unsafe { ConnectNamedPipe(cur, null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED };
             if self.shared.stop.load(Ordering::SeqCst) {
@@ -178,6 +249,7 @@ impl Server {
             let next = match create_instance(&self.shared.pipe_name, false, &self.sd) {
                 Ok(n) => n,
                 Err(e) => {
+                    log_error!("cannot create the next pipe instance: {e}");
                     unsafe { CloseHandle(cur) };
                     break Err(e);
                 }
@@ -197,15 +269,31 @@ impl Server {
             }
             cur = next;
         };
+        log_info!("accept loop ended");
         self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.inner.lock().unwrap().sup.take();
+        let sup = {
+            let mut inner = self.shared.inner.lock().unwrap();
+            if let Some(c) = inner.cancel.take() {
+                c.store(true, Ordering::SeqCst);
+            }
+            inner.sup.take()
+        };
+        drop(sup);
         result
     }
 }
 
 impl Shared {
-    fn set_status(&self, state: ipc::State, detail: String) {
-        let st = ipc::Status { state, detail, delay_ms: None };
+    fn set_status_ex(
+        &self,
+        state: ipc::State,
+        detail: String,
+        mode: Option<ipc::Mode>,
+        proxy_port: Option<u16>,
+        active_profile_id: Option<String>,
+        warning: Option<String>,
+    ) {
+        let st = ipc::Status { state, detail, delay_ms: None, mode, proxy_port, active_profile_id, warning };
         *self.status.lock().unwrap() = st.clone();
         self.push("state", serde_json::to_value(st).unwrap());
     }
@@ -213,8 +301,14 @@ impl Shared {
     fn push(&self, event: &str, data: Value) {
         let ev = ipc::Event { event: event.into(), data };
         let line = serde_json::to_string(&ev).unwrap();
-        // A full queue (stuck client) or a closed one both drop the subscription.
-        self.clients.lock().unwrap().retain(|tx| tx.try_send(line.clone()).is_ok());
+        let critical = event == "state";
+        let mut clients = self.clients.lock().unwrap();
+        clients.retain(|tx| match tx.try_send(line.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+            // Never drop a client's subscription just because high-rate log/traffic messages filled the queue.
+            Err(TrySendError::Full(_)) => !critical,
+        });
     }
 
     /// Short single-line message with internal directories removed.
@@ -234,13 +328,17 @@ const NO_V6: &str = "IPv6 unavailable on the tunnel adapter (another VPN client 
 
 const KS_BLOCKING: &str = "kill switch is on: traffic stays blocked until you disconnect";
 
-fn ks_allow(sh: &Shared, luid: Option<u64>) -> Allow {
-    Allow { app_paths: vec![sh.engine_dir.join("sing-box.exe")], tunnel_luids: luid.into_iter().collect(), allow_lan: false }
+fn ks_allow(sh: &Shared, luid: Option<u64>, allow_lan: bool) -> Allow {
+    Allow {
+        app_paths: vec![sh.engine_dir.join("sing-box.exe")],
+        tunnel_luids: luid.into_iter().collect(),
+        allow_lan,
+    }
 }
 
 /// Opens the kill switch for the running TUN engine: waits (up to 5 s) for the adapter to appear,
 /// then allows its LUID. On failure the engine-only rules stay, i.e. traffic remains blocked.
-fn ks_enable_tun(sh: &Shared, name: &str) -> Result<(), String> {
+fn ks_enable_tun(sh: &Shared, name: &str, allow_lan: bool) -> Result<(), String> {
     let mut luid = None;
     for _ in 0..20 {
         luid = netif::tun_luid_named(name);
@@ -249,9 +347,15 @@ fn ks_enable_tun(sh: &Shared, name: &str) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let luid = luid.ok_or("tunnel adapter not found")?;
-    KillSwitch::enable(&ks_allow(sh, Some(luid))).map_err(|e| {
-        eprintln!("kill switch update failed: {e}");
+    let luid = match luid {
+        Some(l) => l,
+        None => {
+            log_warn!("kill switch: tunnel adapter '{name}' did not appear within 5 s");
+            return Err("tunnel adapter not found".to_string());
+        }
+    };
+    KillSwitch::enable(&ks_allow(sh, Some(luid), allow_lan)).map_err(|e| {
+        log_error!("kill switch update failed: {e}");
         "kill switch update failed".to_string()
     })
 }
@@ -262,39 +366,82 @@ fn monitor(sh: &Shared) {
     let (mut attempt_seen, mut reconnecting) = (0u32, false);
     while !sh.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(500));
-        let mut inner = sh.inner.lock().unwrap();
-        let Some(state) = inner.sup.as_ref().map(Supervisor::state) else {
-            (attempt_seen, reconnecting) = (0, false);
+        let action = {
+            let mut inner = sh.inner.lock().unwrap();
+            let Some(state) = inner.sup.as_ref().map(Supervisor::state) else {
+                (attempt_seen, reconnecting) = (0, false);
+                continue;
+            };
+            match state {
+                EngineState::Failed(m) => {
+                    let ks = inner.store.settings().kill_switch;
+                    inner.sup = None;
+                    inner.mode = None;
+                    inner.mixed_port = None;
+                    inner.active_profile_id = None;
+                    inner.connected_target = None;
+                    inner.warning = None;
+                    (attempt_seen, reconnecting) = (0, false);
+                    Some((0u8, m, ks, false, None, None, None, None, String::new()))
+                }
+                EngineState::Restarting { attempt } if attempt != attempt_seen => {
+                    (attempt_seen, reconnecting) = (attempt, true);
+                    Some((
+                        1u8,
+                        format!("attempt {attempt}"),
+                        false,
+                        false,
+                        inner.mode,
+                        inner.mixed_port,
+                        inner.active_profile_id.clone(),
+                        inner.warning.clone(),
+                        String::new(),
+                    ))
+                }
+                EngineState::Running if reconnecting => {
+                    (attempt_seen, reconnecting) = (0, false);
+                    let settings = inner.store.settings();
+                    let ks = settings.kill_switch;
+                    let allow_lan = settings.allow_lan;
+                    let mode = inner.mode;
+                    let mixed_port = inner.mixed_port;
+                    let active_profile_id = inner.active_profile_id.clone();
+                    let tun_ipv6 = inner.sup.as_ref().is_some_and(Supervisor::tun_ipv6);
+                    let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
+                    let warn = if !tun_ipv6 { Some(NO_V6.to_string()) } else { inner.warning.clone() };
+                    inner.warning = warn.clone();
+                    Some((2u8, String::new(), ks, allow_lan, mode, mixed_port, active_profile_id, warn, tun_name))
+                }
+                _ => None,
+            }
+        };
+        let Some((kind, msg, ks, allow_lan, mode, mixed_port, active_profile_id, warn, tun_name)) = action else {
             continue;
         };
-        match state {
-            EngineState::Failed(m) => {
-                let ks = inner.store.settings().kill_switch;
-                inner.sup = None;
-                inner.mode = None;
-                (attempt_seen, reconnecting) = (0, false);
-                let mut detail = sh.scrub(&m);
+        match kind {
+            0 => {
+                let mut detail = sh.scrub(&msg);
                 if ks {
                     // Fail-closed: the kill switch is deliberately left in place.
                     detail = format!("{detail} | {KS_BLOCKING}");
                 }
-                eprintln!("engine failed: {m}");
-                sh.set_status(ipc::State::Failed, detail);
+                log_error!("engine failed: {msg}");
+                sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None);
             }
-            EngineState::Restarting { attempt } if attempt != attempt_seen => {
-                (attempt_seen, reconnecting) = (attempt, true);
-                sh.set_status(ipc::State::Reconnecting, format!("attempt {attempt}"));
+            1 => {
+                log_warn!("engine restarting ({msg})");
+                sh.set_status_ex(ipc::State::Reconnecting, msg, mode, mixed_port, active_profile_id, warn);
             }
-            EngineState::Running if reconnecting => {
-                (attempt_seen, reconnecting) = (0, false);
-                let mut detail = if inner.sup.as_ref().is_some_and(|s| !s.tun_ipv6()) { NO_V6.to_string() } else { String::new() };
-                if inner.store.settings().kill_switch
-                    && inner.mode == Some(ipc::Mode::Tun)
-                    && let Err(e) = ks_enable_tun(sh, inner.sup.as_ref().map_or(xsecure_core::TUN_NAME, |s| s.tun_name()))
+            2 => {
+                let mut detail = warn.clone().unwrap_or_default();
+                if ks
+                    && mode == Some(ipc::Mode::Tun)
+                    && let Err(e) = ks_enable_tun(sh, &tun_name, allow_lan)
                 {
                     detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
                 }
-                sh.set_status(ipc::State::Running, detail);
+                log_info!("engine running again after a restart");
+                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn);
             }
             _ => {}
         }
@@ -356,34 +503,53 @@ fn now_unix() -> u64 {
 /// Fetch, parse and apply one subscription (or all). Never refreshes concurrently with itself;
 /// the store lock is not held while downloading. Failures keep the old profiles.
 fn refresh(sh: &Shared, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, String> {
+    struct RefreshTarget {
+        id: String,
+        url: String,
+        user_agent: Option<String>,
+    }
     let _one_at_a_time = sh.refresh_lock.lock().unwrap();
-    let targets: Vec<(String, String)> = {
+    let (targets, proxy) = {
         let inner = sh.inner.lock().unwrap();
-        match id {
+        let proxy = inner.mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
+        let targets = match id {
             Some(i) => {
                 let s = inner.store.subscription(i).ok_or("unknown subscription")?;
-                vec![(s.id.clone(), s.url.clone())]
+                vec![RefreshTarget { id: s.id.clone(), url: s.url.clone(), user_agent: s.user_agent.clone() }]
             }
-            None => inner.store.subscriptions().iter().map(|s| (s.id.clone(), s.url.clone())).collect(),
-        }
+            None => inner
+                .store
+                .subscriptions()
+                .iter()
+                .map(|s| RefreshTarget { id: s.id.clone(), url: s.url.clone(), user_agent: s.user_agent.clone() })
+                .collect(),
+        };
+        (targets, proxy)
     };
+    log_info!("refreshing {} subscription(s)", targets.len());
     let mut out = Vec::new();
-    for (id, url) in targets {
-        // shortcut: fetched from the SYSTEM service over the physical network; fetch via the
-        // proxy when connected (with the kill switch on this fetch is blocked, which is fail-closed).
-        let res = subscriptions::fetch(&url, &FetchOptions::default()).map_err(|e| e.to_string()).and_then(|body| {
+    for RefreshTarget { id, url, user_agent } in targets {
+        let mut opts = FetchOptions { proxy: proxy.clone(), ..FetchOptions::default() };
+        if let Some(u) = user_agent.filter(|s| !s.trim().is_empty()) {
+            opts.user_agent = u;
+        }
+        let res = subscriptions::fetch(&url, &opts).map_err(|e| e.to_string()).and_then(|body| {
             let (ok, bad) = subscriptions::parse_subscription(&body);
             if ok.is_empty() { Err(format!("no profiles found ({} entries rejected)", bad.len())) } else { Ok(ok) }
         });
         let error = res.as_ref().err().cloned();
         let n = sh.inner.lock().unwrap().store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
+        match &error {
+            // The URL is a credential: never let it reach the log.
+            Some(e) => log_warn!("subscription {id}: refresh failed: {}", e.replace(&url, "<subscription-url>")),
+            None => log_info!("subscription {id}: refreshed, {} profile(s)", n.unwrap_or(0)),
+        }
         out.push(ipc::RefreshItem { id, profiles: n.unwrap_or(0), error });
     }
     Ok(out)
 }
 
 /// TCP connect time to each profile's server:port, at most `PING_THREADS` at a time.
-// shortcut: name resolution has no timeout of its own (std); wrap it when a slow resolver bites.
 fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
     if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
         return Err("invalid ids".into());
@@ -420,12 +586,101 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
     Ok(results.into_inner().unwrap().into_iter().flatten().collect())
 }
 
+/// Real URL latency test via a temporary inbound-less `sing-box` instance, batched by 50.
+fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
+    if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
+        return Err("invalid ids".into());
+    }
+    let mut entries: Vec<Option<ipc::PingEntry>> = vec![None; ids.len()];
+    let mut compat: Vec<(String, xsecure_core::Profile)> = Vec::new();
+    let mut seen_compat = BTreeSet::new();
+
+    {
+        let inner = sh.inner.lock().unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            match inner.store.get(id) {
+                None => {
+                    entries[i] = Some(ipc::PingEntry {
+                        id: id.clone(),
+                        ms: None,
+                        error: Some("unknown profile".to_string()),
+                    });
+                }
+                Some(stored) => {
+                    let supported = stored.profile.kind() == ProtocolKind::SingBox
+                        && !matches!(stored.profile.protocol, Protocol::Naive { .. })
+                        && xsecure_core::build_urltest_config(&[(id.as_str(), &stored.profile)], 1, "s", "l.log").is_ok();
+                    if !supported {
+                        entries[i] = Some(ipc::PingEntry {
+                            id: id.clone(),
+                            ms: None,
+                            error: Some("unsupported protocol for URL test".to_string()),
+                        });
+                    } else if seen_compat.insert(id.clone()) {
+                        compat.push((id.clone(), stored.profile.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut results_by_id: HashMap<String, Result<u32, String>> = HashMap::new();
+    for chunk in compat.chunks(50) {
+        match Supervisor::urltest(chunk, &sh.engine_dir, &sh.run_dir) {
+            Ok(res) => {
+                for (id, r) in res {
+                    results_by_id.insert(id, r);
+                }
+            }
+            Err(e) => {
+                for (id, _) in chunk {
+                    results_by_id.insert(id.clone(), Err(e.clone()));
+                }
+            }
+        }
+    }
+
+    for (i, id) in ids.into_iter().enumerate() {
+        if entries[i].is_none() {
+            let (ms, error) = match results_by_id.get(&id) {
+                Some(Ok(ms)) => (Some(*ms), None),
+                Some(Err(e)) => (None, Some(e.clone())),
+                None => (None, Some("urltest failed".to_string())),
+            };
+            entries[i] = Some(ipc::PingEntry { id, ms, error });
+        }
+    }
+
+    Ok(entries.into_iter().flatten().collect())
+}
+
+static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let cur = DNS_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+    if cur >= DNS_INFLIGHT_MAX {
+        DNS_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+        return Err("resolver busy".into());
+    }
+    let host_owned = host.to_string();
+    let (tx, rx) = sync_channel(1);
+    std::thread::spawn(move || {
+        let res = (host_owned.as_str(), port).to_socket_addrs().map(|mut it| it.next());
+        DNS_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(Some(addr))) => Ok(addr),
+        Ok(Ok(None)) | Ok(Err(_)) => Err("cannot resolve host".into()),
+        Err(_) => Err("dns timed out".into()),
+    }
+}
+
 fn tcp_ms(host: &str, port: u16) -> Result<u32, String> {
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| "cannot resolve host".to_string())?
-        .next()
-        .ok_or("cannot resolve host")?;
+    let addr = resolve_with_timeout(host, port, PING_TIMEOUT)?;
     let t = Instant::now();
     match TcpStream::connect_timeout(&addr, PING_TIMEOUT) {
         Ok(_) => Ok(t.elapsed().as_millis() as u32),
@@ -466,9 +721,16 @@ fn reply(id: u64, r: Result<Value, String>) -> String {
 
 /// One connection. Owns `h` (closed when the `File` drops).
 fn serve(sh: &Arc<Shared>, h: HANDLE) {
+    let t = Instant::now();
+    log_info!("client connected ({} active)", sh.conns.load(Ordering::SeqCst));
+    serve_conn(sh, h);
+    log_debug!("client disconnected after {:?}", t.elapsed());
+}
+
+fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
     // SAFETY: we own h; File closes it.
     let mut f = unsafe { File::from_raw_handle(h as RawHandle) };
-    let (tx, rx): (SyncSender<String>, Receiver<String>) = sync_channel(64);
+    let (tx, rx): (SyncSender<String>, Receiver<String>) = sync_channel(256);
     let (mut greeted, mut buf, mut chunk, start) = (false, Vec::<u8>::new(), vec![0u8; 64 * 1024], Instant::now());
     while !sh.stop.load(Ordering::SeqCst) {
         while let Ok(line) = rx.try_recv() {
@@ -523,8 +785,9 @@ fn json<T: Serialize>(v: T) -> Result<Value, String> {
 }
 
 /// Returns (response line, close connection, greeted).
-fn handle_line(sh: &Shared, line: &[u8], greeted: bool) -> (String, bool, bool) {
+fn handle_line(sh: &Arc<Shared>, line: &[u8], greeted: bool) -> (String, bool, bool) {
     let Ok(req) = serde_json::from_slice::<Request>(line) else {
+        log_warn!("malformed request ({} bytes) from a client", line.len());
         return (reply(0, Err("malformed request".into())), true, greeted);
     };
     if !greeted {
@@ -537,21 +800,34 @@ fn handle_line(sh: &Shared, line: &[u8], greeted: bool) -> (String, bool, bool) 
                     protocol_version: PROTOCOL_VERSION,
                     service_version: env!("CARGO_PKG_VERSION").into(),
                 };
+                log_debug!("client greeted (protocol {PROTOCOL_VERSION})");
                 (reply(req.id, json(r)), false, true)
             }
             Ok(_) => (reply(req.id, Err("unsupported protocol version".into())), true, false),
             Err(e) => (reply(req.id, Err(e)), true, false),
         };
     }
-    (reply(req.id, dispatch(sh, &req.method, req.params)), false, true)
+    let t = Instant::now();
+    let r = dispatch(sh, &req.method, req.params);
+    let ms = t.elapsed().as_millis();
+    match &r {
+        Err(e) => log_warn!("{} failed in {} ms: {}", req.method, ms, e),
+        Ok(_) if ms >= 500 => log_info!("{} took {} ms", req.method, ms),
+        Ok(_) => log_debug!("{} ok in {} ms", req.method, ms),
+    }
+    (reply(req.id, r), false, true)
 }
 
 fn io_err(e: io::Error) -> String {
-    eprintln!("storage error: {e}");
-    if e.kind() == io::ErrorKind::InvalidInput { e.to_string() } else { "storage error".into() }
+    log_error!("storage error: {e}");
+    if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData) {
+        e.to_string()
+    } else {
+        "storage error".into()
+    }
 }
 
-fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
+fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
     if sh.stop.load(Ordering::SeqCst) {
         return Err("service is stopping".into());
     }
@@ -560,7 +836,7 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
         "status" => {
             let mut st = sh.status.lock().unwrap().clone();
             if st.state == ipc::State::Running {
-                // try_lock: never stall `status` behind a connect that holds the lock.
+                // try_lock: never stall `status` behind any long lock.
                 let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
                 st.delay_ms = clash.and_then(|c| proxy_delay(&c));
             }
@@ -568,20 +844,39 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
         }
         "profiles.list" => {
             let inner = sh.inner.lock().unwrap();
-            json(inner.store.list().iter().map(|s| ipc::ProfileSummary::new(&s.id, &s.profile)).collect::<Vec<_>>())
+            json(
+                inner
+                    .store
+                    .list()
+                    .iter()
+                    .map(|s| ipc::ProfileSummary::with_group(&s.id, &s.profile, s.group.clone()))
+                    .collect::<Vec<_>>(),
+            )
         }
         "profiles.import" => {
             let p: ipc::ImportParams = params(p)?;
-            let (added, errors) = sh.inner.lock().unwrap().store.add_from_links(&p.text).map_err(io_err)?;
-            json(ipc::ImportResult { added, errors })
+            let (added, errors, duplicates) = sh.inner.lock().unwrap().store.import_links(&p.text).map_err(io_err)?;
+            json(ipc::ImportResult { added, errors, duplicates })
         }
         "profiles.remove" => {
             let p: ipc::IdParams = params(p)?;
+            if !valid_id(&p.id) {
+                return Err("invalid id".into());
+            }
             if sh.inner.lock().unwrap().store.remove(&p.id).map_err(io_err)? {
                 Ok(Value::Null)
             } else {
                 Err("unknown profile".into())
             }
+        }
+        "profiles.export" => {
+            let p: ipc::IdParams = params(p)?;
+            if !valid_id(&p.id) {
+                return Err("invalid id".into());
+            }
+            let inner = sh.inner.lock().unwrap();
+            let sp = inner.store.get(&p.id).ok_or("unknown profile")?;
+            json(ipc::ExportResult { link: xsecure_core::to_link(&sp.profile) })
         }
         "routing.list" => {
             let inner = sh.inner.lock().unwrap();
@@ -603,11 +898,55 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
                 .map(|r| store::RoutingProfile { id: r.id, name: r.name, split: r.split })
                 .collect();
             sh.inner.lock().unwrap().store.set_routing(routing, p.active).map_err(io_err)?;
-            Ok(Value::Null)
+            json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+        }
+        "routing.upsert" => {
+            let p: ipc::RoutingProfile = params(p)?;
+            validate_routing_profile(&p)?;
+            sh.inner
+                .lock()
+                .unwrap()
+                .store
+                .upsert_routing(store::RoutingProfile { id: p.id, name: p.name, split: p.split })
+                .map_err(io_err)?;
+            json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+        }
+        "routing.remove" => {
+            let p: ipc::IdParams = params(p)?;
+            if !valid_id(&p.id) {
+                return Err("invalid id".into());
+            }
+            if sh.inner.lock().unwrap().store.remove_routing(&p.id).map_err(io_err)? {
+                json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+            } else {
+                Err("unknown routing profile".into())
+            }
+        }
+        "routing.activate" => {
+            let p: ipc::ActivateRoutingParams = params(p)?;
+            if let Some(ref id) = p.id
+                && !valid_id(id)
+            {
+                return Err("invalid id".into());
+            }
+            sh.inner.lock().unwrap().store.activate_routing(p.id).map_err(io_err)?;
+            json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+        }
+        "routing.add_domains" => edit_domains(sh, params(p)?, true),
+        "routing.remove_domains" => edit_domains(sh, params(p)?, false),
+        "routing.match" => {
+            let p: ipc::RouteMatchParams = params(p)?;
+            let split = active_split(&sh.inner.lock().unwrap().store);
+            let m = xsecure_core::match_host(&split, &p.host);
+            json(ipc::RouteMatchResult { outbound: m.outbound, rule: m.rule })
         }
         "profiles.ping" => {
             let p: ipc::PingParams = params(p)?;
             json(ping(sh, p.ids)?)
+        }
+        "profiles.urltest" => {
+            let p: ipc::PingParams = params(p)?;
+            json(urltest(sh, p.ids)?)
         }
         "subscriptions.add" => {
             let p: ipc::SubscriptionAddParams = params(p)?;
@@ -617,12 +956,18 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
             if p.url.len() > 2048 {
                 return Err("url too long".into());
             }
+            let ua = p.user_agent.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+            if let Some(ref u) = ua
+                && (u.len() > 256 || u.chars().any(char::is_control))
+            {
+                return Err("invalid user-agent".into());
+            }
             subscriptions::validate_url(&p.url, false).map_err(|e| e.to_string())?;
             let mut inner = sh.inner.lock().unwrap();
             if inner.store.subscriptions().len() >= MAX_SUBSCRIPTIONS {
                 return Err("too many subscriptions".into());
             }
-            let id = inner.store.add_subscription(p.name, p.url).map_err(io_err)?;
+            let id = inner.store.add_subscription_with_ua(p.name, p.url, ua).map_err(io_err)?;
             json(ipc::IdParams { id })
         }
         "subscriptions.list" => {
@@ -640,6 +985,7 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
                         last_updated_unix: s.last_updated_unix,
                         last_error: s.last_error.clone(),
                         profile_count: s.profile_ids.len(),
+                        user_agent: s.user_agent.clone(),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -662,100 +1008,505 @@ fn dispatch(sh: &Shared, method: &str, p: Value) -> Result<Value, String> {
             }
             json(refresh(sh, p.id.as_deref())?)
         }
-        "settings.get" => json(ipc::Settings { kill_switch: sh.inner.lock().unwrap().store.settings().kill_switch }),
+        "settings.get" => {
+            let inner = sh.inner.lock().unwrap();
+            json(ipc::Settings::from(inner.store.settings()))
+        }
         "settings.set" => {
             let p: ipc::Settings = params(p)?;
-            set_kill_switch(sh, p.kill_switch)
+            set_settings(sh, p)
         }
         "connect" => connect(sh, params(p)?),
-        "disconnect" => {
-            let mut inner = sh.inner.lock().unwrap();
-            inner.sup = None; // Drop stops the engine
-            inner.mode = None;
-            if inner.store.settings().kill_switch
-                && let Err(e) = KillSwitch::disable()
-            {
-                eprintln!("kill switch disable failed: {e}");
-            }
-            sh.set_status(ipc::State::Stopped, String::new());
-            Ok(Value::Null)
+        "disconnect" => disconnect(sh),
+        "connections.list" => {
+            let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
+            let Some(c) = clash else {
+                return json(Vec::<ipc::ConnectionInfo>::new());
+            };
+            let Ok(body) = c.get("/connections", Duration::from_secs(2)) else {
+                return json(Vec::<ipc::ConnectionInfo>::new());
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&body) else {
+                return json(Vec::<ipc::ConnectionInfo>::new());
+            };
+            let list: Vec<ipc::ConnectionInfo> = v["connections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| {
+                    let md = &c["metadata"];
+                    let process = md["processPath"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| md["process"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let chains = c["chains"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect();
+                    ipc::ConnectionInfo {
+                        id: c["id"].as_str().unwrap_or("").to_string(),
+                        host: md["host"].as_str().unwrap_or("").to_string(),
+                        dst_ip: md["destinationIP"].as_str().unwrap_or("").to_string(),
+                        dst_port: md["destinationPort"].as_str().unwrap_or("").to_string(),
+                        network: md["network"].as_str().unwrap_or("").to_string(),
+                        process,
+                        rule: c["rule"].as_str().unwrap_or("").to_string(),
+                        chains,
+                        upload: c["upload"].as_u64().unwrap_or(0),
+                        download: c["download"].as_u64().unwrap_or(0),
+                    }
+                })
+                .collect();
+            json(list)
+        }
+        "logs.tail" => {
+            let p: ipc::LogsTailParams = params(p)?;
+            let limit = p.limit.unwrap_or(200).min(500);
+            json(log::recent(limit))
         }
 
         _ => Err("unknown method".into()),
     }
 }
 
-fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
+fn active_split(store: &Store) -> SplitTunnel {
+    let (routing, active) = store.routing();
+    active
+        .and_then(|a| routing.iter().find(|r| r.id == a))
+        .map(|r| r.split.clone())
+        .unwrap_or(SplitTunnel {
+            mode: SplitMode::Off,
+            apps: vec![],
+            ips: vec![],
+            domains: vec![],
+            geoip: vec![],
+            geosite: vec![],
+        })
+}
+
+fn build_target(store: &Store, p: &ipc::ConnectParams) -> Result<Target, String> {
+    if p.profile_id == AUTO_PROFILE_ID {
+        let group_filter = p.group.as_deref();
+        let list: Vec<_> = store
+            .list()
+            .iter()
+            .filter(|sp| group_filter.is_none_or(|g| sp.group.as_deref() == Some(g)))
+            .filter(|sp| {
+                sp.profile.kind() == ProtocolKind::SingBox && !matches!(sp.profile.protocol, Protocol::Naive { .. })
+            })
+            .map(|sp| sp.profile.clone())
+            .collect();
+        if list.is_empty() {
+            return Err("no compatible servers available for auto-select".into());
+        }
+        Ok(Target::Group(list))
+    } else {
+        let prof = store.get(&p.profile_id).ok_or("unknown profile")?.profile.clone();
+        Ok(Target::Single(Box::new(prof)))
+    }
+}
+
+fn edit_domains(sh: &Arc<Shared>, p: ipc::DomainEditParams, add: bool) -> Result<Value, String> {
+    if let Some(ref id) = p.id
+        && !valid_id(id)
+    {
+        return Err("invalid id".into());
+    }
+    {
+        let mut inner = sh.inner.lock().unwrap();
+        let target_id = p
+            .id
+            .or_else(|| inner.store.routing().1.map(str::to_string))
+            .ok_or_else(|| "no active routing profile".to_string())?;
+        let mut prof = inner
+            .store
+            .routing()
+            .0
+            .iter()
+            .find(|r| r.id == target_id)
+            .cloned()
+            .ok_or_else(|| "unknown routing profile".to_string())?;
+        if add {
+            for d in p.domains {
+                if !prof.split.domains.contains(&d) {
+                    prof.split.domains.push(d);
+                }
+            }
+        } else {
+            prof.split.domains.retain(|d| !p.domains.contains(d));
+        }
+        validate_routing_profile(&ipc::RoutingProfile {
+            id: prof.id.clone(),
+            name: prof.name.clone(),
+            split: prof.split.clone(),
+        })?;
+        inner.store.upsert_routing(prof).map_err(io_err)?;
+    }
+    json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+}
+
+fn apply_routing_change(sh: &Arc<Shared>) -> Result<ipc::AppliedKind, String> {
     let mut inner = sh.inner.lock().unwrap();
-    let profile = inner.store.get(&p.profile_id).ok_or("unknown profile")?.profile.clone();
-    let (routing, active) = inner.store.routing();
-    let split = active.and_then(|a| routing.iter().find(|r| r.id == a)).map(|r| r.split.clone()).unwrap_or(
-        SplitTunnel { mode: SplitMode::Off, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![] },
-    );
-    inner.sup = None; // stop any running engine first
+    if inner.sup.is_none() {
+        return Ok(ipc::AppliedKind::NextConnect);
+    }
+    let split = active_split(&inner.store);
+    if let Some(sup) = inner.sup.as_ref()
+        && sup.can_live_update(&split)
+    {
+        sup.update_user_rules(&split)?;
+        log_info!("applied routing update live");
+        return Ok(ipc::AppliedKind::Live);
+    }
+    let Some(target_params) = inner.connected_target.clone() else {
+        return Ok(ipc::AppliedKind::NextConnect);
+    };
+    let settings = inner.store.settings().clone();
+    trigger_restart_in_place(sh, &mut inner, settings, target_params, false)
+}
+
+fn trigger_restart_in_place(
+    sh: &Arc<Shared>,
+    inner: &mut Inner,
+    settings: store::Settings,
+    p: ipc::ConnectParams,
+    enable_ks_before: bool,
+) -> Result<ipc::AppliedKind, String> {
+    let target = build_target(&inner.store, &p)?;
+    let split = active_split(&inner.store);
+    if let Some(prev_cancel) = inner.cancel.take() {
+        prev_cancel.store(true, Ordering::SeqCst);
+    }
+    let my_gen = sh.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let my_cancel = Arc::new(AtomicBool::new(false));
+    inner.cancel = Some(my_cancel.clone());
+    let old_sup = inner.sup.take();
     inner.mode = None;
-    let ks = inner.store.settings().kill_switch;
-    if ks {
+    inner.mixed_port = None;
+    inner.warning = None;
+    inner.active_profile_id = Some(p.profile_id.clone());
+    inner.connected_target = Some(p.clone());
+
+    let sh_bg = sh.clone();
+    std::thread::spawn(move || {
+        log_info!("restarting engine in place for settings/routing change");
+        if let Err(e) =
+            start_engine_lifecycle(&sh_bg, p, target, split, settings, my_gen, my_cancel, old_sup, enable_ks_before)
+        {
+            log_warn!("in-place restart failed: {e}");
+        }
+    });
+    Ok(ipc::AppliedKind::Restarting)
+}
+
+fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
+    let (target, split, settings, my_gen, my_cancel, old_sup) = {
+        let mut inner = sh.inner.lock().unwrap();
+        let target = build_target(&inner.store, &p)?;
+        let split = active_split(&inner.store);
+        let settings = inner.store.settings().clone();
+        if let Some(prev_cancel) = inner.cancel.take() {
+            prev_cancel.store(true, Ordering::SeqCst);
+        }
+        let my_gen = sh.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_cancel = Arc::new(AtomicBool::new(false));
+        inner.cancel = Some(my_cancel.clone());
+        let old_sup = inner.sup.take();
+        inner.mode = None;
+        inner.mixed_port = None;
+        inner.warning = None;
+        inner.active_profile_id = Some(p.profile_id.clone());
+        inner.connected_target = Some(p.clone());
+        (target, split, settings, my_gen, my_cancel, old_sup)
+    };
+    start_engine_lifecycle(sh, p, target, split, settings, my_gen, my_cancel, old_sup, true)?;
+    Ok(Value::Null)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_engine_lifecycle(
+    sh: &Shared,
+    p: ipc::ConnectParams,
+    target: Target,
+    split: SplitTunnel,
+    settings: store::Settings,
+    my_gen: u64,
+    my_cancel: Arc<AtomicBool>,
+    old_sup: Option<Supervisor>,
+    enable_ks_before: bool,
+) -> Result<(), String> {
+    drop(old_sup);
+
+    let _op = sh.connect_op.lock().unwrap();
+    if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+        return Err("connection cancelled".into());
+    }
+
+    let ks = settings.kill_switch;
+    if ks && enable_ks_before {
         // Up BEFORE the engine starts, allowing only the engine exe; fail closed if it cannot be raised.
-        if let Err(e) = KillSwitch::enable(&ks_allow(sh, None)) {
-            eprintln!("kill switch enable failed: {e}");
+        if let Err(e) = KillSwitch::enable(&ks_allow(sh, None, settings.allow_lan)) {
+            log_error!("kill switch enable failed: {e}");
             let detail = "kill switch could not be enabled; not connecting".to_string();
-            sh.set_status(ipc::State::Failed, detail.clone());
+            let mut inner = sh.inner.lock().unwrap();
+            if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+                inner.active_profile_id = None;
+                inner.connected_target = None;
+            }
+            drop(inner);
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None);
             return Err(detail);
         }
     }
-    sh.set_status(ipc::State::Starting, String::new());
+
+    sh.set_status_ex(
+        ipc::State::Starting,
+        String::new(),
+        Some(p.mode),
+        None,
+        Some(p.profile_id.clone()),
+        None,
+    );
+    let t = Instant::now();
+    log_info!(
+        "connect: profile {} mode {} (kill switch {})",
+        p.profile_id,
+        if p.mode == ipc::Mode::Tun { "tun" } else { "system-proxy" },
+        if ks { "on" } else { "off" }
+    );
     let mode = match p.mode {
         ipc::Mode::Tun => ConnectMode::Tun,
         ipc::Mode::SystemProxy => ConnectMode::SystemProxy,
     };
-    match Supervisor::start(&profile, &split, mode, &sh.engine_dir, &sh.run_dir) {
+    let mut rule_set_urls = RuleSetUrls::default();
+    if let Some(u) = &settings.geoip_url {
+        rule_set_urls.geoip = u.clone();
+    }
+    if let Some(u) = &settings.geosite_url {
+        rule_set_urls.geosite = u.clone();
+    }
+    let start_opts = StartOptions {
+        mode,
+        mixed_port: settings.proxy_port,
+        remote_dns: settings.remote_dns.clone(),
+        local_dns: settings.local_dns.clone(),
+        rule_set_urls,
+        cancel: my_cancel.clone(),
+        prefer_ipv4_tun: sh.ipv6_tun_failed.load(Ordering::SeqCst),
+    };
+
+    // Start the supervisor outside `sh.inner` so status, profiles, routing, settings, and disconnect never stall.
+    let res = Supervisor::start_with(&target, &split, &start_opts, &sh.engine_dir, &sh.run_dir);
+    match res {
         Ok(s) => {
-            let mut detail = if s.tun_ipv6() { String::new() } else { NO_V6.to_string() };
-            inner.sup = Some(s);
-            inner.mode = Some(p.mode);
+            if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                drop(s);
+                return Err("connection cancelled".into());
+            }
+            let tun_ipv6 = s.tun_ipv6();
+            if p.mode == ipc::Mode::Tun {
+                sh.ipv6_tun_failed.store(!tun_ipv6, Ordering::SeqCst);
+            }
+            let tun_name = s.tun_name().to_string();
+            let mixed_port = s.mixed_port();
+            let mut warnings = Vec::new();
+            if !tun_ipv6 {
+                warnings.push(NO_V6.to_string());
+            }
+            if p.mode == ipc::Mode::Tun && !split.apps.is_empty() {
+                let conflicts = netif::detect_conflicting_vpns();
+                if !conflicts.is_empty() {
+                    warnings.push(format!(
+                        "Other VPN adapter(s) detected ({}); app split-tunneling may not match processes reliably.",
+                        conflicts.join(", ")
+                    ));
+                }
+            }
+            let warning = (!warnings.is_empty()).then(|| warnings.join(" | "));
+            let mut detail = warning.clone().unwrap_or_default();
+            log_info!(
+                "engine running after {:?} (mode {}, ipv6 {})",
+                t.elapsed(),
+                if p.mode == ipc::Mode::Tun { "tun" } else { "system-proxy" },
+                tun_ipv6
+            );
+
+            {
+                let mut inner = sh.inner.lock().unwrap();
+                if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                    drop(inner);
+                    drop(s);
+                    return Err("connection cancelled".into());
+                }
+                inner.sup = Some(s);
+                inner.mode = Some(p.mode);
+                inner.mixed_port = mixed_port;
+                inner.active_profile_id = Some(p.profile_id.clone());
+                inner.connected_target = Some(p.clone());
+                inner.warning = warning.clone();
+                let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
+            }
+
             if ks
                 && p.mode == ipc::Mode::Tun
-                && let Err(e) = ks_enable_tun(sh, inner.sup.as_ref().map_or(xsecure_core::TUN_NAME, |s| s.tun_name()))
+                && let Err(e) = ks_enable_tun(sh, &tun_name, settings.allow_lan)
             {
                 detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
             }
-            sh.set_status(ipc::State::Running, detail);
-            Ok(Value::Null)
+            sh.set_status_ex(
+                ipc::State::Running,
+                detail,
+                Some(p.mode),
+                mixed_port,
+                Some(p.profile_id),
+                warning,
+            );
+            Ok(())
         }
         Err(e) => {
-            eprintln!("connect failed: {e}");
+            let cancelled = my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
+            if cancelled {
+                return Err("connection cancelled".into());
+            }
+            {
+                let mut inner = sh.inner.lock().unwrap();
+                if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+                    inner.active_profile_id = None;
+                    inner.connected_target = None;
+                    inner.mode = None;
+                    inner.mixed_port = None;
+                    inner.warning = None;
+                }
+            }
+            log_error!("connect failed after {:?}: {e}", t.elapsed());
             let mut detail = sh.scrub(&e);
             if ks {
                 // Fail-closed: the engine-only kill switch stays up until `disconnect`.
                 detail = format!("{detail} | {KS_BLOCKING}");
             }
-            sh.set_status(ipc::State::Failed, detail.clone());
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None);
             Err(detail)
         }
     }
 }
 
-fn set_kill_switch(sh: &Shared, on: bool) -> Result<Value, String> {
-    let mut inner = sh.inner.lock().unwrap();
-    if !on && KillSwitch::is_enabled() {
-        // Also when disconnected: clears filters left behind by a crash.
-        KillSwitch::disable().map_err(|e| {
-            eprintln!("kill switch disable failed: {e}");
-            "could not remove the kill switch (administrator rights needed)".to_string()
-        })?;
+fn disconnect(sh: &Shared) -> Result<Value, String> {
+    log_info!("disconnect requested");
+    let old_sup = {
+        let mut inner = sh.inner.lock().unwrap();
+        if let Some(c) = inner.cancel.take() {
+            c.store(true, Ordering::SeqCst);
+        }
+        sh.connect_gen.fetch_add(1, Ordering::SeqCst);
+        inner.mode = None;
+        inner.mixed_port = None;
+        inner.active_profile_id = None;
+        inner.connected_target = None;
+        inner.warning = None;
+        inner.sup.take()
+    };
+    drop(old_sup);
+    let _op = sh.connect_op.lock().unwrap();
+    let ks = sh.inner.lock().unwrap().store.settings().kill_switch;
+    if ks && let Err(e) = KillSwitch::disable() {
+        log_error!("kill switch disable failed: {e}");
     }
-    inner.store.set_kill_switch(on).map_err(io_err)?;
-    if on && inner.sup.is_some() {
+    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, None);
+    Ok(Value::Null)
+}
+
+fn normalize_opt(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
+    let remote_dns = p.remote_dns.trim().to_string();
+    xsecure_core::validate_dns_url(&remote_dns).map_err(|e| e.to_string())?;
+    let local_dns = normalize_opt(p.local_dns);
+    if let Some(ref ld) = local_dns {
+        xsecure_core::validate_dns_url(ld).map_err(|e| e.to_string())?;
+    }
+    let geoip_url = normalize_opt(p.geoip_url);
+    if let Some(ref u) = geoip_url {
+        xsecure_core::validate_rule_set_template(u).map_err(|e| e.to_string())?;
+    }
+    let geosite_url = normalize_opt(p.geosite_url);
+    if let Some(ref u) = geosite_url {
+        xsecure_core::validate_rule_set_template(u).map_err(|e| e.to_string())?;
+    }
+    if p.proxy_port.is_some_and(|port| port < 1024) {
+        return Err("proxy port must be between 1024 and 65535 (or empty for automatic)".into());
+    }
+
+    let (connected, tun, tun_name, need_enable, restarted) = {
+        let mut inner = sh.inner.lock().unwrap();
+        let prev = inner.store.settings().clone();
+        let next = store::Settings {
+            kill_switch: p.kill_switch,
+            allow_lan: p.allow_lan,
+            remote_dns,
+            local_dns,
+            geoip_url,
+            geosite_url,
+            auto_connect: p.auto_connect,
+            proxy_port: p.proxy_port,
+            last_profile_id: p.last_profile_id.or(prev.last_profile_id),
+            last_mode: p.last_mode.or(prev.last_mode),
+        };
+        if !next.kill_switch && KillSwitch::is_enabled() {
+            // Also when disconnected: clears filters left behind by a crash.
+            KillSwitch::disable().map_err(|e| {
+                log_error!("kill switch disable failed: {e}");
+                "could not remove the kill switch (administrator rights needed)".to_string()
+            })?;
+        }
+        inner.store.set_settings(next.clone()).map_err(io_err)?;
+        log_info!(
+            "settings saved (kill_switch={}, allow_lan={}, proxy_port={:?})",
+            next.kill_switch,
+            next.allow_lan,
+            next.proxy_port
+        );
+        let connected = inner.sup.is_some();
         let tun = inner.mode == Some(ipc::Mode::Tun);
-        let r = if tun {
-            ks_enable_tun(sh, inner.sup.as_ref().map_or(xsecure_core::TUN_NAME, |s| s.tun_name()))
+        let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
+        let need_enable = connected && next.kill_switch && (!prev.kill_switch || prev.allow_lan != next.allow_lan);
+        let engine_changed = prev.remote_dns != next.remote_dns
+            || prev.local_dns != next.local_dns
+            || prev.geoip_url != next.geoip_url
+            || prev.geosite_url != next.geosite_url
+            || (inner.mode == Some(ipc::Mode::SystemProxy) && prev.proxy_port != next.proxy_port);
+        let restarted = if connected && engine_changed {
+            if let Some(target_params) = inner.connected_target.clone() {
+                Some(trigger_restart_in_place(sh, &mut inner, next, target_params, need_enable)?)
+            } else {
+                None
+            }
         } else {
-            KillSwitch::enable(&ks_allow(sh, None)).map_err(|_| "kill switch enable failed".to_string())
+            None
+        };
+        (connected, tun, tun_name, need_enable, restarted)
+    };
+
+    if let Some(applied) = restarted {
+        return json(ipc::ApplyResult { applied });
+    }
+    if !connected {
+        return json(ipc::ApplyResult { applied: ipc::AppliedKind::NextConnect });
+    }
+    if need_enable {
+        let r = if tun {
+            ks_enable_tun(sh, &tun_name, p.allow_lan)
+        } else {
+            KillSwitch::enable(&ks_allow(sh, None, p.allow_lan)).map_err(|_| "kill switch enable failed".to_string())
         };
         r.map_err(|e| format!("{e}; setting saved"))?;
     }
-    Ok(Value::Null)
+    json(ipc::ApplyResult { applied: ipc::AppliedKind::Live })
 }
 
 fn valid_id(s: &str) -> bool {
@@ -773,23 +1524,30 @@ fn valid_app_path(p: &str) -> bool {
         && !p.split(['\\', '/']).any(|s| s == "..")
 }
 
+fn validate_routing_profile(p: &ipc::RoutingProfile) -> Result<(), String> {
+    if !valid_id(&p.id) || p.name.is_empty() || p.name.len() > 128 || p.name.chars().any(char::is_control) {
+        return Err("invalid routing profile id or name".into());
+    }
+    for a in &p.split.apps {
+        if let AppMatch::Path(path) = a
+            && !valid_app_path(path)
+        {
+            return Err("app path must be an absolute local path".into());
+        }
+    }
+    xsecure_core::validate_split(&p.split).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn validate_routing(r: &ipc::RoutingSet) -> Result<(), String> {
     if r.routing.len() > 100 {
         return Err("too many routing profiles".into());
     }
-    for (i, p) in r.routing.iter().enumerate() {
-        if !valid_id(&p.id) || p.name.is_empty() || p.name.len() > 128 || p.name.chars().any(char::is_control) {
-            return Err("invalid routing profile id or name".into());
-        }
-        if r.routing[..i].iter().any(|q| q.id == p.id) {
+    let mut seen = BTreeSet::new();
+    for p in &r.routing {
+        validate_routing_profile(p)?;
+        if !seen.insert(&p.id) {
             return Err("duplicate routing profile id".into());
-        }
-        for a in &p.split.apps {
-            if let AppMatch::Path(path) = a
-                && !valid_app_path(path)
-            {
-                return Err("app path must be an absolute local path".into());
-            }
         }
     }
     Ok(())
@@ -805,5 +1563,14 @@ mod tests {
         assert!(!valid_app_path(r"\\server\share\a.exe"));
         assert!(!valid_app_path(r"app.exe"));
         assert!(!valid_app_path(r"C:\a\..\b.exe"));
+    }
+
+    #[test]
+    fn resolve_literal_and_invalid() {
+        let addr = resolve_with_timeout("1.1.1.1", 443, Duration::from_secs(1)).unwrap();
+        assert_eq!(addr.to_string(), "1.1.1.1:443");
+        let addr6 = resolve_with_timeout("[2606:4700::1111]", 443, Duration::from_secs(1)).unwrap();
+        assert_eq!(addr6.port(), 443);
+        assert!(resolve_with_timeout("invalid.invalid.example.", 443, Duration::from_secs(1)).is_err());
     }
 }

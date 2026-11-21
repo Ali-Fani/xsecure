@@ -1,0 +1,48 @@
+# Rust Workspace Guide (`crates/`)
+
+Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All files here are `GPL-2.0-or-later` (`edition = "2024"`, `rust-version = "1.85"`). Keep `Cargo.lock` untouched and pass `--locked`.
+
+## Crate & Module Map
+
+### `crates/xsecure-core` (pure model, zero OS calls)
+- `src/lib.rs`: Public re-exports.
+- `src/profile.rs`: `Profile`, `Protocol` (`Vless`, `Vmess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `Hysteria`, `Tuic`, `WireGuard`, `Ssh`, `AnyTls`, `ShadowTls`, `Naive`, `Socks`, `Http`, `XhttpVless`, `Tor`, `Psiphon`, `AmneziaWg`, `OpenConnect`, `OpenVpn`, `IkeV2`), `Security`, `Transport` (`Tcp`, `Ws`, `Grpc`, `Http2`, `HttpUpgrade`, `Quic`), `mux: bool`.
+- `src/protocol.rs`: Maps `Protocol` -> `ProtocolKind` (`SingBox` / `Sidecar` / `KernelTunnel`).
+- `src/links/mod.rs`, `vmess.rs`, `wireguard.rs`, `export.rs`: Share-link parsers (`parse_link`, `parse_many`), WireGuard `.conf` parser (`parse_wireguard_conf`), canonical link exporter (`to_link`).
+- `src/split_tunnel.rs`: `SplitMode` (`Off`, `Include`, `Exclude`), `SplitTunnel`, `AppMatch`, `DomainMatch`, `RouteMatch`, `match_host`.
+- `src/singbox/mod.rs`, `outbound.rs`: sing-box 1.14 config builders (`build_config`, `build_group_config`, `build_urltest_config`, `build_user_rule_sets`), validators (`validate_dns_url`, `validate_split`, `validate_rule_set_template`).
+- `tests/links.rs`, `tests/singbox.rs`, `tests/golden/*.json`: Link/conf round-trip tests, 5,500+ fuzz inputs, golden JSON diffs, and `sing-box check` verification.
+
+### `crates/xsecure-ipc` (wire protocol v1)
+- `src/lib.rs`: `PROTOCOL_VERSION = 1`, `Request`, `Response`, `Event`, DTO structs/enums (`Settings`, `Status`, `ProfileSummary`, `RoutingSet`, `ConnectionInfo`, `LogEntry`, etc.), and `schema()` (gated by `feature = "schema"`).
+- `tests/schema.rs`: Fails if `docs/ipc-schema.json` drifts. Regenerate with `$env:UPDATE_SCHEMA="1"; cargo test -p xsecure-ipc --locked`.
+
+### `crates/xsecure-service` (privileged Windows service)
+- `src/main.rs`: SCM service entrypoint (`run_service`, `early_stop` flag) and `--console` / `--cleanup-killswitch` / `--killswitch-status`.
+- `src/log.rs`: 500-entry ring buffer, file logger (`service-YYYYMMDD.log`), stderr mirror in `--console`, live listener hook (drop ring lock before invoking callback).
+- `src/store.rs`: Atomic encrypted `%ProgramData%\xsecure\state.bin` (`protect`/`unprotect`), `dpapi::secure_dir` (logs Windows Event Log warning if wiping an untrusted-owner dir), `import_links` deduplication, `add_from_links` (used by `tests/store.rs`), routing/subscription/settings storage.
+- `src/killswitch.rs`, `src/winsec.rs`, `src/netif.rs`: WFP persistent/session filters, pipe DACL/SDDL, adapter LUID lookup & conflicting VPN detection.
+- `src/subscriptions.rs`: WinHTTP fetcher with named-proxy support (`FetchOptions.proxy`) + pre-connect bounded DNS SSRF guard (`verify_resolved_host`).
+- `src/supervisor.rs`: `Target` (`Single(Box<Profile>)` | `Group(Vec<Profile>)`), `StartOptions`, cancellation (`AtomicBool`), `open_verified_exe` (`FILE_SHARE_READ` anti-TOCTOU handle lock), suspended spawn + kill-on-close Job Object, IPv4-only TUN retry, clash API client, restart backoff watcher. Keep `Supervisor::start` intact for existing tests.
+- `src/ipc_server.rs`: Named-pipe accept loop + dispatcher.
+- `tests/`: `ipc_e2e.rs`, `killswitch.rs`, `store.rs`, `subscriptions.rs`, `supervisor_e2e.rs`, `tun_e2e.rs`.
+
+### `crates/xsecure-native-host`
+- `src/lib.rs`, `src/main.rs`: Chrome/Edge/Firefox native-messaging host bridging stdio (4-byte LE framing, 64 KiB inbound / 1 MiB outbound caps) to `\\.\pipe\xsecure` via `PeekNamedPipe` with strict caller origin + method allowlist and `connections.list` / event scrubbing.
+- `tests/allowlist.rs`: Framing, allowlist, caller validation, scrubbing, and throttling tests.
+
+### `crates/xsecure-cli`
+- `src/main.rs`: Synchronous CLI opening `\\.\pipe\xsecure` with `access_mode(0x1 | 0x2)` (`FILE_READ_DATA | FILE_WRITE_DATA`, never `GENERIC_WRITE`).
+
+## Key Invariants & Gotchas
+
+- **Locking during `connect`:** `ipc_server::connect` clones state, sets `connect_gen` + `cancel`, **drops `sh.inner`**, then acquires `sh.connect_op` and calls `Supervisor::start_with`. Never hold `sh.inner` across engine startup, or `status`, `disconnect`, and other RPCs freeze.
+- **`sing-box 1.14.4` specifics:**
+  - `WireGuard` uses the top-level `"endpoints"` array (not `"outbounds"`).
+  - `Protocol::Naive` parses/exports in `xsecure-core` but returns `BuildError::Unsupported("naive outbound requires libcronet.dll (not bundled with sing-box 1.14.4)")`.
+  - `Quic` transport, `AnyTls`, and `ShadowTls` without TLS return `BuildError::Unsupported`.
+  - PowerShell `Set-Content -Encoding UTF8` writes a BOM that `sing-box check` rejects; always write UTF-8 without BOM when invoking `sing-box`.
+  - Use `free_port()` for ephemeral ports and avoid collisions when binding fixed `proxy_port` + `clash_port`.
+- **`set_settings` semantics:** Validate `remote_dns`, `local_dns`, rule-set URLs, and `proxy_port` (`None` or `1024..=65535`). Only `.or(prev.*)` on `last_profile_id`/`last_mode`; clearing `proxy_port` or `local_dns` to `None` must clear the stored value.
+- **Event backpressure:** High-rate `"log"` and `"traffic"` pushes on `Shared::push` must never drop a client subscription when its bounded `sync_channel` is full (only `"state"` is critical).
+- **Diagnostics:** `ping` / SSRF checks must use bounded DNS resolution (`resolve_with_timeout`), never bare unbounded `to_socket_addrs`. Run `cargo clippy --workspace --all-targets --locked -- -D warnings`.

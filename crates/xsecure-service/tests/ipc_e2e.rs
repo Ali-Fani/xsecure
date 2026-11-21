@@ -497,3 +497,364 @@ fn killswitch_wiring() {
     handle.stop();
     t.join().unwrap();
 }
+
+#[test]
+fn connect_does_not_block_other_requests_and_can_be_cancelled() {
+    if !e2e_enabled() {
+        return;
+    }
+    watchdog(60);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start(&pipe).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c1 = Conn::open(&pipe);
+    c1.hello();
+    let mut c2 = Conn::open(&pipe);
+    c2.hello();
+
+    let id = c1
+        .call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#t" }))
+        .unwrap()["added"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let pipe_bg = pipe.clone();
+    let id_bg = id.clone();
+    let bg = std::thread::spawn(move || {
+        let mut c = Conn::open(&pipe_bg);
+        c.hello();
+        c.call("connect", json!({ "profile_id": id_bg, "mode": "system_proxy" }))
+    });
+
+    // Give connect a moment to enter start_with, then verify profiles.list & status answer fast on c2.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let t0 = std::time::Instant::now();
+    assert!(c2.call("profiles.list", json!({})).is_ok());
+    assert!(c2.call("status", json!({})).is_ok());
+    assert!(t0.elapsed() < std::time::Duration::from_millis(500), "c2 stalled for {:?}", t0.elapsed());
+
+    // Cancel via disconnect on c2 while c1's connect is in progress or finishing.
+    c2.call("disconnect", json!({})).unwrap();
+    assert_eq!(c2.call("status", json!({})).unwrap()["state"], "stopped");
+    let _ = bg.join().unwrap();
+    assert_eq!(c2.call("status", json!({})).unwrap()["state"], "stopped");
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
+fn granular_routing_export_connections_logs_and_settings() {
+    if !e2e_enabled() {
+        return;
+    }
+    watchdog(90);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start(&pipe).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    // Duplicate detection on import + export round-trip.
+    let imp = c
+        .call(
+            "profiles.import",
+            json!({ "text": "trojan://pw@127.0.0.1:9?sni=a.example#A\ntrojan://pw@127.0.0.1:9?sni=a.example#B\n" }),
+        )
+        .unwrap();
+    assert_eq!(imp["added"].as_array().unwrap().len(), 1);
+    assert_eq!(imp["duplicates"], 1);
+    let id1 = imp["added"][0].as_str().unwrap().to_string();
+
+    let exported = c.call("profiles.export", json!({ "id": id1 })).unwrap()["link"].as_str().unwrap().to_string();
+    assert!(exported.starts_with("trojan://"));
+    assert!(xsecure_core::parse_link(&exported).is_ok());
+
+    // Add a second distinct profile so __auto__ urltest exercises >1 nodes.
+    c.call("profiles.import", json!({ "text": "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:10?security=none#V" }))
+        .unwrap();
+
+    // Granular routing mutations + split validation.
+    let bad_split = json!({
+        "id": "r1", "name": "Bad",
+        "split": { "mode": "Exclude", "apps": [], "ips": ["not-an-ip"], "domains": [], "geoip": [], "geosite": [] }
+    });
+    assert!(c.call("routing.upsert", bad_split).is_err());
+
+    let good_split = json!({
+        "id": "r1", "name": "Bypass LAN",
+        "split": { "mode": "Exclude", "apps": [], "ips": ["10.0.0.0/8"], "domains": [{"Exact": "local.test"}], "geoip": [], "geosite": [] }
+    });
+    c.call("routing.upsert", good_split).unwrap();
+    c.call("routing.activate", json!({ "id": "r1" })).unwrap();
+    let rlist = c.call("routing.list", json!({})).unwrap();
+    assert_eq!(rlist["active"], "r1");
+    c.call("routing.remove", json!({ "id": "r1" })).unwrap();
+    assert!(c.call("routing.list", json!({})).unwrap()["active"].is_null());
+
+    // Expanded settings + DNS + proxy_port validation.
+    assert!(c.call("settings.set", json!({ "kill_switch": false, "remote_dns": "ftp://bad" })).is_err());
+    assert!(c.call("settings.set", json!({ "kill_switch": false, "proxy_port": 0 })).is_err());
+    assert!(c.call("settings.set", json!({ "kill_switch": false, "proxy_port": 80 })).is_err());
+    let chosen_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    c.call(
+        "settings.set",
+        json!({
+            "kill_switch": false,
+            "allow_lan": true,
+            "remote_dns": "quic://dns.adguard-dns.com",
+            "local_dns": "udp://1.1.1.1",
+            "auto_connect": false,
+            "proxy_port": chosen_port
+        }),
+    )
+    .unwrap();
+    let stg = c.call("settings.get", json!({})).unwrap();
+    assert_eq!(stg["allow_lan"], true);
+    assert_eq!(stg["remote_dns"], "quic://dns.adguard-dns.com");
+    assert_eq!(stg["local_dns"], "udp://1.1.1.1");
+    assert_eq!(stg["proxy_port"], chosen_port);
+
+    // Auto-select urltest connect in system_proxy mode uses the configured proxy_port.
+    c.call("connect", json!({ "profile_id": "__auto__", "mode": "system_proxy" })).unwrap();
+    let st = c.call("status", json!({})).unwrap();
+    assert_eq!(st["state"], "running");
+    assert_eq!(st["mode"], "system_proxy");
+    assert_eq!(st["proxy_port"], chosen_port, "{st}");
+    assert_eq!(st["active_profile_id"], "__auto__");
+
+    assert!(c.call("connections.list", json!({})).unwrap().is_array());
+    let logs = c.call("logs.tail", json!({ "limit": 50 })).unwrap();
+    assert!(logs.is_array());
+
+    c.call("disconnect", json!({})).unwrap();
+
+    // Occupied proxy port produces a clear error instead of silent fallback, and clearing reverts to auto.
+    let busy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = busy_listener.local_addr().unwrap().port();
+    c.call("settings.set", json!({ "kill_switch": false, "proxy_port": busy_port })).unwrap();
+    let busy_err = c.call("connect", json!({ "profile_id": "__auto__", "mode": "system_proxy" })).unwrap_err();
+    assert!(busy_err.contains(&busy_port.to_string()), "{busy_err}");
+    drop(busy_listener);
+    c.call("settings.set", json!({ "kill_switch": false, "proxy_port": null })).unwrap();
+    assert!(c.call("settings.get", json!({})).unwrap()["proxy_port"].is_null());
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
+fn ipc_fuzz_malformed_requests() {
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start(&pipe).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    // Malformed pre-hello line closes connection cleanly without crashing server.
+    let mut bad = Conn::open(&pipe);
+    bad.io.get_mut().write_all(b"{not valid json\n").unwrap();
+    let line = bad.next_line().unwrap();
+    assert!(line.contains("malformed request"));
+    assert!(bad.next_line().is_none());
+
+    // Post-hello fuzz across methods.
+    let mut c = Conn::open(&pipe);
+    c.hello();
+    for (method, params) in [
+        ("profiles.remove", json!({ "id": "../etc" })),
+        ("profiles.export", json!({ "id": "missing" })),
+        ("routing.upsert", json!({ "id": "bad id", "name": "x", "split": {} })),
+        ("routing.activate", json!({ "id": "unknown" })),
+        ("settings.set", json!({ "kill_switch": false, "geoip_url": "http://insecure.example/geoip.srs" })),
+        ("subscriptions.add", json!({ "name": "ok", "url": "https://127.0.0.1/x", "user_agent": "bad\nua" })),
+        ("connect", json!({ "profile_id": "", "mode": "tun" })),
+        ("unknown.method", json!(null)),
+    ] {
+        assert!(c.call(method, params).is_err(), "{method} unexpectedly succeeded");
+    }
+    // Server remains healthy after fuzzing.
+    assert_eq!(c.call("status", json!({})).unwrap()["state"], "stopped");
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
+fn profiles_urltest_e2e() {
+    if !e2e_enabled() {
+        return;
+    }
+    watchdog(60);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("state");
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let id = c.call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#t" })).unwrap()["added"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(c.call("profiles.urltest", json!({ "ids": ["a/b"] })).is_err());
+    assert!(c.call("profiles.urltest", json!({ "ids": vec!["a"; 201] })).is_err());
+    assert_eq!(c.call("profiles.urltest", json!({ "ids": [] })).unwrap().as_array().unwrap().len(), 0);
+
+    let res = c.call("profiles.urltest", json!({ "ids": ["unknownid", id] })).unwrap();
+    assert_eq!(res[0]["id"], "unknownid");
+    assert!(res[0]["ms"].is_null());
+    assert_eq!(res[0]["error"], "unknown profile");
+
+    assert_eq!(res[1]["id"], id);
+    assert!(res[1]["ms"].is_null(), "expected unreachable profile to fail: {res}");
+    assert!(res[1]["error"].as_str().is_some_and(|e| !e.is_empty()), "{res}");
+
+    assert_eq!(c.call("status", json!({})).unwrap()["state"], "stopped");
+
+    let run_dir = state.join("run");
+    if run_dir.exists() {
+        for entry in std::fs::read_dir(&run_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with("urltest-"), "leftover urltest dir: {name}");
+        }
+    }
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
+fn live_apply_domain_edits_and_route_match() {
+    if !e2e_enabled() {
+        return;
+    }
+    watchdog(90);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("state");
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let id = c
+        .call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#t" }))
+        .unwrap()["added"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Disconnected: no active routing profile.
+    let m0 = c.call("routing.match", json!({ "host": "example.com" })).unwrap();
+    assert_eq!(m0["outbound"], "proxy");
+    assert!(m0.get("rule").is_none());
+    assert!(c.call("routing.add_domains", json!({ "domains": [{"Exact": "a.test"}] })).is_err());
+
+    // Create & activate Exclude profile while disconnected -> next_connect.
+    let up = c
+        .call(
+            "routing.upsert",
+            json!({
+                "id": "r1",
+                "name": "Exclude",
+                "split": { "mode": "Exclude", "apps": [], "ips": [], "domains": [], "geoip": [], "geosite": [] }
+            }),
+        )
+        .unwrap();
+    assert_eq!(up["applied"], "next_connect");
+    let act = c.call("routing.activate", json!({ "id": "r1" })).unwrap();
+    assert_eq!(act["applied"], "next_connect");
+
+    // Atomic domain add (with dedup) & remove while disconnected.
+    let add1 = c
+        .call(
+            "routing.add_domains",
+            json!({ "domains": [{"Exact": "local.test"}, {"Suffix": "ir"}, {"Exact": "local.test"}] }),
+        )
+        .unwrap();
+    assert_eq!(add1["applied"], "next_connect");
+    let list = c.call("routing.list", json!({})).unwrap();
+    assert_eq!(list["routing"][0]["split"]["domains"].as_array().unwrap().len(), 2);
+
+    let m1 = c.call("routing.match", json!({ "host": "sub.ir:443" })).unwrap();
+    assert_eq!(m1["outbound"], "direct");
+    assert_eq!(m1["rule"], "suffix:ir");
+
+    let rem1 = c.call("routing.remove_domains", json!({ "domains": [{"Exact": "local.test"}] })).unwrap();
+    assert_eq!(rem1["applied"], "next_connect");
+
+    // Connect in system_proxy mode.
+    c.call("connect", json!({ "profile_id": id, "mode": "system_proxy" })).unwrap();
+    c.wait_state_event("running");
+    c.events.clear();
+
+    // Live domain add & remove while connected.
+    let add_live = c
+        .call("routing.add_domains", json!({ "domains": [{"Suffix": "example.org"}] }))
+        .unwrap();
+    assert_eq!(add_live["applied"], "live");
+    let user_direct = std::fs::read_to_string(state.join("run").join("user-direct.json")).unwrap();
+    assert!(user_direct.contains("example.org"), "{user_direct}");
+
+    let m2 = c.call("routing.match", json!({ "host": "a.example.org" })).unwrap();
+    assert_eq!(m2["outbound"], "direct");
+    assert_eq!(m2["rule"], "suffix:example.org");
+
+    let rem_live = c
+        .call("routing.remove_domains", json!({ "domains": [{"Suffix": "example.org"}] }))
+        .unwrap();
+    assert_eq!(rem_live["applied"], "live");
+    let user_direct2 = std::fs::read_to_string(state.join("run").join("user-direct.json")).unwrap();
+    assert!(!user_direct2.contains("example.org"), "{user_direct2}");
+
+    // Non-engine settings change -> live.
+    let stg_live = c
+        .call("settings.set", json!({ "kill_switch": false, "allow_lan": true }))
+        .unwrap();
+    assert_eq!(stg_live["applied"], "live");
+
+    // Mode change (Exclude -> Include) -> restarting -> running.
+    let mode_chg = c
+        .call(
+            "routing.upsert",
+            json!({
+                "id": "r1",
+                "name": "Include",
+                "split": { "mode": "Include", "apps": [], "ips": [], "domains": [{"Suffix": "ir"}], "geoip": [], "geosite": [] }
+            }),
+        )
+        .unwrap();
+    assert_eq!(mode_chg["applied"], "restarting");
+    c.wait_state_event("running");
+    c.events.clear();
+    let user_proxy = std::fs::read_to_string(state.join("run").join("user-proxy.json")).unwrap();
+    assert!(user_proxy.contains("\"ir\""), "{user_proxy}");
+
+    // Engine settings change (remote_dns) -> restarting -> running.
+    let dns_chg = c
+        .call(
+            "settings.set",
+            json!({ "kill_switch": false, "allow_lan": true, "remote_dns": "tls://8.8.8.8" }),
+        )
+        .unwrap();
+    assert_eq!(dns_chg["applied"], "restarting");
+    c.wait_state_event("running");
+
+    c.call("disconnect", json!({})).unwrap();
+    assert_eq!(c.call("status", json!({})).unwrap()["state"], "stopped");
+
+    handle.stop();
+    t.join().unwrap();
+}

@@ -70,6 +70,10 @@ pub struct BuildOptions {
     pub tun_ipv6: bool,
     /// TUN interface name; `None` uses [`TUN_NAME`].
     pub tun_name: Option<String>,
+    /// Optional cache_file DB path (`experimental.cache_file`); set by the service, never by clients.
+    pub cache_path: Option<String>,
+    /// Optional `(user_direct_path, user_proxy_path)` local source rule-sets for live split updates.
+    pub user_rule_set_paths: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +85,7 @@ pub enum BuildError {
     BadIp(String),
     BadGeoName(String),
     BadDnsUrl(String),
+    BadRuleSetUrl(String),
 }
 
 impl fmt::Display for BuildError {
@@ -93,6 +98,9 @@ impl fmt::Display for BuildError {
             Self::BadIp(s) => write!(f, "invalid IP or CIDR: {s:?}"),
             Self::BadGeoName(s) => write!(f, "invalid geo name: {s:?}"),
             Self::BadDnsUrl(s) => write!(f, "invalid DNS server: {s:?}"),
+            Self::BadRuleSetUrl(s) => {
+                write!(f, "invalid rule-set URL template (must be https:// and contain {{name}}): {s:?}")
+            }
         }
     }
 }
@@ -118,7 +126,7 @@ fn non_empty<'a>(s: &'a str, what: &'static str) -> Result<&'a str, BuildError> 
     if s.trim().is_empty() || s.contains('\0') { Err(BuildError::Empty(what)) } else { Ok(s) }
 }
 
-/// Parses `https://host[:port]/path`, `tls://host[:port]`, `udp://host[:port]` or a bare host.
+/// Parses `https://host[:port]/path`, `tls://host[:port]`, `quic://host[:port]`, `udp://host[:port]` or a bare host.
 fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, BuildError> {
     let bad = || BuildError::BadDnsUrl(spec.to_string());
     let full = if spec.contains("://") { spec.to_string() } else { format!("udp://{spec}") };
@@ -126,10 +134,11 @@ fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, Buil
     let ty = match url.scheme() {
         "https" => "https",
         "tls" => "tls",
+        "quic" => "quic",
         "udp" => "udp",
         _ => return Err(bad()),
     };
-    // Non-special schemes (tls, udp) parse every host as a domain, IP literals included.
+    // Non-special schemes (tls, quic, udp) parse every host as a domain, IP literals included.
     let (server, is_domain) = match url.host().ok_or_else(bad)? {
         Host::Domain(d) => {
             let d = d.trim_start_matches('[').trim_end_matches(']');
@@ -153,6 +162,55 @@ fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, Buil
         s["detour"] = json!(d);
     }
     Ok(s)
+}
+
+/// Validate a DNS server URL/host without building a full sing-box config.
+pub fn validate_dns_url(spec: &str) -> Result<(), BuildError> {
+    dns_server(spec, "test", None).map(|_| ())
+}
+
+/// Validate all split-tunnel matchers (IPs/CIDRs, empty fields, geo names) before saving.
+pub fn validate_split(split: &SplitTunnel) -> Result<(), BuildError> {
+    collect(split).map(|_| ())
+}
+
+/// Validate a rule-set URL template (`https://` with `{name}` placeholder).
+pub fn validate_rule_set_template(url: &str) -> Result<(), BuildError> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) || !url.contains("{name}") {
+        return Err(BuildError::BadRuleSetUrl(url.to_string()));
+    }
+    let sample = url.replace("{name}", "ir");
+    let parsed = Url::parse(&sample).map_err(|_| BuildError::BadRuleSetUrl(url.to_string()))?;
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(BuildError::BadRuleSetUrl(url.to_string()));
+    }
+    Ok(())
+}
+
+/// Build `(user_direct_json, user_proxy_json)` as sing-box source rule-set v3 for live reloads.
+pub fn build_user_rule_sets(split: &SplitTunnel) -> Result<(Value, Value), BuildError> {
+    let m = collect(split)?;
+    let mut rules = Vec::new();
+    if !m.paths.is_empty() {
+        rules.push(json!({"process_path": m.paths}));
+    }
+    if !m.names.is_empty() {
+        rules.push(json!({"process_name": m.names}));
+    }
+    let mut addr = m.domain;
+    if !m.ips.is_empty() {
+        addr.insert("ip_cidr".into(), json!(m.ips));
+    }
+    if !addr.is_empty() {
+        rules.push(Value::Object(addr));
+    }
+    let active = json!({ "version": 3, "rules": rules });
+    let empty = json!({ "version": 3, "rules": [] });
+    match split.mode {
+        SplitMode::Off => Ok((empty.clone(), empty)),
+        SplitMode::Exclude => Ok((active, empty)),
+        SplitMode::Include => Ok((empty, active)),
+    }
 }
 
 fn rule(fields: Value, outbound: &str) -> Value {
@@ -220,19 +278,12 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
     Ok(m)
 }
 
-pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {
-    let sidecar = profile.kind() == ProtocolKind::Sidecar;
-    let proxy = match profile.kind() {
-        ProtocolKind::KernelTunnel => return Err(BuildError::NotSingBox),
-        ProtocolKind::Sidecar => {
-            let s = opts.sidecar.as_ref().ok_or(BuildError::MissingSidecar)?;
-            Proxy::Outbound(json!({
-                "type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": s.port,
-                "username": s.username, "password": s.password,
-            }))
-        }
-        ProtocolKind::SingBox => outbound::build(profile)?,
-    };
+fn build_with_proxies(
+    server_hosts: &[&str],
+    proxies: Vec<Proxy>,
+    split: &SplitTunnel,
+    opts: &BuildOptions,
+) -> Result<Value, BuildError> {
     let m = collect(split)?;
 
     // Inbound.
@@ -269,37 +320,57 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         rules.push(rule(json!({"process_path": opts.sidecar_binaries}), "direct"));
     }
     rules.push(rule(json!({"ip_is_private": true}), "direct"));
-    // The proxy server itself must never be routed through the proxy. A sidecar
-    // owns that connection (its exe is direct above), and WireGuard's peer is a
-    // plain endpoint dial, so both follow the same rule.
-    let mut server_domain: Option<&str> = None;
-    if !sidecar {
-        let host = profile.server.as_str();
+
+    // The proxy server(s) themselves must never be routed through the proxy.
+    let mut direct_ips = BTreeSet::new();
+    let mut direct_domains = BTreeSet::new();
+    for host in server_hosts {
         if host.parse::<IpAddr>().is_ok() {
             let bits = if host.contains(':') { 128 } else { 32 };
-            rules.push(rule(json!({"ip_cidr": [format!("{host}/{bits}")]}), "direct"));
-        } else {
-            rules.push(rule(json!({"domain": [host]}), "direct"));
-            server_domain = Some(host);
+            direct_ips.insert(format!("{host}/{bits}"));
+        } else if !host.is_empty() {
+            direct_domains.insert((*host).to_string());
         }
+    }
+    if !direct_ips.is_empty() {
+        let ips: Vec<&String> = direct_ips.iter().collect();
+        rules.push(rule(json!({"ip_cidr": ips}), "direct"));
+    }
+    if !direct_domains.is_empty() {
+        let domains: Vec<&String> = direct_domains.iter().collect();
+        rules.push(rule(json!({"domain": domains}), "direct"));
     }
 
     let mut rule_sets = vec![];
     let mut geo_tags: Vec<String> = vec![];
     let mut geosite_tags: Vec<String> = vec![];
+    if let Some((direct_path, proxy_path)) = &opts.user_rule_set_paths {
+        non_empty(direct_path, "user-direct rule-set path")?;
+        non_empty(proxy_path, "user-proxy rule-set path")?;
+        rule_sets.push(json!({
+            "type": "local", "tag": "user-direct", "format": "source", "path": direct_path,
+        }));
+        rule_sets.push(json!({
+            "type": "local", "tag": "user-proxy", "format": "source", "path": proxy_path,
+        }));
+        rules.push(rule(json!({"rule_set": ["user-direct"]}), "direct"));
+        rules.push(rule(json!({"rule_set": ["user-proxy"]}), "proxy"));
+    }
     if let Some(out) = matched {
-        if !m.paths.is_empty() {
-            rules.push(rule(json!({"process_path": m.paths}), out));
-        }
-        if !m.names.is_empty() {
-            rules.push(rule(json!({"process_name": m.names}), out));
-        }
-        let mut addr = m.domain.clone();
-        if !m.ips.is_empty() {
-            addr.insert("ip_cidr".into(), json!(m.ips));
-        }
-        if !addr.is_empty() {
-            rules.push(rule(Value::Object(addr), out));
+        if opts.user_rule_set_paths.is_none() {
+            if !m.paths.is_empty() {
+                rules.push(rule(json!({"process_path": m.paths}), out));
+            }
+            if !m.names.is_empty() {
+                rules.push(rule(json!({"process_name": m.names}), out));
+            }
+            let mut addr = m.domain.clone();
+            if !m.ips.is_empty() {
+                addr.insert("ip_cidr".into(), json!(m.ips));
+            }
+            if !addr.is_empty() {
+                rules.push(rule(Value::Object(addr), out));
+            }
         }
         let mut seen = BTreeSet::new();
         for (kind, names, template, tags) in [
@@ -346,20 +417,27 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         r["server"] = json!(server);
         dns_rules.push(r);
     };
-    if let Some(h) = server_domain {
-        dns_act(json!({"domain": [h]}), "local");
+    if !direct_domains.is_empty() {
+        let domains: Vec<&String> = direct_domains.iter().collect();
+        dns_act(json!({"domain": domains}), "local");
+    }
+    if opts.user_rule_set_paths.is_some() {
+        dns_act(json!({"rule_set": ["user-direct"]}), "local");
+        dns_act(json!({"rule_set": ["user-proxy"]}), "remote");
     }
     if matched.is_some() {
-        // ADR 0005 item 4: an app routed through the proxy must also resolve through it, or its DNS leaks.
-        // Path and name are separate rules because process_* fields AND.
-        if !m.paths.is_empty() {
-            dns_act(json!({"process_path": m.paths}), dns_matched);
-        }
-        if !m.names.is_empty() {
-            dns_act(json!({"process_name": m.names}), dns_matched);
-        }
-        if !m.domain.is_empty() {
-            dns_act(Value::Object(m.domain.clone()), dns_matched);
+        if opts.user_rule_set_paths.is_none() {
+            // ADR 0005 item 4: an app routed through the proxy must also resolve through it, or its DNS leaks.
+            // Path and name are separate rules because process_* fields AND.
+            if !m.paths.is_empty() {
+                dns_act(json!({"process_path": m.paths}), dns_matched);
+            }
+            if !m.names.is_empty() {
+                dns_act(json!({"process_name": m.names}), dns_matched);
+            }
+            if !m.domain.is_empty() {
+                dns_act(Value::Object(m.domain.clone()), dns_matched);
+            }
         }
         if !geosite_tags.is_empty() {
             dns_act(json!({"rule_set": geosite_tags}), dns_matched);
@@ -377,20 +455,137 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         dns["strategy"] = json!("ipv4_only");
     }
 
+    let mut outbounds = Vec::new();
+    let mut endpoints = Vec::new();
+    for proxy in proxies {
+        match proxy {
+            Proxy::Outbound(o) => outbounds.push(o),
+            Proxy::Endpoint(e) => endpoints.push(e),
+        }
+    }
+    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+
+    let mut experimental = json!({
+        "clash_api": {
+            "external_controller": format!("127.0.0.1:{}", opts.clash_api_port),
+            "secret": opts.clash_api_secret,
+        }
+    });
+    if let Some(cache) = &opts.cache_path {
+        non_empty(cache, "cache path")?;
+        experimental["cache_file"] = json!({"enabled": true, "path": cache});
+    }
+
     let mut cfg = json!({
         "log": {"level": "info", "timestamp": true, "output": opts.log_path},
         "dns": dns,
         "inbounds": [inbound],
-        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "outbounds": outbounds,
         "route": route,
-        "experimental": {"clash_api": {
-            "external_controller": format!("127.0.0.1:{}", opts.clash_api_port),
-            "secret": opts.clash_api_secret,
-        }},
+        "experimental": experimental,
     });
-    match proxy {
-        Proxy::Outbound(o) => cfg["outbounds"].as_array_mut().expect("array").insert(0, o),
-        Proxy::Endpoint(e) => cfg["endpoints"] = json!([e]),
+    if !endpoints.is_empty() {
+        cfg["endpoints"] = json!(endpoints);
+    }
+    Ok(cfg)
+}
+
+pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {
+    let sidecar = profile.kind() == ProtocolKind::Sidecar;
+    let proxy = match profile.kind() {
+        ProtocolKind::KernelTunnel => return Err(BuildError::NotSingBox),
+        ProtocolKind::Sidecar => {
+            let s = opts.sidecar.as_ref().ok_or(BuildError::MissingSidecar)?;
+            Proxy::Outbound(json!({
+                "type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": s.port,
+                "username": s.username, "password": s.password,
+            }))
+        }
+        ProtocolKind::SingBox => outbound::build(profile)?,
+    };
+    let servers: Vec<&str> = if sidecar { vec![] } else { vec![profile.server.as_str()] };
+    build_with_proxies(&servers, vec![proxy], split, opts)
+}
+
+/// Build a sing-box config with a `urltest` outbound group tagged `"proxy"` that automatically picks
+/// and fails over to the lowest-latency node among `profiles`.
+pub fn build_group_config(profiles: &[&Profile], split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {
+    if profiles.is_empty() {
+        return Err(BuildError::Empty("profiles"));
+    }
+    if profiles.len() == 1 {
+        return build_config(profiles[0], split, opts);
+    }
+    let mut member_tags = Vec::with_capacity(profiles.len());
+    let mut proxies = Vec::with_capacity(profiles.len() + 1);
+    let mut servers = Vec::with_capacity(profiles.len());
+    for (i, p) in profiles.iter().enumerate() {
+        if p.kind() != ProtocolKind::SingBox {
+            return Err(BuildError::NotSingBox);
+        }
+        let tag = format!("node-{i}");
+        proxies.push(outbound::build_tagged(p, &tag)?);
+        member_tags.push(tag);
+        servers.push(p.server.as_str());
+    }
+    proxies.insert(
+        0,
+        Proxy::Outbound(json!({
+            "type": "urltest",
+            "tag": "proxy",
+            "outbounds": member_tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "3m",
+            "tolerance": 50,
+        })),
+    );
+    build_with_proxies(&servers, proxies, split, opts)
+}
+
+/// Build a minimal sing-box config with no inbounds and Clash API enabled for probing
+/// `/proxies/p-{id}/delay` across multiple `SingBox` profiles in one engine instance.
+pub fn build_urltest_config(
+    profiles: &[(&str, &Profile)],
+    clash_api_port: u16,
+    clash_api_secret: &str,
+    log_path: &str,
+) -> Result<Value, BuildError> {
+    if profiles.is_empty() {
+        return Err(BuildError::Empty("profiles"));
+    }
+    non_empty(clash_api_secret, "clash api secret")?;
+    non_empty(log_path, "log path")?;
+
+    let mut outbounds = Vec::with_capacity(profiles.len() + 1);
+    let mut endpoints = Vec::new();
+    for (id, p) in profiles {
+        non_empty(id, "profile id")?;
+        if p.kind() != ProtocolKind::SingBox {
+            return Err(BuildError::NotSingBox);
+        }
+        let tag = format!("p-{id}");
+        match outbound::build_tagged(p, &tag)? {
+            Proxy::Outbound(o) => outbounds.push(o),
+            Proxy::Endpoint(e) => endpoints.push(e),
+        }
+    }
+    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+
+    let mut cfg = json!({
+        "log": {"level": "info", "timestamp": true, "output": log_path},
+        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "inbounds": [],
+        "outbounds": outbounds,
+        "route": {"final": "direct", "default_domain_resolver": "local"},
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{clash_api_port}"),
+                "secret": clash_api_secret,
+            }
+        },
+    });
+    if !endpoints.is_empty() {
+        cfg["endpoints"] = json!(endpoints);
     }
     Ok(cfg)
 }

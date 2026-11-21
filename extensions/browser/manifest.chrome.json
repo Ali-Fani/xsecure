@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "xsecure",
+  "version": "0.1.0",
+  "description": "Control xsecure VPN/proxy connections and per-site split-tunneling rules from your browser.",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "proxy"
+  ],
+  "optional_permissions": [
+    "privacy",
+    "webRequest",
+    "notifications"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "xsecure",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "commands": {
+    "toggle-connection": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "Connect or disconnect xsecure"
+    }
+  }
+}

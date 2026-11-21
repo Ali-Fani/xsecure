@@ -19,6 +19,8 @@ pub enum Protocol {
         flow: Option<String>,
         security: Security,
         transport: Transport,
+        #[serde(default)]
+        mux: bool,
     },
     Vmess {
         uuid: String,
@@ -26,23 +28,38 @@ pub enum Protocol {
         cipher: String,
         security: Security,
         transport: Transport,
+        #[serde(default)]
+        mux: bool,
     },
     Trojan {
         password: String,
         security: Security,
         transport: Transport,
+        #[serde(default)]
+        mux: bool,
     },
     Shadowsocks {
         method: String,
         password: String,
         plugin: Option<String>,
         plugin_opts: Option<String>,
+        #[serde(default)]
+        mux: bool,
     },
     Hysteria2 {
         password: String,
         sni: Option<String>,
         insecure: bool,
         obfs_password: Option<String>,
+    },
+    Hysteria {
+        auth: Option<String>,
+        up_mbps: u32,
+        down_mbps: u32,
+        obfs: Option<String>,
+        sni: Option<String>,
+        alpn: Vec<String>,
+        insecure: bool,
     },
     Tuic {
         uuid: String,
@@ -64,6 +81,31 @@ pub enum Protocol {
         user: String,
         password: Option<String>,
         private_key: Option<String>,
+    },
+    AnyTls {
+        password: String,
+        security: Security,
+    },
+    ShadowTls {
+        version: u8,
+        password: Option<String>,
+        security: Security,
+    },
+    Naive {
+        username: Option<String>,
+        password: Option<String>,
+        quic: bool,
+        sni: Option<String>,
+        insecure: bool,
+    },
+    Socks {
+        username: Option<String>,
+        password: Option<String>,
+    },
+    Http {
+        username: Option<String>,
+        password: Option<String>,
+        tls: Security,
     },
 }
 
@@ -91,6 +133,7 @@ pub enum Transport {
     Grpc { service_name: String },
     H2 { path: String, host: Option<String> },
     HttpUpgrade { path: String, host: Option<String> },
+    Quic,
     Xhttp { path: String, host: Option<String>, mode: Option<String> },
 }
 
@@ -108,6 +151,26 @@ impl Profile {
             _ => ProtocolKind::SingBox,
         }
     }
+
+    /// Lowercase protocol identifier used in IPC summaries and UI display.
+    pub fn protocol_name(&self) -> &'static str {
+        match &self.protocol {
+            Protocol::Vless { .. } => "vless",
+            Protocol::Vmess { .. } => "vmess",
+            Protocol::Trojan { .. } => "trojan",
+            Protocol::Shadowsocks { .. } => "shadowsocks",
+            Protocol::Hysteria2 { .. } => "hysteria2",
+            Protocol::Hysteria { .. } => "hysteria",
+            Protocol::Tuic { .. } => "tuic",
+            Protocol::WireGuard { .. } => "wireguard",
+            Protocol::Ssh { .. } => "ssh",
+            Protocol::AnyTls { .. } => "anytls",
+            Protocol::ShadowTls { .. } => "shadowtls",
+            Protocol::Naive { .. } => "naive",
+            Protocol::Socks { .. } => "socks",
+            Protocol::Http { .. } => "http",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -119,7 +182,13 @@ mod tests {
             name: "n".into(),
             server: "h".into(),
             port: 443,
-            protocol: Protocol::Vless { uuid: "u".into(), flow: None, security: Security::None, transport },
+            protocol: Protocol::Vless {
+                uuid: "u".into(),
+                flow: None,
+                security: Security::None,
+                transport,
+                mux: false,
+            },
         }
     }
 
@@ -128,12 +197,20 @@ mod tests {
         let x = Transport::Xhttp { path: "/".into(), host: None, mode: None };
         assert_eq!(vless(x).kind(), ProtocolKind::Sidecar);
         assert_eq!(vless(Transport::Tcp).kind(), ProtocolKind::SingBox);
+        assert_eq!(vless(Transport::Quic).kind(), ProtocolKind::SingBox);
         let ss = Profile {
             name: "n".into(),
             server: "h".into(),
             port: 1,
-            protocol: Protocol::Shadowsocks { method: "m".into(), password: "p".into(), plugin: None, plugin_opts: None },
+            protocol: Protocol::Shadowsocks {
+                method: "m".into(),
+                password: "p".into(),
+                plugin: None,
+                plugin_opts: None,
+                mux: false,
+            },
         };
         assert_eq!(ss.kind(), ProtocolKind::SingBox);
+        assert_eq!(ss.protocol_name(), "shadowsocks");
     }
 }
