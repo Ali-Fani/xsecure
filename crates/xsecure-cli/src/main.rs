@@ -22,6 +22,7 @@ fn main() {
 
 #[cfg(windows)]
 const USAGE: &str = "usage: xsecure status | list | import <file> | export <id> | remove <id> | connect <id|auto> [--tun] | disconnect | watch
+       xsecure add-tor [--name <n>] [--bridge <line>...] | add-psiphon [--name <n>] [--region <CC>]
        xsecure subs add <name> <url> [user-agent] | subs list | subs remove <id> | subs refresh [id]
        xsecure ping [id...] | urltest [id...] | killswitch on|off|status | proxy-port [auto|<1024-65535>]
        xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]";
@@ -132,11 +133,147 @@ fn show_status(s: &ipc::Status) {
             ipc::Mode::SystemProxy => " mode=system_proxy",
         })
         .unwrap_or("");
+    let engine = s
+        .engine
+        .as_deref()
+        .filter(|&e| !e.is_empty() && e != "sing-box")
+        .map(|e| format!(" engine={e}"))
+        .unwrap_or_default();
+    let tcp_only = if s.tcp_only { " [TCP only]" } else { "" };
     let proxy = s.proxy_port.map(|p| format!(" proxy=127.0.0.1:{p}")).unwrap_or_default();
     let delay = s.delay_ms.map(|d| format!(" delay={d}ms")).unwrap_or_default();
     let detail = if s.detail.is_empty() { String::new() } else { format!(" ({})", s.detail) };
     let warning = s.warning.as_deref().map(|w| format!(" [warning: {w}]")).unwrap_or_default();
-    println!("state: {}{mode}{proxy}{delay}{detail}{warning}", state.as_str().unwrap_or("?"));
+    println!("state: {}{mode}{engine}{tcp_only}{proxy}{delay}{detail}{warning}", state.as_str().unwrap_or("?"));
+}
+
+#[cfg(windows)]
+fn import_text(text: &str) -> Result<(), String> {
+    let r: ipc::ImportResult = parse(Client::open()?.call("profiles.import", serde_json::json!({ "text": text }))?)?;
+    for id in &r.added {
+        println!("added {id}");
+    }
+    if r.duplicates > 0 {
+        println!("skipped {} duplicate(s)", r.duplicates);
+    }
+    for e in &r.errors {
+        println!("rejected: {e}");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn validate_tor_value(s: &str, what: &str) -> Result<(), String> {
+    if s.trim().is_empty()
+        || s.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'' | '\\'))
+    {
+        return Err(format!("invalid {what}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn build_tor_uri(args: &[&str]) -> Result<String, String> {
+    let mut name: Option<String> = None;
+    let mut bridges: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--name" => {
+                let val = args.get(i + 1).ok_or("--name requires a value")?;
+                let trimmed = val.trim();
+                if trimmed.chars().any(char::is_control) {
+                    return Err("invalid profile name".into());
+                }
+                if !trimmed.is_empty() {
+                    name = Some(trimmed.to_string());
+                }
+                i += 2;
+            }
+            "--bridge" => {
+                let val = args.get(i + 1).ok_or("--bridge requires a value")?;
+                validate_tor_value(val, "tor bridge")?;
+                let trimmed = val.trim();
+                let stripped = trimmed
+                    .strip_prefix("Bridge ")
+                    .or_else(|| trimmed.strip_prefix("bridge "))
+                    .unwrap_or(trimmed)
+                    .trim();
+                if stripped.is_empty() {
+                    return Err("invalid tor bridge".into());
+                }
+                bridges.push(stripped.to_string());
+                i += 2;
+            }
+            other => return Err(format!("unknown add-tor option: {other}")),
+        }
+    }
+    let mut uri = if bridges.is_empty() {
+        "tor://direct".to_string()
+    } else {
+        let q: Vec<String> = bridges.iter().map(|b| format!("bridge={}", pct_encode(b))).collect();
+        format!("tor://bridges?{}", q.join("&"))
+    };
+    if let Some(n) = name {
+        uri.push('#');
+        uri.push_str(&pct_encode(&n));
+    }
+    Ok(uri)
+}
+
+#[cfg(windows)]
+fn build_psiphon_uri(args: &[&str]) -> Result<String, String> {
+    let mut name: Option<String> = None;
+    let mut region: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--name" => {
+                let val = args.get(i + 1).ok_or("--name requires a value")?;
+                let trimmed = val.trim();
+                if trimmed.chars().any(char::is_control) {
+                    return Err("invalid profile name".into());
+                }
+                if !trimmed.is_empty() {
+                    name = Some(trimmed.to_string());
+                }
+                i += 2;
+            }
+            "--region" => {
+                let val = args.get(i + 1).ok_or("--region requires a value")?.trim();
+                if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                    region = None;
+                } else {
+                    let upper = val.to_ascii_uppercase();
+                    if upper.len() != 2 || !upper.bytes().all(|b| b.is_ascii_uppercase()) {
+                        return Err("psiphon region must be 'auto' or a 2-letter country code (e.g. DE)".into());
+                    }
+                    region = Some(upper);
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown add-psiphon option: {other}")),
+        }
+    }
+    let mut uri = format!("psiphon://{}", region.as_deref().unwrap_or("auto"));
+    if let Some(n) = name {
+        uri.push('#');
+        uri.push_str(&pct_encode(&n));
+    }
+    Ok(uri)
 }
 
 #[cfg(windows)]
@@ -158,21 +295,27 @@ fn run(args: &[String]) -> Result<(), String> {
             let list: Vec<ipc::ProfileSummary> = parse(Client::open()?.call("profiles.list", json!({}))?)?;
             for p in list {
                 let grp = p.group.as_deref().map(|g| format!(" [{g}]")).unwrap_or_default();
-                println!("{}  {:<11} {}:{}  {}{grp}", p.id, p.protocol, p.server, p.port, p.name);
+                let eng = p
+                    .engine
+                    .as_deref()
+                    .filter(|&e| !e.is_empty() && e != "sing-box")
+                    .map(|e| format!(" [{e}]"))
+                    .unwrap_or_default();
+                let tcp = if p.tcp_only { " [TCP only]" } else { "" };
+                println!("{}  {:<11} {}:{}  {}{grp}{eng}{tcp}", p.id, p.protocol, p.server, p.port, p.name);
             }
         }
         ["import", file] => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
-            let r: ipc::ImportResult = parse(Client::open()?.call("profiles.import", json!({ "text": text }))?)?;
-            for id in &r.added {
-                println!("added {id}");
-            }
-            if r.duplicates > 0 {
-                println!("skipped {} duplicate(s)", r.duplicates);
-            }
-            for e in &r.errors {
-                println!("rejected: {e}");
-            }
+            import_text(&text)?;
+        }
+        ["add-tor", rest @ ..] => {
+            let uri = build_tor_uri(rest)?;
+            import_text(&uri)?;
+        }
+        ["add-psiphon", rest @ ..] => {
+            let uri = build_psiphon_uri(rest)?;
+            import_text(&uri)?;
         }
         ["export", id] => {
             let r: ipc::ExportResult = parse(Client::open()?.call("profiles.export", json!({ "id": id }))?)?;
@@ -327,4 +470,29 @@ fn run(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tor_uri_direct_and_bridges() {
+        assert_eq!(build_tor_uri(&[]).unwrap(), "tor://direct");
+        assert_eq!(build_tor_uri(&["--name", "My Tor"]).unwrap(), "tor://direct#My%20Tor");
+        assert_eq!(
+            build_tor_uri(&["--bridge", "Bridge obfs4 1.2.3.4:443 ABC", "--bridge", "obfs4 5.6.7.8:80 DEF"]).unwrap(),
+            "tor://bridges?bridge=obfs4%201.2.3.4%3A443%20ABC&bridge=obfs4%205.6.7.8%3A80%20DEF"
+        );
+        assert!(build_tor_uri(&["--bridge", "bad\nline"]).is_err());
+        assert!(build_tor_uri(&["--bridge", "bad\"quote"]).is_err());
+    }
+
+    #[test]
+    fn psiphon_uri_auto_and_region() {
+        assert_eq!(build_psiphon_uri(&[]).unwrap(), "psiphon://auto");
+        assert_eq!(build_psiphon_uri(&["--region", "auto"]).unwrap(), "psiphon://auto");
+        assert_eq!(build_psiphon_uri(&["--region", "de", "--name", "Psiphon DE"]).unwrap(), "psiphon://DE#Psiphon%20DE");
+        assert!(build_psiphon_uri(&["--region", "USA"]).is_err());
+    }
 }

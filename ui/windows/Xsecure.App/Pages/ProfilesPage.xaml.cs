@@ -52,9 +52,11 @@ public sealed partial class ProfilesPage : Page
         ImportButton.Content = Strings.T("btn_import");
         PasteButton.Content = Strings.T("btn_paste");
         ImportFileButton.Content = Strings.T("btn_import_file");
+        AddTorPsiphonButton.Content = Strings.T("btn_add_tor_psiphon");
         ClearButton.Content = Strings.T("btn_clear");
         PingButton.Content = Strings.T("btn_test_all");
         RefreshButton.Content = Strings.T("btn_refresh");
+        if (_ready) ApplyFilterAndSort();
     }
 
     private async Task LoadAsync()
@@ -138,6 +140,7 @@ public sealed partial class ProfilesPage : Page
         EmptyText.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         PingButton.IsEnabled = list.Count > 0;
         UrlTestButton.IsEnabled = list.Count > 0;
+        AddTorPsiphonButton.IsEnabled = _client.IsConnected && !_busy;
     }
 
     private void OnFilterChanged(object sender, object e)
@@ -222,6 +225,206 @@ public sealed partial class ProfilesPage : Page
         {
             ShowImport(false, ex.Message);
         }
+    }
+
+    private async void OnAddTorPsiphon(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _busy) return;
+        if (!_client.IsConnected)
+        {
+            ShowImport(false, Strings.T("service_not_running"));
+            return;
+        }
+
+        var torRadio = new RadioButton { Content = Strings.T("tor_kind_tor"), GroupName = "SidecarKind", IsChecked = true };
+        var psiphonRadio = new RadioButton { Content = Strings.T("tor_kind_psiphon"), GroupName = "SidecarKind" };
+        var kindRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        kindRow.Children.Add(torRadio);
+        kindRow.Children.Add(psiphonRadio);
+
+        var directRadio = new RadioButton { Content = Strings.T("tor_mode_direct"), GroupName = "TorMode", IsChecked = true };
+        var bridgesRadio = new RadioButton { Content = Strings.T("tor_mode_bridges"), GroupName = "TorMode" };
+        var modeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        modeRow.Children.Add(directRadio);
+        modeRow.Children.Add(bridgesRadio);
+
+        var bridgesBox = new TextBox
+        {
+            Header = Strings.T("tor_bridges_label"),
+            PlaceholderText = Strings.T("tor_bridges_placeholder"),
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            Height = 110,
+            FontFamily = new FontFamily("Consolas"),
+            Visibility = Visibility.Collapsed,
+        };
+        var torNameBox = new TextBox
+        {
+            Header = Strings.T("tor_name_label"),
+            PlaceholderText = Strings.T("tor_name_placeholder"),
+        };
+
+        var torPanel = new StackPanel { Spacing = 10 };
+        torPanel.Children.Add(new TextBlock { Text = Strings.T("tor_mode_label"), Style = (Style)Application.Current.Resources["CaptionTextBlockStyle"] });
+        torPanel.Children.Add(modeRow);
+        torPanel.Children.Add(bridgesBox);
+        torPanel.Children.Add(torNameBox);
+
+        var regionBox = new TextBox
+        {
+            Header = Strings.T("psiphon_region_label"),
+            PlaceholderText = Strings.T("psiphon_region_placeholder"),
+            MaxLength = 8,
+        };
+        var psiphonNameBox = new TextBox
+        {
+            Header = Strings.T("tor_name_label"),
+            PlaceholderText = Strings.T("psiphon_name_placeholder"),
+        };
+        var psiphonPanel = new StackPanel { Spacing = 10, Visibility = Visibility.Collapsed };
+        psiphonPanel.Children.Add(regionBox);
+        psiphonPanel.Children.Add(psiphonNameBox);
+
+        var errorText = new TextBlock
+        {
+            Foreground = Theme.Brush("SystemFillColorCriticalBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+
+        void SyncVisibility()
+        {
+            var isTor = torRadio.IsChecked == true;
+            torPanel.Visibility = isTor ? Visibility.Visible : Visibility.Collapsed;
+            psiphonPanel.Visibility = isTor ? Visibility.Collapsed : Visibility.Visible;
+            bridgesBox.Visibility = bridgesRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            errorText.Visibility = Visibility.Collapsed;
+        }
+
+        torRadio.Checked += (_, _) => SyncVisibility();
+        psiphonRadio.Checked += (_, _) => SyncVisibility();
+        directRadio.Checked += (_, _) => SyncVisibility();
+        bridgesRadio.Checked += (_, _) => SyncVisibility();
+
+        var root = new StackPanel { Spacing = 12, MinWidth = 380 };
+        root.Children.Add(kindRow);
+        root.Children.Add(torPanel);
+        root.Children.Add(psiphonPanel);
+        root.Children.Add(errorText);
+
+        string? builtUri = null;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = Strings.T("tor_psiphon_title"),
+            Content = root,
+            PrimaryButtonText = Strings.T("btn_add"),
+            CloseButtonText = Strings.T("btn_cancel"),
+            DefaultButton = ContentDialogButton.Primary,
+        };
+
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            var (uri, err) = torRadio.IsChecked == true
+                ? BuildTorUri(bridgesRadio.IsChecked == true, bridgesBox.Text, torNameBox.Text)
+                : BuildPsiphonUri(regionBox.Text, psiphonNameBox.Text);
+            if (err is not null)
+            {
+                errorText.Text = err;
+                errorText.Visibility = Visibility.Visible;
+                args.Cancel = true;
+                return;
+            }
+            builtUri = uri;
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrEmpty(builtUri))
+        {
+            await ImportTextAsync(builtUri, clearBox: false);
+        }
+    }
+
+    private static (string? Uri, string? Error) BuildTorUri(bool useBridges, string rawBridges, string rawName)
+    {
+        var name = rawName.Trim();
+        if (name.Any(char.IsControl))
+        {
+            return (null, Strings.T("tor_err_bad_name"));
+        }
+
+        string uri;
+        if (!useBridges)
+        {
+            uri = "tor://direct";
+        }
+        else
+        {
+            var lines = rawBridges
+                .Split(["\r\n", "\n", "\r"], StringSplitOptions.None)
+                .Select(l => l.Trim())
+                .Where(l => l.Length > 0)
+                .ToList();
+            if (lines.Count == 0)
+            {
+                return (null, Strings.T("tor_err_no_bridges"));
+            }
+
+            var encoded = new List<string>(lines.Count);
+            foreach (var line in lines)
+            {
+                if (line.Any(c => char.IsControl(c) || c is '\0' or '"' or '\'' or '\\'))
+                {
+                    return (null, Strings.T("tor_err_bad_bridge"));
+                }
+                var stripped = line.StartsWith("Bridge ", StringComparison.OrdinalIgnoreCase)
+                    ? line[7..].Trim()
+                    : line;
+                if (stripped.Length == 0)
+                {
+                    return (null, Strings.T("tor_err_no_bridges"));
+                }
+                encoded.Add("bridge=" + Uri.EscapeDataString(stripped));
+            }
+            uri = "tor://bridges?" + string.Join("&", encoded);
+        }
+
+        if (name.Length > 0)
+        {
+            uri += "#" + Uri.EscapeDataString(name);
+        }
+        return (uri, null);
+    }
+
+    private static (string? Uri, string? Error) BuildPsiphonUri(string rawRegion, string rawName)
+    {
+        var name = rawName.Trim();
+        if (name.Any(char.IsControl))
+        {
+            return (null, Strings.T("tor_err_bad_name"));
+        }
+
+        var region = rawRegion.Trim();
+        string host;
+        if (region.Length == 0 || region.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            host = "auto";
+        }
+        else
+        {
+            var upper = region.ToUpperInvariant();
+            if (upper.Length != 2 || upper[0] is < 'A' or > 'Z' || upper[1] is < 'A' or > 'Z')
+            {
+                return (null, Strings.T("psiphon_err_region"));
+            }
+            host = upper;
+        }
+
+        var uri = $"psiphon://{host}";
+        if (name.Length > 0)
+        {
+            uri += "#" + Uri.EscapeDataString(name);
+        }
+        return (uri, null);
     }
 
     private void OnClear(object sender, RoutedEventArgs e) => ImportBox.Text = "";

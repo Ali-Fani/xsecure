@@ -858,3 +858,63 @@ fn live_apply_domain_edits_and_route_match() {
     handle.stop();
     t.join().unwrap();
 }
+
+#[test]
+fn sidecar_profiles_metadata_and_missing_binary() {
+    watchdog(30);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start_in(&pipe, tmp("state"), tmp("empty-engines")).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let links = concat!(
+        "tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20FINGERPRINT#MyTor\n",
+        "psiphon://DE?sponsor=1234567890abcdef#MyPsiphon\n",
+        "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:443?type=xhttp&security=tls#MyXhttp\n",
+    );
+    let imp = c.call("profiles.import", json!({ "text": links })).unwrap();
+    assert_eq!(imp["added"].as_array().unwrap().len(), 3, "{imp}");
+    assert_eq!(imp["errors"].as_array().unwrap().len(), 0, "{imp}");
+
+    let list = c.call("profiles.list", json!({})).unwrap();
+    let arr = list.as_array().unwrap();
+    let find = |proto: &str| arr.iter().find(|p| p["protocol"] == proto).unwrap().clone();
+
+    let tor = find("tor");
+    assert_eq!(tor["tcp_only"], true);
+    assert_eq!(tor["engine"], "tor");
+
+    let psiphon = find("psiphon");
+    assert_eq!(psiphon["tcp_only"], true);
+    assert_eq!(psiphon["engine"], "psiphon");
+
+    let xhttp = find("vless");
+    assert_eq!(xhttp["tcp_only"], false);
+    assert_eq!(xhttp["engine"], "xray");
+
+    // Export round-trip works for sidecar profiles too.
+    let tor_link = c.call("profiles.export", json!({ "id": tor["id"] })).unwrap()["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(tor_link.starts_with("tor://"), "{tor_link}");
+
+    let ps_link = c.call("profiles.export", json!({ "id": psiphon["id"] })).unwrap()["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ps_link.starts_with("psiphon://"), "{ps_link}");
+
+    // Connect against missing/unpinned sidecar binary fails fast and cleanly without hanging.
+    let err = c
+        .call("connect", json!({ "profile_id": psiphon["id"], "mode": "system_proxy" }))
+        .unwrap_err();
+    assert!(!err.is_empty(), "expected error on missing binary");
+    assert_eq!(c.call("status", json!({})).unwrap()["state"], "failed");
+
+    handle.stop();
+    t.join().unwrap();
+}

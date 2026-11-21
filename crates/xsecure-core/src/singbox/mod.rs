@@ -28,8 +28,9 @@ pub enum ConnectMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarEndpoint {
     pub port: u16,
-    pub username: String,
-    pub password: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub udp: bool,
 }
 
 /// URL templates; `{name}` is replaced by the country code / geosite name.
@@ -278,11 +279,18 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
     Ok(m)
 }
 
+fn rule_reject_udp(mut fields: Value) -> Value {
+    fields["network"] = json!("udp");
+    fields["action"] = json!("reject");
+    fields
+}
+
 fn build_with_proxies(
     server_hosts: &[&str],
     proxies: Vec<Proxy>,
     split: &SplitTunnel,
     opts: &BuildOptions,
+    udp_proxy: bool,
 ) -> Result<Value, BuildError> {
     let m = collect(split)?;
 
@@ -354,22 +362,31 @@ fn build_with_proxies(
             "type": "local", "tag": "user-proxy", "format": "source", "path": proxy_path,
         }));
         rules.push(rule(json!({"rule_set": ["user-direct"]}), "direct"));
+        if !udp_proxy {
+            rules.push(rule_reject_udp(json!({"rule_set": ["user-proxy"]})));
+        }
         rules.push(rule(json!({"rule_set": ["user-proxy"]}), "proxy"));
     }
     if let Some(out) = matched {
+        let mut push_matched = |fields: Value| {
+            if !udp_proxy && out == "proxy" {
+                rules.push(rule_reject_udp(fields.clone()));
+            }
+            rules.push(rule(fields, out));
+        };
         if opts.user_rule_set_paths.is_none() {
             if !m.paths.is_empty() {
-                rules.push(rule(json!({"process_path": m.paths}), out));
+                push_matched(json!({"process_path": m.paths}));
             }
             if !m.names.is_empty() {
-                rules.push(rule(json!({"process_name": m.names}), out));
+                push_matched(json!({"process_name": m.names}));
             }
             let mut addr = m.domain.clone();
             if !m.ips.is_empty() {
                 addr.insert("ip_cidr".into(), json!(m.ips));
             }
             if !addr.is_empty() {
-                rules.push(rule(Value::Object(addr), out));
+                push_matched(Value::Object(addr));
             }
         }
         let mut seen = BTreeSet::new();
@@ -391,8 +408,11 @@ fn build_with_proxies(
         }
         let all: Vec<&String> = geo_tags.iter().chain(&geosite_tags).collect();
         if !all.is_empty() {
-            rules.push(rule(json!({"rule_set": all}), out));
+            push_matched(json!({"rule_set": all}));
         }
+    }
+    if !udp_proxy && matches!(split.mode, SplitMode::Off | SplitMode::Exclude) {
+        rules.push(json!({"network": "udp", "action": "reject"}));
     }
 
     let mut route = json!({
@@ -492,19 +512,33 @@ fn build_with_proxies(
 
 pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {
     let sidecar = profile.kind() == ProtocolKind::Sidecar;
+    let mut udp_proxy = profile.supports_udp();
     let proxy = match profile.kind() {
         ProtocolKind::KernelTunnel => return Err(BuildError::NotSingBox),
         ProtocolKind::Sidecar => {
             let s = opts.sidecar.as_ref().ok_or(BuildError::MissingSidecar)?;
-            Proxy::Outbound(json!({
-                "type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": s.port,
-                "username": s.username, "password": s.password,
-            }))
+            udp_proxy = udp_proxy && s.udp;
+            let mut out = json!({
+                "type": "socks",
+                "tag": "proxy",
+                "server": "127.0.0.1",
+                "server_port": s.port,
+            });
+            if let Some(u) = s.username.as_deref().filter(|u| !u.is_empty()) {
+                out["username"] = json!(u);
+            }
+            if let Some(p) = s.password.as_deref().filter(|p| !p.is_empty()) {
+                out["password"] = json!(p);
+            }
+            if !udp_proxy {
+                out["network"] = json!("tcp");
+            }
+            Proxy::Outbound(out)
         }
         ProtocolKind::SingBox => outbound::build(profile)?,
     };
     let servers: Vec<&str> = if sidecar { vec![] } else { vec![profile.server.as_str()] };
-    build_with_proxies(&servers, vec![proxy], split, opts)
+    build_with_proxies(&servers, vec![proxy], split, opts, udp_proxy)
 }
 
 /// Build a sing-box config with a `urltest` outbound group tagged `"proxy"` that automatically picks
@@ -539,7 +573,7 @@ pub fn build_group_config(profiles: &[&Profile], split: &SplitTunnel, opts: &Bui
             "tolerance": 50,
         })),
     );
-    build_with_proxies(&servers, proxies, split, opts)
+    build_with_proxies(&servers, proxies, split, opts, true)
 }
 
 /// Build a minimal sing-box config with no inbounds and Clash API enabled for probing

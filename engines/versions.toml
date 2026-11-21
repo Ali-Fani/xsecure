@@ -1,4 +1,5 @@
 # Every bundled engine/driver gets a table here, pinned by version and SHA-256.
+# IMPORTANT: keep comments on their own '#' lines (no inline comments after [table] or key = "value").
 
 [sing-box]
 version = "1.14.4"
@@ -7,3 +8,38 @@ sha256 = "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df"
 url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip"
 # SHA-256 of the extracted sing-box.exe itself (the sha256 above is of the zip).
 exe_sha256 = "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9"
+
+[xray]
+version = "26.11.9"
+asset = "Xray-windows-64.zip"
+sha256 = "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
+url = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip"
+exe_name = "xray.exe"
+# SHA-256 of the extracted xray.exe itself.
+exe_sha256 = "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
+
+[tor]
+# Tor Browser Expert Bundle 16.0.1 (bundles Tor 0.4.9.16 + lyrebird pluggable transport).
+# Archive SHA-256 matches official sha256sums-signed-build.txt on dist.torproject.org.
+version = "16.0.1"
+asset = "tor-expert-bundle-windows-x86_64-16.0.1.tar.gz"
+sha256 = "9eed3c3ff1fe43df034ce360196c9ec95472560d77ff55614d0cd5120edea27b"
+url = "https://dist.torproject.org/torbrowser/16.0.1/tor-expert-bundle-windows-x86_64-16.0.1.tar.gz"
+exe_name = "tor.exe"
+exe_sha256 = "da22856f95ee24f8ace4ad1ab04acbd818fd6c3042bc3cf8f1d7cc3fa3edcb2b"
+extra_exes = "lyrebird.exe"
+lyrebird_sha256 = "9339fb4b7a41fab806e6a7961dc15afed29b8931291c4d2b756db74c471438ac"
+
+# [psiphon-tunnel-core]
+# Upstream status (checked 2026-11-21):
+# - Psiphon-Labs/psiphon-tunnel-core (latest tag v2.0.43, commit 66e249dde58a8f90fed17d3773d987942f100425)
+#   publishes only Psiphon-Android-Library.zip, Psiphon-Client-Library.zip, and Psiphon-iOS-Library.zip;
+#   it does NOT publish a standalone Windows x64 ConsoleClient / psiphon-tunnel-core.exe release asset.
+# - Psiphon-Labs/psiphon-tunnel-core-binaries has 0 GitHub releases and only a 32-bit
+#   windows/psiphon-tunnel-core-i686.exe release-candidate file in git.
+# - License: GPL-3.0-or-later (verified in ConsoleClient/main.go).
+# - Pinned-commit Go build instructions (requires Go 1.26.0+ per upstream go.mod):
+#     git clone https://github.com/Psiphon-Labs/psiphon-tunnel-core.git
+#     git checkout 66e249dde58a8f90fed17d3773d987942f100425
+#     GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o psiphon-tunnel-core.exe ./ConsoleClient
+#   Once built/hosted for release packaging, pin exe_sha256 in a [psiphon-tunnel-core] table here.

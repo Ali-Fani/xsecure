@@ -9,7 +9,11 @@
                Severity="Warning"
                Title="xsecure service not running"
                Message="Start the service (scripts/dev-service.ps1 or the installed service) and this page connects automatically."
-               IsOpen="False" />
+               IsOpen="False">
+        <InfoBar.ActionButton>
+          <Button x:Name="StartServiceButton" Click="OnStartServiceClick" />
+        </InfoBar.ActionButton>
+      </InfoBar>
 
       <InfoBar x:Name="WarningBar"
                Severity="Warning"
@@ -31,6 +35,20 @@
               <TextBlock x:Name="ProxyChipText" FontFamily="Consolas"
                          Style="{ThemeResource CaptionTextBlockStyle}" />
             </Border>
+            <Border x:Name="EngineChip" Visibility="Collapsed"
+                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                    CornerRadius="4" Padding="8,2" VerticalAlignment="Center">
+              <TextBlock x:Name="EngineChipText"
+                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                         Style="{ThemeResource CaptionTextBlockStyle}" />
+            </Border>
+            <Border x:Name="TcpOnlyChip" Visibility="Collapsed"
+                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                    CornerRadius="4" Padding="8,2" VerticalAlignment="Center">
+              <TextBlock x:Name="TcpOnlyChipText" Text="TCP only"
+                         Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                         Style="{ThemeResource CaptionTextBlockStyle}" />
+            </Border>
           </StackPanel>
 
           <TextBlock x:Name="DetailText" TextWrapping="Wrap" Visibility="Collapsed"
@@ -47,7 +65,7 @@
 
             <ComboBox x:Name="ServerBox" Header="Server" HorizontalAlignment="Stretch"
                       AutomationProperties.Name="Server"
-                      DisplayMemberPath="Display" />
+                      DisplayMemberPath="Display" SelectionChanged="OnServerChanged" />
 
             <ComboBox x:Name="RoutingBox" Grid.Column="1" Header="Routing" HorizontalAlignment="Stretch"
                       AutomationProperties.Name="Routing profile"

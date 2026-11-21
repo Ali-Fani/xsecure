@@ -18,13 +18,20 @@ function Invoke-FetchEngines {
     param(
         [string]$ManifestPath,
         [string]$OutDir,
-        [string]$TempRoot
+        [string]$TempRoot,
+        [string[]]$Engine = @()
     )
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
-            -ManifestPath $ManifestPath -OutDir $OutDir -TempRoot $TempRoot 2>&1 | Out-String
+        $argList = @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath,
+            '-ManifestPath', $ManifestPath, '-OutDir', $OutDir, '-TempRoot', $TempRoot
+        )
+        if ($Engine.Count -gt 0) {
+            $argList += @('-Engine', ($Engine -join ','))
+        }
+        $output = & powershell.exe @argList 2>&1 | Out-String
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -47,7 +54,11 @@ try {
     $tmpGood = Join-Path $workRoot 'tmp-good'
     $outBad = Join-Path $workRoot 'out-bad'
     $tmpBad = Join-Path $workRoot 'tmp-bad'
-    New-Item -ItemType Directory -Force -Path $srcDir, $outGood, $tmpGood, $outBad, $tmpBad | Out-Null
+    $outTgz = Join-Path $workRoot 'out-tgz'
+    $tmpTgz = Join-Path $workRoot 'tmp-tgz'
+    $outFilter = Join-Path $workRoot 'out-filter'
+    $tmpFilter = Join-Path $workRoot 'tmp-filter'
+    New-Item -ItemType Directory -Force -Path $srcDir, $outGood, $tmpGood, $outBad, $tmpBad, $outTgz, $tmpTgz, $outFilter, $tmpFilter | Out-Null
 
     # Build tiny dummy.exe and dummy.zip
     $dummyExeSrc = Join-Path $srcDir 'dummy.exe'
@@ -59,6 +70,27 @@ try {
     $dummyZipBytes = [System.IO.File]::ReadAllBytes($dummyZipSrc)
     $dummyZipSha256 = (Get-FileHash -LiteralPath $dummyZipSrc -Algorithm SHA256).Hash.ToLowerInvariant()
     $badZipBytes = [System.Text.Encoding]::ASCII.GetBytes('corrupted-archive-payload')
+
+    # Build tiny tor.tar.gz containing tor/tor.exe and tor/pluggable_transports/lyrebird.exe
+    $torStage = Join-Path $srcDir 'tor-stage'
+    $torBinDir = Join-Path $torStage 'tor'
+    $torPtDir = Join-Path $torBinDir 'pluggable_transports'
+    New-Item -ItemType Directory -Force -Path $torPtDir | Out-Null
+    $torExeSrc = Join-Path $torBinDir 'tor.exe'
+    $torBytes = [byte[]](0x4D, 0x5A, 0x90, 0x00, 0x74, 0x6F, 0x72, 0x2D, 0x65, 0x78, 0x65)
+    [System.IO.File]::WriteAllBytes($torExeSrc, $torBytes)
+    $torExeSha256 = (Get-FileHash -LiteralPath $torExeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    $lyrebirdSrc = Join-Path $torPtDir 'lyrebird.exe'
+    $lyrebirdBytes = [byte[]](0x4D, 0x5A, 0x90, 0x00, 0x6C, 0x79, 0x72, 0x65, 0x62, 0x69, 0x72, 0x64)
+    [System.IO.File]::WriteAllBytes($lyrebirdSrc, $lyrebirdBytes)
+    $lyrebirdSha256 = (Get-FileHash -LiteralPath $lyrebirdSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    $torTgzSrc = Join-Path $srcDir 'tor-bundle.tar.gz'
+    & tar.exe -czf $torTgzSrc -C $torStage 'tor'
+    if ($LASTEXITCODE -ne 0) { throw "tar.exe -czf failed with exit code $LASTEXITCODE" }
+    $torTgzBytes = [System.IO.File]::ReadAllBytes($torTgzSrc)
+    $torTgzSha256 = (Get-FileHash -LiteralPath $torTgzSrc -Algorithm SHA256).Hash.ToLowerInvariant()
 
     # Pick an ephemeral free loopback port
     $tcp = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -78,7 +110,7 @@ try {
     $serverPs = [powershell]::Create()
     $serverPs.Runspace = $runspace
     [void]$serverPs.AddScript({
-        param($Listener, $DummyBytes, $BadBytes, $Counts)
+        param($Listener, $DummyBytes, $BadBytes, $TorTgzBytes, $Counts)
         while ($Listener.IsListening) {
             try {
                 $ctx = $Listener.GetContext()
@@ -99,6 +131,11 @@ try {
                     $resp.ContentType = 'application/zip'
                     $resp.ContentLength64 = $BadBytes.Length
                     $resp.OutputStream.Write($BadBytes, 0, $BadBytes.Length)
+                } elseif ($path -eq '/tor-bundle.tar.gz') {
+                    $resp.StatusCode = 200
+                    $resp.ContentType = 'application/gzip'
+                    $resp.ContentLength64 = $TorTgzBytes.Length
+                    $resp.OutputStream.Write($TorTgzBytes, 0, $TorTgzBytes.Length)
                 } else {
                     $resp.StatusCode = 404
                 }
@@ -106,7 +143,7 @@ try {
                 $resp.Close()
             }
         }
-    }).AddArgument($listener).AddArgument($dummyZipBytes).AddArgument($badZipBytes).AddArgument($counts)
+    }).AddArgument($listener).AddArgument($dummyZipBytes).AddArgument($badZipBytes).AddArgument($torTgzBytes).AddArgument($counts)
     $serverAsync = $serverPs.BeginInvoke()
 
     # (a) Fresh download + verify + install
@@ -172,6 +209,73 @@ url     = "${prefix}bad.zip"
     $leftoverDownload = Join-Path $tmpBad 'dummy\bad.zip'
     Assert-True (-not (Test-Path -LiteralPath $leftoverDownload)) 'Test (c) temp download bad.zip was not cleaned up'
     Write-Host 'PASS (c): SHA-256 mismatch refusal and cleanup'
+
+    # (d) .tar.gz extraction + exe_name + extra_exes (lyrebird.exe) + exe_sha256 / lyrebird_sha256
+    $tgzManifest = Join-Path $workRoot 'versions-tgz.toml'
+    @"
+[tor]
+version = "16.0.1"
+asset = "tor-bundle.tar.gz"
+sha256 = "$torTgzSha256"
+url = "${prefix}tor-bundle.tar.gz"
+exe_name = "tor.exe"
+exe_sha256 = "$torExeSha256"
+extra_exes = "lyrebird.exe"
+lyrebird_sha256 = "$lyrebirdSha256"
+"@ | Set-Content -LiteralPath $tgzManifest -Encoding ASCII
+
+    $resD = Invoke-FetchEngines -ManifestPath $tgzManifest -OutDir $outTgz -TempRoot $tmpTgz
+    Assert-True ($resD.ExitCode -eq 0) "Test (d) expected exit 0, got $($resD.ExitCode). Output:`n$($resD.Output)"
+
+    $installedTor = Join-Path $outTgz 'tor.exe'
+    $installedLyrebird = Join-Path $outTgz 'lyrebird.exe'
+    $installedTorSha = Join-Path $outTgz 'tor.sha256'
+    $installedLyrebirdSha = Join-Path $outTgz 'lyrebird.sha256'
+    Assert-True (Test-Path -LiteralPath $installedTor) 'Test (d) tor.exe not found in OutDir'
+    Assert-True (Test-Path -LiteralPath $installedLyrebird) 'Test (d) lyrebird.exe not found in OutDir'
+    Assert-True (Test-Path -LiteralPath $installedTorSha) 'Test (d) tor.sha256 not found in OutDir'
+    Assert-True (Test-Path -LiteralPath $installedLyrebirdSha) 'Test (d) lyrebird.sha256 not found in OutDir'
+    Assert-True ([System.Linq.Enumerable]::SequenceEqual($torBytes, [System.IO.File]::ReadAllBytes($installedTor))) 'Test (d) tor.exe bytes mismatch'
+    Assert-True ([System.Linq.Enumerable]::SequenceEqual($lyrebirdBytes, [System.IO.File]::ReadAllBytes($installedLyrebird))) 'Test (d) lyrebird.exe bytes mismatch'
+    Write-Host 'PASS (d): .tar.gz extraction + exe_sha256 + extra_exes (lyrebird.exe)'
+
+    # (e) -Engine filter (subset only, other engines not downloaded; unknown engine fails)
+    $multiManifest = Join-Path $workRoot 'versions-multi.toml'
+    @"
+[dummy]
+version = "0.0.1"
+asset = "dummy.zip"
+sha256 = "$dummyZipSha256"
+url = "${prefix}dummy.zip"
+
+[tor]
+version = "16.0.1"
+asset = "tor-bundle.tar.gz"
+sha256 = "$torTgzSha256"
+url = "${prefix}tor-bundle.tar.gz"
+exe_name = "tor.exe"
+exe_sha256 = "$torExeSha256"
+extra_exes = "lyrebird.exe"
+lyrebird_sha256 = "$lyrebirdSha256"
+"@ | Set-Content -LiteralPath $multiManifest -Encoding ASCII
+
+    $dummyCountBeforeE = 0
+    [void]$counts.TryGetValue('/dummy.zip', [ref]$dummyCountBeforeE)
+
+    $resE = Invoke-FetchEngines -ManifestPath $multiManifest -OutDir $outFilter -TempRoot $tmpFilter -Engine @('tor')
+    Assert-True ($resE.ExitCode -eq 0) "Test (e) expected exit 0, got $($resE.ExitCode). Output:`n$($resE.Output)"
+    Assert-True (Test-Path -LiteralPath (Join-Path $outFilter 'tor.exe')) 'Test (e) tor.exe not found'
+    Assert-True (Test-Path -LiteralPath (Join-Path $outFilter 'lyrebird.exe')) 'Test (e) lyrebird.exe not found'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $outFilter 'dummy.exe'))) 'Test (e) dummy.exe should not be installed when -Engine tor is passed'
+
+    $dummyCountAfterE = 0
+    [void]$counts.TryGetValue('/dummy.zip', [ref]$dummyCountAfterE)
+    Assert-True ($dummyCountAfterE -eq $dummyCountBeforeE) "Test (e) /dummy.zip was downloaded despite -Engine tor"
+
+    $resUnknown = Invoke-FetchEngines -ManifestPath $multiManifest -OutDir $outFilter -TempRoot $tmpFilter -Engine @('nonexistent')
+    Assert-True ($resUnknown.ExitCode -ne 0) 'Test (e) expected non-zero exit for unknown -Engine'
+    Assert-True ($resUnknown.Output -match 'unknown engine') "Test (e) expected 'unknown engine' error. Output:`n$($resUnknown.Output)"
+    Write-Host 'PASS (e): -Engine filtering'
 
     Write-Host 'All fetch-engines tests passed.'
 } finally {

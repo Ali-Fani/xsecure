@@ -3,6 +3,7 @@
 using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.UI.Xaml;
 
 namespace Xsecure.App.Ipc;
 
@@ -49,6 +50,8 @@ public sealed class Status
     public ushort? ProxyPort { get; set; }
     public string? ActiveProfileId { get; set; }
     public string? Warning { get; set; }
+    public bool TcpOnly { get; set; }
+    public string? Engine { get; set; }
 
     [JsonIgnore]
     public bool IsActive => State is "running" or "starting" or "reconnecting";
@@ -81,6 +84,8 @@ public sealed class ProfileSummary : INotifyPropertyChanged
     public ushort Port { get; set; }
     public string Protocol { get; set; } = "";
     public string? Group { get; set; }
+    public bool TcpOnly { get; set; }
+    public string? Engine { get; set; }
 
     [JsonIgnore]
     public string Endpoint => Server.Length == 0 ? "" : $"{Server}:{Port}";
@@ -94,6 +99,21 @@ public sealed class ProfileSummary : INotifyPropertyChanged
 
     [JsonIgnore]
     public string GroupLabel => string.IsNullOrEmpty(Group) ? "" : Group;
+
+    [JsonIgnore]
+    public bool HasEngineBadge => !string.IsNullOrEmpty(Engine) && !string.Equals(Engine, "sing-box", StringComparison.OrdinalIgnoreCase);
+
+    [JsonIgnore]
+    public string EngineBadge => HasEngineBadge ? Strings.EngineLabel(Engine) : "";
+
+    [JsonIgnore]
+    public Visibility EngineBadgeVisibility => HasEngineBadge ? Visibility.Visible : Visibility.Collapsed;
+
+    [JsonIgnore]
+    public Visibility TcpOnlyVisibility => TcpOnly ? Visibility.Visible : Visibility.Collapsed;
+
+    [JsonIgnore]
+    public string TcpOnlyLabel => Strings.T("tcp_only_badge");
 
     private string _pingText = "";
     /// <summary>Filled in by <c>profiles.ping</c>; empty until then.</summary>

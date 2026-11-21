@@ -71,6 +71,7 @@ fn vless_reality_tun_off() {
             },
             transport: Transport::Tcp,
             mux: false,
+            fragment: None,
         },
     );
     golden("vless_reality_tun_off", &build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap());
@@ -87,13 +88,14 @@ fn vmess_ws_system_proxy() {
             security: tls(),
             transport: Transport::Ws { path: "/ws".into(), host: Some("cdn.example.org".into()) },
             mux: false,
+            fragment: None,
         },
     );
     golden("vmess_ws_system_proxy", &build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::SystemProxy)).unwrap());
 }
 
 fn trojan() -> Profile {
-    profile("tj.example.org", Protocol::Trojan { password: "pw".into(), security: tls(), transport: Transport::Grpc { service_name: "svc".into() }, mux: false })
+    profile("tj.example.org", Protocol::Trojan { password: "pw".into(), security: tls(), transport: Transport::Grpc { service_name: "svc".into() }, mux: false, fragment: None })
 }
 
 #[test]
@@ -160,11 +162,17 @@ fn xhttp_vless_sidecar() {
             security: tls(),
             transport: Transport::Xhttp { path: "/x".into(), host: None, mode: None },
             mux: false,
+            fragment: None,
         },
     );
     assert_eq!(build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::Tun)), Err(BuildError::MissingSidecar));
     let mut o = opts(ConnectMode::Tun);
-    o.sidecar = Some(SidecarEndpoint { port: 10808, username: "user".into(), password: "pass".into() });
+    o.sidecar = Some(SidecarEndpoint {
+        port: 10808,
+        username: Some("user".into()),
+        password: Some("pass".into()),
+        udp: true,
+    });
     o.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\xray.exe".into()];
     golden("xhttp_vless_sidecar", &build_config(&p, &split(SplitMode::Off), &o).unwrap());
 }
@@ -276,6 +284,7 @@ fn unsupported_outbound_guards() {
             security: Security::None,
             transport: Transport::Quic,
             mux: false,
+            fragment: None,
         },
     };
     assert!(matches!(build_config(&quic_no_tls, &s, &o), Err(BuildError::Unsupported(_))));
@@ -354,6 +363,7 @@ fn group_urltest_new_outbounds_doq_and_cache() {
             security: tls,
             transport: Transport::Quic,
             mux: true,
+            fragment: None,
         },
     );
     let p6 = profile(
@@ -388,6 +398,7 @@ fn urltest_config_shape_and_singbox_check() {
             security: tls(),
             transport: Transport::Tcp,
             mux: false,
+            fragment: None,
         },
     );
     let p_wg = profile(
@@ -429,6 +440,7 @@ fn urltest_config_shape_and_singbox_check() {
             security: tls(),
             transport: Transport::Xhttp { path: "/".into(), host: None, mode: None },
             mux: false,
+            fragment: None,
         },
     );
     assert!(matches!(build_urltest_config(&[("s", &p_sidecar)], 19090, "s", "l.log"), Err(BuildError::NotSingBox)));
@@ -526,4 +538,50 @@ fn user_rule_sets_build_and_pass_singbox_check() {
         assert!(out.status.success(), "user_rule_sets: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn tcp_only_sidecar_blocks_udp_in_all_modes() {
+    let tor = Profile {
+        name: "Tor".into(),
+        server: "tor.local".into(),
+        port: 9050,
+        protocol: Protocol::Tor { bridges: vec![], transport: None },
+    };
+    let mut o = opts(ConnectMode::Tun);
+    o.sidecar = Some(SidecarEndpoint { port: 19050, username: None, password: None, udp: false });
+    o.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\tor.exe".into()];
+
+    for mode in [SplitMode::Off, SplitMode::Exclude, SplitMode::Include] {
+        let s = SplitTunnel {
+            mode,
+            apps: vec![AppMatch::Name("curl.exe".into())],
+            ips: vec!["1.2.3.4/32".into()],
+            domains: vec![DomainMatch::Suffix("example.com".into())],
+            geoip: vec![],
+            geosite: vec![],
+        };
+        let cfg = build_config(&tor, &s, &o).unwrap();
+        check_refs("tor_tcp_only", &cfg);
+
+        let proxy = &cfg["outbounds"][0];
+        assert_eq!(proxy["type"], "socks");
+        assert_eq!(proxy["network"], "tcp");
+        assert!(proxy.get("username").is_none());
+        assert!(proxy.get("password").is_none());
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules.iter().any(|r| r["network"] == "udp" && r["action"] == "reject"),
+            "missing UDP reject rule for mode {mode:?}"
+        );
+
+        if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+            let tmp = std::env::temp_dir().join(format!("xsecure-check-tor-{mode:?}.json"));
+            std::fs::write(&tmp, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(out.status.success(), "tor {mode:?}: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
 }

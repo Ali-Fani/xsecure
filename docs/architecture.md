@@ -44,9 +44,10 @@ xsecure/
   ui/
     windows/                 # WinUI 3 solution (C#)
   engines/
-    versions.toml            # pinned engines and third-party drivers + SHA-256
-  licenses/                  # third-party license texts + source links
-  installer/                 # MSIX or MSI project (TBD)
+    versions.toml            # pinned engines (sing-box, xray, tor+lyrebird; psiphon build-from-source note) & SHA-256
+  licenses/                  # third-party license texts + source links (M4)
+  installer/                 # WiX v5 MSI + custom themed setup bootstrapper (M4, ADR 0010)
+  scripts/                   # engine fetcher/tests, native-host reg, dev service, package.ps1 (M4)
   docs/
     adr/                     # decision records
     architecture.md
@@ -82,7 +83,7 @@ xsecure/
 - **Driver backends:** a Windows VM test run (never on a dev machine with another VPN client) covering Windscribe/Mullvad driver loading, the fallback, and include/exclude with OpenVPN-DCO and IKEv2, with memory integrity (HVCI) on.
 - **Known test gaps (to do before v1, updated 2026-11-20):**
   - ✅ Deterministic fuzz/property tests for `links::parse_link`, `parse_many`, and `parse_wireguard_conf` (5,500+ inputs) and malformed-IPC fuzz tests (`ipc_fuzz_malformed_requests`) added.
-  - ✅ Offline PowerShell tests for `scripts/fetch-engines.ps1` (download + verify + install, skip when pinned SHA-256 matches, SHA-256 mismatch refusal + cleanup) added in `scripts/test-fetch-engines.ps1`.
+  - ✅ Offline PowerShell tests for `scripts/fetch-engines.ps1` (download + verify + install, skip when pinned SHA-256 matches, SHA-256 mismatch refusal + cleanup, `.tar.gz` + `extra_exes` extraction, `-Engine` filtering) added in `scripts/test-fetch-engines.ps1`.
   - The `KernelTunnel` error in `singbox::build_config` is tested only by its message. Test it through `build_config` once OpenVPN/IKEv2 profiles exist.
   - End-to-end: run each generated config in sing-box and push traffic through it.
   - Gaps the generator can't catch yet: invalid `domain_regex` values and unreachable rule-set URLs only fail at sing-box start, so the service surfaces them as errors.

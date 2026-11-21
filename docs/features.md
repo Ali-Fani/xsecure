@@ -16,9 +16,9 @@ Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.m
 | Engine | Kind | Scope | Used for |
 |---|---|---|---|
 | sing-box (pinned upstream) | Router + outbounds | **v1** | TUN, routing, DNS, most protocols ([ADR 0001](adr/0001-sing-box-primary-engine.md)) |
-| xray-core | SOCKS sidecar | **v1** | XHTTP and other Xray-only VLESS variants, `fragment` |
-| tor.exe + lyrebird (obfs4, Snowflake, Conjure) | SOCKS sidecar | **v1** | Censorship fallback, TCP only |
-| psiphon-tunnel-core | SOCKS sidecar | **v1** | Censorship fallback (check the license) |
+| xray-core | SOCKS sidecar | **v1** | XHTTP and other Xray-only VLESS variants, TLS `fragment` (pinned in `engines/versions.toml`) |
+| tor.exe + lyrebird (obfs4, Snowflake, Conjure) | SOCKS sidecar | **v1** | Censorship fallback, TCP only (pinned in `engines/versions.toml`) |
+| psiphon-tunnel-core | SOCKS sidecar | **v1** | Censorship fallback (`GPL-3.0-or-later`, separate unmodified `ConsoleClient` executable built from pinned upstream commit; no prebuilt Win64 release asset) |
 | `xsecure-awg` (our Go helper on amneziawg-go's userspace netstack) | SOCKS sidecar | **v1** | AmneziaWG |
 | openconnect.exe `--script-tun` + tunsocks | SOCKS sidecar | **v1** | AnyConnect, GlobalProtect, Fortinet, Pulse |
 | openvpn.exe 2.6+ (ovpn-dco / Wintun) | Kernel tunnel | **v1** | OpenVPN (.ovpn) |
@@ -118,9 +118,20 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | Log viewer (service + engine) with level filter | v1 |
 | Start with Windows (UI minimized to the tray) | v1 |
 | Toast notifications on connect, disconnect and errors | v1 |
+| One-click UAC service start/install fallback when running portable/uninstalled | v1 |
 | App update check (signed; engine pins only change through app updates) | v1.x |
 | Localisation: English, Persian (RTL) | v1 |
 | Encrypted profile backup/export (password-protected file) | Later |
+
+## Installer and release packaging ([ADR 0010](adr/0010-installer-and-release-packaging.md))
+
+| Feature | Scope |
+|---|---|
+| Custom themed setup bootstrapper (`xsecure-setup.exe`) wrapping WiX v5 MSI (`xsecure-x64.msi`): single UAC prompt, light/dark UI, optional autostart / browser-host / CLI-PATH toggles, **Launch xsecure** finish screen | v1 (**M4**) |
+| Silent / enterprise MSI install (`msiexec /i ... /quiet`), in-place upgrades preserving `%ProgramData%\xsecure\`, and safe uninstall running `--cleanup-killswitch` | v1 (**M4**) |
+| Portable `.zip` release + Chrome/Edge and Firefox extension archives + `SHA256SUMS.txt` | v1 (**M4**) |
+| `licenses/` + `NOTICE` + corresponding-source links bundled and shown during setup ([ADR 0008](adr/0008-license-gpl-2.md)) | v1 (**M4**) |
+| Automated staging (`scripts/package.ps1`) and tag-triggered GitHub Release workflow (`.github/workflows/release.yml`, optional Authenticode signing hook) | v1 (**M4**) |
 
 ## Browser extension (Chrome, Edge, Firefox, [ADR 0009](adr/0009-browser-extension.md))
 
@@ -156,6 +167,7 @@ Talks to the service through a native-messaging host (`xsecure-native-host.exe`)
   - **M2:** SOCKS sidecars (xray, tor, psiphon)
   - **M1b:** live apply of routing/settings changes while connected (service-wide, used by the app and the extension, [ADR 0005](adr/0005-split-tunneling-model.md)), then the browser extension and native-messaging host ([ADR 0009](adr/0009-browser-extension.md)). It only needs M1 features, so it can land before M2; it starts with the live rule-set reload spike.
   - **M3:** AmneziaWG and OpenConnect sidecars, OpenVPN and IKEv2 kernel tunnels, and the Windscribe/Mullvad driver backends (after the VM spike in ADR 0006)
-- Installer: MSIX or MSI. This affects service registration and auto-update. The DCO driver and the two split-tunnel kernel services favour MSI.
-- Verify the psiphon-tunnel-core and tunsocks licenses ([ADR 0008](adr/0008-license-gpl-2.md)).
+  - **M4:** Packaging, custom themed installer & release workflow — `licenses/` + `NOTICE`, `scripts/package.ps1`, WiX v5 MSI (`xsecure-x64.msi`) wrapped in a custom themed setup bootstrapper (`xsecure-setup.exe`), portable zip, and tag-triggered `.github/workflows/release.yml` ([ADR 0010](adr/0010-installer-and-release-packaging.md))
+- Installer decided: **WiX v5 MSI + custom themed setup bootstrapper** ([ADR 0010](adr/0010-installer-and-release-packaging.md)), rather than MSIX, so `LocalSystem` service registration and M3 kernel drivers (`ovpn-dco-win` and split-tunnel drivers) install cleanly in one step.
+- Verify the tunsocks license ([ADR 0008](adr/0008-license-gpl-2.md)); `psiphon-tunnel-core` is verified as `GPL-3.0-or-later` (`ConsoleClient/main.go`).
 - License decided: GPL-2.0, so Windscribe code can be ported ([ADR 0008](adr/0008-license-gpl-2.md)). ZedSecure is AGPL-3.0, which is incompatible with GPL-2.0, so **we do not copy ZedSecure code**.

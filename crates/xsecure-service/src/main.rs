@@ -46,10 +46,12 @@ mod win {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use xsecure_service::ipc_server::{Config, DEFAULT_PIPE, Server, ServerHandle};
     use xsecure_service::killswitch::KillSwitch;
+    use xsecure_service::service_ctl;
     use xsecure_service::store::Store;
     use xsecure_service::{log, log_error, log_info, log_warn};
 
     const NAME: &str = "xsecure";
+    const USAGE: &str = "usage: xsecure-service [--console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --install [--start] [--auto] [--engine-dir <path>] [--install-dir <path>] | --start | --stop | --uninstall [--install-dir <path>] | --status | --cleanup-killswitch | --killswitch-status]";
 
     define_windows_service!(ffi_service_main, service_main);
 
@@ -89,10 +91,20 @@ mod win {
                 }
             });
         } else {
-            eprintln!(
-                "usage: xsecure-service --console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --cleanup-killswitch | --killswitch-status"
-            );
-            std::process::exit(2);
+            match service_ctl::parse_command(&args) {
+                Ok(cmd) => std::process::exit(match service_ctl::run(cmd) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                }),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    eprintln!("{USAGE}");
+                    std::process::exit(2);
+                }
+            }
         }
     }
 

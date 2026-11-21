@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
 };
-use xsecure_core::{AppMatch, ConnectMode, Protocol, ProtocolKind, RuleSetUrls, SplitMode, SplitTunnel};
+use xsecure_core::{AppMatch, ConnectMode, EngineKind, Protocol, ProtocolKind, RuleSetUrls, SplitMode, SplitTunnel};
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
@@ -69,6 +69,9 @@ struct Inner {
     active_profile_id: Option<String>,
     connected_target: Option<ipc::ConnectParams>,
     warning: Option<String>,
+    tcp_only: bool,
+    engine: Option<String>,
+    sidecar_bins: Vec<PathBuf>,
     cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -156,6 +159,8 @@ fn empty_status() -> ipc::Status {
         proxy_port: None,
         active_profile_id: None,
         warning: None,
+        tcp_only: false,
+        engine: None,
     }
 }
 
@@ -187,6 +192,9 @@ impl Server {
                 active_profile_id: None,
                 connected_target: None,
                 warning: None,
+                tcp_only: false,
+                engine: None,
+                sidecar_bins: Vec::new(),
                 cancel: None,
             }),
             connect_op: Mutex::new(()),
@@ -284,6 +292,7 @@ impl Server {
 }
 
 impl Shared {
+    #[allow(clippy::too_many_arguments)]
     fn set_status_ex(
         &self,
         state: ipc::State,
@@ -292,8 +301,20 @@ impl Shared {
         proxy_port: Option<u16>,
         active_profile_id: Option<String>,
         warning: Option<String>,
+        tcp_only: bool,
+        engine: Option<String>,
     ) {
-        let st = ipc::Status { state, detail, delay_ms: None, mode, proxy_port, active_profile_id, warning };
+        let st = ipc::Status {
+            state,
+            detail,
+            delay_ms: None,
+            mode,
+            proxy_port,
+            active_profile_id,
+            warning,
+            tcp_only,
+            engine,
+        };
         *self.status.lock().unwrap() = st.clone();
         self.push("state", serde_json::to_value(st).unwrap());
     }
@@ -328,9 +349,24 @@ const NO_V6: &str = "IPv6 unavailable on the tunnel adapter (another VPN client 
 
 const KS_BLOCKING: &str = "kill switch is on: traffic stays blocked until you disconnect";
 
-fn ks_allow(sh: &Shared, luid: Option<u64>, allow_lan: bool) -> Allow {
+fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathBuf>) {
+    match target {
+        Target::Single(p) => {
+            let bins = match p.engine() {
+                EngineKind::Sidecar(kind) => crate::sidecar::sidecar_binary_paths(kind, p, &sh.engine_dir),
+                _ => Vec::new(),
+            };
+            (!p.supports_udp(), Some(p.engine_name().to_string()), bins)
+        }
+        Target::Group(_) => (false, Some("sing-box".to_string()), Vec::new()),
+    }
+}
+
+fn ks_allow(sh: &Shared, extra_bins: &[PathBuf], luid: Option<u64>, allow_lan: bool) -> Allow {
+    let mut app_paths = vec![sh.engine_dir.join("sing-box.exe")];
+    app_paths.extend_from_slice(extra_bins);
     Allow {
-        app_paths: vec![sh.engine_dir.join("sing-box.exe")],
+        app_paths,
         tunnel_luids: luid.into_iter().collect(),
         allow_lan,
     }
@@ -338,7 +374,7 @@ fn ks_allow(sh: &Shared, luid: Option<u64>, allow_lan: bool) -> Allow {
 
 /// Opens the kill switch for the running TUN engine: waits (up to 5 s) for the adapter to appear,
 /// then allows its LUID. On failure the engine-only rules stay, i.e. traffic remains blocked.
-fn ks_enable_tun(sh: &Shared, name: &str, allow_lan: bool) -> Result<(), String> {
+fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: bool) -> Result<(), String> {
     let mut luid = None;
     for _ in 0..20 {
         luid = netif::tun_luid_named(name);
@@ -354,7 +390,7 @@ fn ks_enable_tun(sh: &Shared, name: &str, allow_lan: bool) -> Result<(), String>
             return Err("tunnel adapter not found".to_string());
         }
     };
-    KillSwitch::enable(&ks_allow(sh, Some(luid), allow_lan)).map_err(|e| {
+    KillSwitch::enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)).map_err(|e| {
         log_error!("kill switch update failed: {e}");
         "kill switch update failed".to_string()
     })
@@ -381,8 +417,11 @@ fn monitor(sh: &Shared) {
                     inner.active_profile_id = None;
                     inner.connected_target = None;
                     inner.warning = None;
+                    inner.tcp_only = false;
+                    inner.engine = None;
+                    inner.sidecar_bins.clear();
                     (attempt_seen, reconnecting) = (0, false);
-                    Some((0u8, m, ks, false, None, None, None, None, String::new()))
+                    Some((0u8, m, ks, false, None, None, None, None, String::new(), false, None, Vec::new()))
                 }
                 EngineState::Restarting { attempt } if attempt != attempt_seen => {
                     (attempt_seen, reconnecting) = (attempt, true);
@@ -396,6 +435,9 @@ fn monitor(sh: &Shared) {
                         inner.active_profile_id.clone(),
                         inner.warning.clone(),
                         String::new(),
+                        inner.tcp_only,
+                        inner.engine.clone(),
+                        Vec::new(),
                     ))
                 }
                 EngineState::Running if reconnecting => {
@@ -410,12 +452,25 @@ fn monitor(sh: &Shared) {
                     let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
                     let warn = if !tun_ipv6 { Some(NO_V6.to_string()) } else { inner.warning.clone() };
                     inner.warning = warn.clone();
-                    Some((2u8, String::new(), ks, allow_lan, mode, mixed_port, active_profile_id, warn, tun_name))
+                    Some((
+                        2u8,
+                        String::new(),
+                        ks,
+                        allow_lan,
+                        mode,
+                        mixed_port,
+                        active_profile_id,
+                        warn,
+                        tun_name,
+                        inner.tcp_only,
+                        inner.engine.clone(),
+                        inner.sidecar_bins.clone(),
+                    ))
                 }
                 _ => None,
             }
         };
-        let Some((kind, msg, ks, allow_lan, mode, mixed_port, active_profile_id, warn, tun_name)) = action else {
+        let Some((kind, msg, ks, allow_lan, mode, mixed_port, active_profile_id, warn, tun_name, tcp_only, engine, sidecar_bins)) = action else {
             continue;
         };
         match kind {
@@ -426,22 +481,22 @@ fn monitor(sh: &Shared) {
                     detail = format!("{detail} | {KS_BLOCKING}");
                 }
                 log_error!("engine failed: {msg}");
-                sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None);
+                sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None, false, None);
             }
             1 => {
                 log_warn!("engine restarting ({msg})");
-                sh.set_status_ex(ipc::State::Reconnecting, msg, mode, mixed_port, active_profile_id, warn);
+                sh.set_status_ex(ipc::State::Reconnecting, msg, mode, mixed_port, active_profile_id, warn, tcp_only, engine);
             }
             2 => {
                 let mut detail = warn.clone().unwrap_or_default();
                 if ks
                     && mode == Some(ipc::Mode::Tun)
-                    && let Err(e) = ks_enable_tun(sh, &tun_name, allow_lan)
+                    && let Err(e) = ks_enable_tun(sh, &tun_name, &sidecar_bins, allow_lan)
                 {
                     detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
                 }
                 log_info!("engine running again after a restart");
-                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn);
+                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn, tcp_only, engine);
             }
             _ => {}
         }
@@ -1188,6 +1243,9 @@ fn trigger_restart_in_place(
     inner.mode = None;
     inner.mixed_port = None;
     inner.warning = None;
+    inner.tcp_only = false;
+    inner.engine = None;
+    inner.sidecar_bins.clear();
     inner.active_profile_id = Some(p.profile_id.clone());
     inner.connected_target = Some(p.clone());
 
@@ -1219,6 +1277,9 @@ fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
         inner.mode = None;
         inner.mixed_port = None;
         inner.warning = None;
+        inner.tcp_only = false;
+        inner.engine = None;
+        inner.sidecar_bins.clear();
         inner.active_profile_id = Some(p.profile_id.clone());
         inner.connected_target = Some(p.clone());
         (target, split, settings, my_gen, my_cancel, old_sup)
@@ -1246,19 +1307,23 @@ fn start_engine_lifecycle(
         return Err("connection cancelled".into());
     }
 
+    let (tcp_only, engine, sidecar_bins) = target_meta(sh, &target);
     let ks = settings.kill_switch;
     if ks && enable_ks_before {
-        // Up BEFORE the engine starts, allowing only the engine exe; fail closed if it cannot be raised.
-        if let Err(e) = KillSwitch::enable(&ks_allow(sh, None, settings.allow_lan)) {
+        // Up BEFORE the engine starts, allowing only the engine (and sidecar) exes; fail closed if it cannot be raised.
+        if let Err(e) = KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
             log_error!("kill switch enable failed: {e}");
             let detail = "kill switch could not be enabled; not connecting".to_string();
             let mut inner = sh.inner.lock().unwrap();
             if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
                 inner.active_profile_id = None;
                 inner.connected_target = None;
+                inner.tcp_only = false;
+                inner.engine = None;
+                inner.sidecar_bins.clear();
             }
             drop(inner);
-            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None);
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None);
             return Err(detail);
         }
     }
@@ -1270,6 +1335,8 @@ fn start_engine_lifecycle(
         None,
         Some(p.profile_id.clone()),
         None,
+        tcp_only,
+        engine.clone(),
     );
     let t = Instant::now();
     log_info!(
@@ -1348,12 +1415,15 @@ fn start_engine_lifecycle(
                 inner.active_profile_id = Some(p.profile_id.clone());
                 inner.connected_target = Some(p.clone());
                 inner.warning = warning.clone();
+                inner.tcp_only = tcp_only;
+                inner.engine = engine.clone();
+                inner.sidecar_bins = sidecar_bins.clone();
                 let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
             }
 
             if ks
                 && p.mode == ipc::Mode::Tun
-                && let Err(e) = ks_enable_tun(sh, &tun_name, settings.allow_lan)
+                && let Err(e) = ks_enable_tun(sh, &tun_name, &sidecar_bins, settings.allow_lan)
             {
                 detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
             }
@@ -1364,6 +1434,8 @@ fn start_engine_lifecycle(
                 mixed_port,
                 Some(p.profile_id),
                 warning,
+                tcp_only,
+                engine,
             );
             Ok(())
         }
@@ -1380,6 +1452,9 @@ fn start_engine_lifecycle(
                     inner.mode = None;
                     inner.mixed_port = None;
                     inner.warning = None;
+                    inner.tcp_only = false;
+                    inner.engine = None;
+                    inner.sidecar_bins.clear();
                 }
             }
             log_error!("connect failed after {:?}: {e}", t.elapsed());
@@ -1388,7 +1463,7 @@ fn start_engine_lifecycle(
                 // Fail-closed: the engine-only kill switch stays up until `disconnect`.
                 detail = format!("{detail} | {KS_BLOCKING}");
             }
-            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None);
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None);
             Err(detail)
         }
     }
@@ -1407,6 +1482,9 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
         inner.active_profile_id = None;
         inner.connected_target = None;
         inner.warning = None;
+        inner.tcp_only = false;
+        inner.engine = None;
+        inner.sidecar_bins.clear();
         inner.sup.take()
     };
     drop(old_sup);
@@ -1415,7 +1493,7 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
     if ks && let Err(e) = KillSwitch::disable() {
         log_error!("kill switch disable failed: {e}");
     }
-    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, None);
+    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, None, false, None);
     Ok(Value::Null)
 }
 
@@ -1442,7 +1520,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         return Err("proxy port must be between 1024 and 65535 (or empty for automatic)".into());
     }
 
-    let (connected, tun, tun_name, need_enable, restarted) = {
+    let (connected, tun, tun_name, sidecar_bins, need_enable, restarted) = {
         let mut inner = sh.inner.lock().unwrap();
         let prev = inner.store.settings().clone();
         let next = store::Settings {
@@ -1474,6 +1552,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         let connected = inner.sup.is_some();
         let tun = inner.mode == Some(ipc::Mode::Tun);
         let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
+        let sidecar_bins = inner.sidecar_bins.clone();
         let need_enable = connected && next.kill_switch && (!prev.kill_switch || prev.allow_lan != next.allow_lan);
         let engine_changed = prev.remote_dns != next.remote_dns
             || prev.local_dns != next.local_dns
@@ -1489,7 +1568,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         } else {
             None
         };
-        (connected, tun, tun_name, need_enable, restarted)
+        (connected, tun, tun_name, sidecar_bins, need_enable, restarted)
     };
 
     if let Some(applied) = restarted {
@@ -1500,9 +1579,10 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
     }
     if need_enable {
         let r = if tun {
-            ks_enable_tun(sh, &tun_name, p.allow_lan)
+            ks_enable_tun(sh, &tun_name, &sidecar_bins, p.allow_lan)
         } else {
-            KillSwitch::enable(&ks_allow(sh, None, p.allow_lan)).map_err(|_| "kill switch enable failed".to_string())
+            KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
+                .map_err(|_| "kill switch enable failed".to_string())
         };
         r.map_err(|e| format!("{e}; setting saved"))?;
     }

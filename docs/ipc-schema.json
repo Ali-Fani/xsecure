@@ -134,6 +134,12 @@
         "detail": {
           "type": "string"
         },
+        "engine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "mode": {
           "anyOf": [
             {
@@ -155,6 +161,10 @@
         },
         "state": {
           "$ref": "#/$defs/State"
+        },
+        "tcp_only": {
+          "default": false,
+          "type": "boolean"
         },
         "warning": {
           "type": [
@@ -501,6 +511,12 @@
           "ProfileSummary": {
             "description": "What any interactive user may see about a profile. Never credentials, keys or uuids.",
             "properties": {
+              "engine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "group": {
                 "type": [
                   "string",
@@ -524,6 +540,10 @@
               },
               "server": {
                 "type": "string"
+              },
+              "tcp_only": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -1277,6 +1297,12 @@
           "detail": {
             "type": "string"
           },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mode": {
             "anyOf": [
               {
@@ -1298,6 +1324,10 @@
           },
           "state": {
             "$ref": "#/$defs/State"
+          },
+          "tcp_only": {
+            "default": false,
+            "type": "boolean"
           },
           "warning": {
             "type": [

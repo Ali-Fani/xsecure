@@ -18,7 +18,7 @@ fn vless_reality() {
         "vless://{UUID}@example.com:443?type=tcp&security=reality&sni=www.apple.com&fp=chrome&pbk=PUB&sid=ab12&flow=xtls-rprx-vision#My%20Node"
     ));
     assert_eq!((p.name.as_str(), p.server.as_str(), p.port), ("My Node", "example.com", 443));
-    let Protocol::Vless { uuid, flow, security, transport, mux } = p.protocol else { panic!() };
+    let Protocol::Vless { uuid, flow, security, transport, mux, .. } = p.protocol else { panic!() };
     assert!(!mux);
     assert_eq!(uuid, UUID);
     assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
@@ -248,6 +248,7 @@ fn quic_mux_and_new_protocols() {
             security: Security::Tls { sni: Some("h.example".into()), alpn: vec![], fingerprint: None, insecure: false },
             transport: Transport::Quic,
             mux: true,
+            fragment: None,
         }
     );
 
@@ -356,6 +357,9 @@ fn to_link_round_trips_all_protocols() {
         "naive+quic://u:p@l.example:443?sni=l.example&insecure=1#NQ".into(),
         "socks5://u:p@m.example:1080#SK".into(),
         "https://u:p@n.example:8443?sni=n.example&allowInsecure=1#HP".into(),
+        "tor://direct#TorDirect".into(),
+        "tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20FINGERPRINT%20cert%3Dabc%20iat-mode%3D0#TorBridge".into(),
+        "psiphon://DE?sponsor=1234567890abcdef&propagation=fedcba0987654321#PsiphonDE".into(),
     ];
     for s in samples {
         let p1 = ok(&s);
@@ -400,5 +404,91 @@ fn deterministic_fuzz_never_panics() {
         let _ = parse_link(&s);
         let _ = parse_many(&s);
         let _ = parse_wireguard_conf(&s, "fuzz");
+    }
+}
+
+#[test]
+fn fragment_parse_and_export() {
+    use xsecure_core::{EngineKind, SidecarKind, TlsFragment};
+
+    let vl = ok(&format!("vless://{UUID}@a.example:443?security=tls&fragment=tlshello,100-200,10-20#F"));
+    assert_eq!(vl.engine(), EngineKind::Sidecar(SidecarKind::Xray));
+    let Protocol::Vless { fragment, .. } = &vl.protocol else { panic!() };
+    assert_eq!(
+        fragment.as_ref(),
+        Some(&TlsFragment { packets: "tlshello".into(), length: "100-200".into(), interval: "10-20".into() })
+    );
+    assert_eq!(ok(&to_link(&vl)), vl);
+
+    let vm = ok(&vmess_link(
+        r#"{"v":"2","ps":"VF","add":"1.2.3.4","port":443,"id":"abc","net":"ws","tls":"tls","fragment":"1-3,10-20,5-10"}"#,
+    ));
+    assert_eq!(vm.engine(), EngineKind::Sidecar(SidecarKind::Xray));
+    assert_eq!(ok(&to_link(&vm)), vm);
+
+    let tr = ok("trojan://pw@t.example:443?fragment=tlshello,50-100,10-30#TF");
+    assert_eq!(tr.engine(), EngineKind::Sidecar(SidecarKind::Xray));
+    assert_eq!(ok(&to_link(&tr)), tr);
+
+    for bad in [
+        format!("vless://{UUID}@a.example:443?fragment=onlyone"),
+        format!("vless://{UUID}@a.example:443?fragment=a,b"),
+        format!("vless://{UUID}@a.example:443?fragment=a,b,c,d"),
+        format!("vless://{UUID}@a.example:443?fragment=a,,c"),
+    ] {
+        assert!(parse_link(&bad).is_err(), "should fail: {bad}");
+    }
+}
+
+#[test]
+fn tor_and_psiphon_links_and_injection_guards() {
+    use xsecure_core::{EngineKind, SidecarKind};
+
+    let t_dir = ok("tor://direct#MyTor");
+    assert_eq!(t_dir.engine(), EngineKind::Sidecar(SidecarKind::Tor));
+    assert!(!t_dir.supports_udp());
+    assert_eq!(t_dir.protocol, Protocol::Tor { bridges: vec![], transport: None });
+
+    let raw = ok("Bridge obfs4 192.0.2.1:443 ABCDEF cert=xyz iat-mode=0");
+    assert_eq!(
+        raw.protocol,
+        Protocol::Tor {
+            bridges: vec!["obfs4 192.0.2.1:443 ABCDEF cert=xyz iat-mode=0".into()],
+            transport: Some("obfs4".into()),
+        }
+    );
+
+    let multi = "obfs4 192.0.2.1:443 A cert=1\nsnowflake 192.0.2.2:443 B\n";
+    let (ok_m, bad_m) = parse_many(multi);
+    assert!(bad_m.is_empty());
+    assert_eq!(ok_m.len(), 1);
+    let Protocol::Tor { bridges, .. } = &ok_m[0].protocol else { panic!() };
+    assert_eq!(bridges.len(), 2);
+
+    // Injection guards
+    for bad in [
+        "tor://bridges?bridge=obfs4%201.2.3.4%3A443%0AControlPort%209051",
+        "tor://bridges?bridge=obfs4%201.2.3.4%3A443%22",
+        "tor://direct?bridge=obfs4%201.2.3.4%3A443",
+        "tor://bridges",
+        "tor://bogus",
+        "Bridge obfs4 1.2.3.4:443 \"quoted\"",
+    ] {
+        assert!(parse_link(bad).is_err(), "should fail: {bad:?}");
+    }
+
+    let ps = ok("psiphon://auto#Auto");
+    assert_eq!(ps.engine(), EngineKind::Sidecar(SidecarKind::Psiphon));
+    assert!(!ps.supports_udp());
+    assert_eq!(ps.protocol, Protocol::Psiphon { region: None, sponsor_id: None, propagation_channel_id: None });
+
+    let ps_de = ok("psiphon://?region=DE&sponsor=abcd");
+    assert_eq!(
+        ps_de.protocol,
+        Protocol::Psiphon { region: Some("DE".into()), sponsor_id: Some("abcd".into()), propagation_channel_id: None }
+    );
+
+    for bad in ["psiphon://de", "psiphon://USA", "psiphon://?region=12", "psiphon://auto?sponsor=bad%0A"] {
+        assert!(parse_link(bad).is_err(), "should fail: {bad:?}");
     }
 }

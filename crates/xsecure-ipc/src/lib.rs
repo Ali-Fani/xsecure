@@ -66,6 +66,10 @@ pub struct ProfileSummary {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default)]
+    pub tcp_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 impl ProfileSummary {
@@ -81,6 +85,8 @@ impl ProfileSummary {
             port: p.port,
             protocol: p.protocol_name().into(),
             group,
+            tcp_only: !p.supports_udp(),
+            engine: Some(p.engine_name().to_string()),
         }
     }
 }
@@ -220,6 +226,10 @@ pub struct Status {
     pub active_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    #[serde(default)]
+    pub tcp_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// Subscription as shown to clients. The URL is a credential: only its host is ever returned.
@@ -443,6 +453,22 @@ mod tests {
         let json = serde_json::to_string(&ProfileSummary::new("id1", &p)).unwrap();
         assert!(!json.contains("hunter2-SECRET"), "{json}");
         assert!(json.contains(r#""protocol":"trojan""#));
+        assert!(json.contains(r#""tcp_only":false"#));
+        assert!(json.contains(r#""engine":"sing-box""#));
+
+        let tor = xsecure_core::parse_link("tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20SECRET-BRIDGE#tor").unwrap();
+        let tor_summary = ProfileSummary::new("id2", &tor);
+        assert!(tor_summary.tcp_only);
+        assert_eq!(tor_summary.engine.as_deref(), Some("tor"));
+        let tor_json = serde_json::to_string(&tor_summary).unwrap();
+        assert!(!tor_json.contains("SECRET-BRIDGE"), "{tor_json}");
+
+        let ps = xsecure_core::parse_link("psiphon://US?sponsor=SPONSOR-SECRET#psi").unwrap();
+        let ps_summary = ProfileSummary::new("id3", &ps);
+        assert!(ps_summary.tcp_only);
+        assert_eq!(ps_summary.engine.as_deref(), Some("psiphon"));
+        let ps_json = serde_json::to_string(&ps_summary).unwrap();
+        assert!(!ps_json.contains("SPONSOR-SECRET"), "{ps_json}");
     }
 
     #[test]

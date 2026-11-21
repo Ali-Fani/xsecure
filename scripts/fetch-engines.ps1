@@ -6,7 +6,8 @@ param(
     [switch]$Force,
     [string]$ManifestPath = '',
     [string]$OutDir = '',
-    [string]$TempRoot = ''
+    [string]$TempRoot = '',
+    [string[]]$Engine = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,16 +50,50 @@ try {
     $engines = Read-Engines $tomlPath
     New-Item -ItemType Directory -Force -Path $binDir, $tmpRoot | Out-Null
 
+    $selected = @()
+    foreach ($item in $Engine) {
+        foreach ($part in ($item -split ',')) {
+            $t = $part.Trim()
+            if ($t -ne '') { $selected += $t }
+        }
+    }
+    foreach ($req in $selected) {
+        if (-not $engines.Contains($req)) {
+            Fail "unknown engine '$req' (available: $($engines.Keys -join ', '))"
+        }
+    }
+
     foreach ($name in $engines.Keys) {
+        if ($selected.Count -gt 0 -and ($selected -notcontains $name)) { continue }
+
         $e = $engines[$name]
         foreach ($k in 'version', 'asset', 'sha256', 'url') {
             if (-not $e.ContainsKey($k)) { Fail "${name}: missing '$k' in versions.toml" }
         }
-        $pinned  = $e.sha256.ToLowerInvariant()
-        $exe     = Join-Path $binDir "$name.exe"
-        $sidecar = Join-Path $binDir "$name.sha256"
+        $pinned         = $e.sha256.ToLowerInvariant()
+        $primaryExeName = if ($e.ContainsKey('exe_name') -and $e.exe_name.Trim() -ne '') { $e.exe_name.Trim() } else { "$name.exe" }
+        $exe            = Join-Path $binDir $primaryExeName
+        $sidecar        = Join-Path $binDir "$name.sha256"
 
-        if (-not $Force -and (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $sidecar)) {
+        $extraExes = @()
+        if ($e.ContainsKey('extra_exes') -and $e.extra_exes.Trim() -ne '') {
+            foreach ($part in ($e.extra_exes -split ',')) {
+                $t = $part.Trim()
+                if ($t -ne '') { $extraExes += $t }
+            }
+        }
+
+        $allPresent = (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $sidecar)
+        if ($allPresent) {
+            foreach ($extra in $extraExes) {
+                if (-not (Test-Path -LiteralPath (Join-Path $binDir $extra))) {
+                    $allPresent = $false
+                    break
+                }
+            }
+        }
+
+        if (-not $Force -and $allPresent) {
             $recorded = (Get-Content -LiteralPath $sidecar -Raw).Trim().ToLowerInvariant()
             if ($recorded -eq $pinned) {
                 Write-Host "$name $($e.version): skipped (already installed, sha256 matches pin)"
@@ -80,19 +115,73 @@ try {
         }
         Write-Host "$name $($e.version): verified sha256"
 
+        $extract = $null
         if ($e.asset.EndsWith('.zip', [StringComparison]::OrdinalIgnoreCase)) {
             $extract = Join-Path $work 'extracted'
             Expand-Archive -LiteralPath $download -DestinationPath $extract -Force
-            $found = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter "$name.exe")
-            if ($found.Count -ne 1) { Fail "${name}: expected exactly one $name.exe in archive, found $($found.Count)" }
+        } elseif ($e.asset.EndsWith('.tar.gz', [StringComparison]::OrdinalIgnoreCase) -or $e.asset.EndsWith('.tgz', [StringComparison]::OrdinalIgnoreCase)) {
+            $extract = Join-Path $work 'extracted'
+            New-Item -ItemType Directory -Force -Path $extract | Out-Null
+            & tar.exe -xzf $download -C $extract
+            if ($LASTEXITCODE -ne 0) {
+                Fail "${name}: tar.exe failed extracting $($e.asset) (exit code $LASTEXITCODE)"
+            }
+        }
+
+        if ($null -ne $extract) {
+            $found = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter $primaryExeName)
+            if ($found.Count -ne 1) { Fail "${name}: expected exactly one $primaryExeName in archive, found $($found.Count)" }
             $src = $found[0].FullName
         } else {
+            if ($extraExes.Count -gt 0) {
+                Fail "${name}: extra_exes requires an archive asset (.zip or .tar.gz)"
+            }
             $src = $download
         }
+
+        if ($e.ContainsKey('exe_sha256') -and $e.exe_sha256.Trim() -ne '') {
+            $pinnedExe = $e.exe_sha256.Trim().ToLowerInvariant()
+            $actualExe = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualExe -ne $pinnedExe) {
+                Fail "${name}: $primaryExeName SHA-256 mismatch (pinned $pinnedExe, got $actualExe). Nothing installed."
+            }
+            Write-Host "$name $($e.version): verified $primaryExeName sha256"
+        }
+
+        $extraSources = @()
+        foreach ($extra in $extraExes) {
+            $foundExtra = @(Get-ChildItem -LiteralPath $extract -Recurse -File -Filter $extra)
+            if ($foundExtra.Count -ne 1) { Fail "${name}: expected exactly one $extra in archive, found $($foundExtra.Count)" }
+            $extraSrc = $foundExtra[0].FullName
+            $stem = [System.IO.Path]::GetFileNameWithoutExtension($extra)
+            $pinKey = "${stem}_sha256"
+            $pinnedExtra = $null
+            if ($e.ContainsKey($pinKey) -and $e[$pinKey].Trim() -ne '') {
+                $pinnedExtra = $e[$pinKey].Trim().ToLowerInvariant()
+                $actualExtra = (Get-FileHash -LiteralPath $extraSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualExtra -ne $pinnedExtra) {
+                    Fail "${name}: $extra SHA-256 mismatch (pinned $pinnedExtra, got $actualExtra). Nothing installed."
+                }
+                Write-Host "$name $($e.version): verified $extra sha256"
+            }
+            $extraSources += [pscustomobject]@{
+                Name   = $extra
+                Stem   = $stem
+                Src    = $extraSrc
+                Sha256 = $pinnedExtra
+            }
+        }
+
         Copy-Item -LiteralPath $src -Destination $exe -Force
         Set-Content -LiteralPath $sidecar -Value $pinned -Encoding ASCII
+        foreach ($item in $extraSources) {
+            Copy-Item -LiteralPath $item.Src -Destination (Join-Path $binDir $item.Name) -Force
+            if ($null -ne $item.Sha256) {
+                Set-Content -LiteralPath (Join-Path $binDir "$($item.Stem).sha256") -Value $item.Sha256 -Encoding ASCII
+            }
+        }
         Remove-Item -LiteralPath $work -Recurse -Force
-        Write-Host "$name $($e.version): installed to engines\bin\$name.exe"
+        Write-Host "$name $($e.version): installed to $binDir\$primaryExeName"
     }
 } catch {
     Write-Host "error: $($_.Exception.Message)" -ForegroundColor Red

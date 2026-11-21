@@ -24,6 +24,7 @@
                   Click="OnImport" />
           <Button x:Name="PasteButton" Content="Paste clipboard" Click="OnPasteClipboard" />
           <Button x:Name="ImportFileButton" Content="Import .conf…" Click="OnImportFile" />
+          <Button x:Name="AddTorPsiphonButton" Content="Add Tor / Psiphon…" Click="OnAddTorPsiphon" />
           <Button x:Name="ClearButton" Content="Clear" Click="OnClear" />
         </StackPanel>
         <InfoBar x:Name="ImportBar" IsOpen="False" IsClosable="True" />
@@ -88,8 +89,22 @@
               <TextBlock Grid.Column="1" Text="{x:Bind GroupLabel}" VerticalAlignment="Center"
                          Style="{ThemeResource CaptionTextBlockStyle}"
                          Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-              <TextBlock Grid.Column="2" Text="{x:Bind Protocol}" VerticalAlignment="Center" MinWidth="80"
-                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Text="{x:Bind Protocol}" VerticalAlignment="Center" MinWidth="68"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Border Visibility="{x:Bind EngineBadgeVisibility}"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                        CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
+                  <TextBlock Text="{x:Bind EngineBadge}" Style="{ThemeResource CaptionTextBlockStyle}"
+                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </Border>
+                <Border Visibility="{x:Bind TcpOnlyVisibility}"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                        CornerRadius="4" Padding="6,2" VerticalAlignment="Center">
+                  <TextBlock Text="{x:Bind TcpOnlyLabel}" Style="{ThemeResource CaptionTextBlockStyle}"
+                             Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                </Border>
+              </StackPanel>
               <TextBlock Grid.Column="3" Text="{x:Bind PingText, Mode=OneWay}" VerticalAlignment="Center"
                          MinWidth="64" TextAlignment="Right" />
               <Button Grid.Column="4" Content="Copy link" Click="OnCopyLink" />

@@ -13,9 +13,10 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use crate::profile::{Profile, Protocol, Security, Transport};
+use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
 
 mod export;
+mod tor;
 mod vmess;
 mod wireguard;
 
@@ -105,11 +106,14 @@ fn require(v: String, what: &'static str) -> Res<String> {
     if v.is_empty() { Err(LinkError::Missing(what)) } else { Ok(v) }
 }
 
-/// Parse one share link.
+/// Parse one share link (or a single Tor bridge line).
 pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
     let s = s.trim();
     if s.is_empty() {
         return Err(LinkError::Empty);
+    }
+    if !s.contains("://") && tor::is_raw_bridge_line(s) {
+        return tor::parse_raw_bridge_line(s);
     }
     let (scheme, rest) = s.split_once("://").ok_or_else(|| LinkError::UnknownScheme(s.chars().take(16).collect()))?;
     match scheme.to_ascii_lowercase().as_str() {
@@ -129,11 +133,14 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
         "socks" | "socks5" => socks(s),
         "http" => http_proxy(s, false),
         "https" => http_proxy(s, true),
+        "tor" => tor::parse_tor_url(s),
+        "psiphon" => psiphon(s),
         other => Err(LinkError::UnknownScheme(other.chars().take(16).collect())),
     }
 }
 
-/// Parse newline-separated links, a base64 subscription body of them, or a WireGuard `.conf`.
+/// Parse newline-separated links, a base64 subscription body of them, a WireGuard `.conf`,
+/// or multi-line Tor bridge lines.
 pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
     let trimmed = text.trim();
     if !trimmed.contains("://") {
@@ -146,18 +153,29 @@ pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
         }
     }
     let mut body = text.to_string();
-    if !text.contains("://") {
+    if !text.contains("://") && !text.lines().any(tor::is_raw_bridge_line) {
         let squashed: String = text.split_whitespace().collect();
         if let Ok(decoded) = b64_decode(&squashed) {
             body = decoded;
         }
     }
     let (mut ok, mut bad) = (Vec::new(), Vec::new());
+    let mut raw_bridges: Vec<String> = Vec::new();
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !line.contains("://") && tor::is_raw_bridge_line(line) {
+            match tor::normalize_bridge_line(line) {
+                Ok(b) => raw_bridges.push(b),
+                Err(e) => bad.push(e),
+            }
+            continue;
+        }
         match parse_link(line) {
             Ok(p) => ok.push(p),
             Err(e) => bad.push(e),
         }
+    }
+    if !raw_bridges.is_empty() {
+        ok.push(tor::combine_bridge_lines(&raw_bridges));
     }
     (ok, bad)
 }
@@ -254,19 +272,51 @@ fn query_security(p: &Parts, default: &str) -> Res<Security> {
     }
 }
 
+pub(super) fn parse_fragment(raw: Option<&str>) -> Res<Option<TlsFragment>> {
+    let Some(raw_untrimmed) = raw else {
+        return Ok(None);
+    };
+    if raw_untrimmed.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'')) {
+        return Err(LinkError::BadValue("fragment"));
+    }
+    let raw = raw_untrimmed.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.trim().is_empty()) {
+        return Err(LinkError::BadValue("fragment"));
+    }
+    Ok(Some(TlsFragment {
+        packets: parts[0].trim().to_string(),
+        length: parts[1].trim().to_string(),
+        interval: parts[2].trim().to_string(),
+    }))
+}
+
 fn vless(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let uuid = require(p.user.clone(), "uuid")?;
-    let (flow, security, transport, mux) =
-        (p.qs("flow"), query_security(&p, "none")?, query_transport(&p)?, truthy(p.q("mux")));
-    Ok(p.profile(Protocol::Vless { uuid, flow, security, transport, mux }))
+    let (flow, security, transport, mux, fragment) = (
+        p.qs("flow"),
+        query_security(&p, "none")?,
+        query_transport(&p)?,
+        truthy(p.q("mux")),
+        parse_fragment(p.q("fragment"))?,
+    );
+    Ok(p.profile(Protocol::Vless { uuid, flow, security, transport, mux, fragment }))
 }
 
 fn trojan(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let password = require(p.user.clone(), "password")?;
-    let (security, transport, mux) = (query_security(&p, "tls")?, query_transport(&p)?, truthy(p.q("mux")));
-    Ok(p.profile(Protocol::Trojan { password, security, transport, mux }))
+    let (security, transport, mux, fragment) = (
+        query_security(&p, "tls")?,
+        query_transport(&p)?,
+        truthy(p.q("mux")),
+        parse_fragment(p.q("fragment"))?,
+    );
+    Ok(p.profile(Protocol::Trojan { password, security, transport, mux, fragment }))
 }
 
 fn hysteria2(s: &str) -> Res<Profile> {
@@ -402,6 +452,69 @@ fn http_proxy(s: &str, https: bool) -> Res<Profile> {
     let password = non_empty(p.pass.clone());
     let tls = query_security(&p, if https { "tls" } else { "none" })?;
     Ok(p.profile(Protocol::Http { username, password, tls }))
+}
+
+fn validate_clean_field(s: &str, what: &'static str) -> Res<String> {
+    if s.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'')) {
+        return Err(LinkError::BadValue(what));
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(LinkError::BadValue(what));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_psiphon_region(raw: &str) -> Res<Option<String>> {
+    let r = raw.trim();
+    if r.is_empty() || r.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if r.len() == 2 && r.bytes().all(|b| b.is_ascii_uppercase()) {
+        Ok(Some(r.to_string()))
+    } else {
+        Err(LinkError::BadValue("psiphon region"))
+    }
+}
+
+fn psiphon(s: &str) -> Res<Profile> {
+    let url = Url::parse(s).map_err(|e| LinkError::BadUrl(e.to_string()))?;
+    let q: HashMap<String, String> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+
+    let host_region = match url.host_str() {
+        None | Some("") | Some("auto") | Some("psiphon.local") => None,
+        Some(h) => parse_psiphon_region(h)?,
+    };
+    let region = match q.get("region").map(String::as_str) {
+        Some(r) => parse_psiphon_region(r)?,
+        None => host_region,
+    };
+
+    let sponsor_id = match q.get("sponsor").or_else(|| q.get("sponsor_id")).map(String::as_str).filter(|v| !v.is_empty()) {
+        Some(v) => Some(validate_clean_field(v, "psiphon sponsor")?),
+        None => None,
+    };
+    let propagation_channel_id = match q
+        .get("propagation")
+        .or_else(|| q.get("propagation_channel_id"))
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        Some(v) => Some(validate_clean_field(v, "psiphon propagation")?),
+        None => None,
+    };
+
+    let name = non_empty(url.fragment().map(pct)).unwrap_or_else(|| match &region {
+        Some(r) => format!("Psiphon ({r})"),
+        None => "Psiphon".to_string(),
+    });
+
+    Ok(Profile {
+        name,
+        server: "psiphon.local".to_string(),
+        port: 1080,
+        protocol: Protocol::Psiphon { region, sponsor_id, propagation_channel_id },
+    })
 }
 
 /// `[v6]:port` or `host:port`.

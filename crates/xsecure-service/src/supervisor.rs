@@ -4,10 +4,9 @@
 //! No user/profile string ever reaches a command line or a file path.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -26,14 +24,14 @@ use xsecure_core::singbox::{
     BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_group_config, build_urltest_config,
     build_user_rule_sets,
 };
-use xsecure_core::{Profile, SplitMode, SplitTunnel};
+use xsecure_core::{EngineKind, Profile, SplitMode, SplitTunnel};
 
 use crate::netif;
+use crate::sidecar::{RunningSidecar, open_verified_exe_with};
 use crate::{log_info, log_warn};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
-const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 // std's Command cannot resume a thread (it drops the thread handle); NtResumeProcess resumes
 // every suspended thread of the process, i.e. the initial one. Stable since Windows XP.
@@ -98,7 +96,7 @@ pub struct StartOptions {
     pub prefer_ipv4_tun: bool,
 }
 
-struct Job(HANDLE);
+pub(crate) struct Job(HANDLE);
 // SAFETY: a job handle is just a kernel object reference, usable from any thread.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
@@ -109,7 +107,7 @@ impl Drop for Job {
     }
 }
 
-fn new_job() -> Result<Job, String> {
+pub(crate) fn new_job() -> Result<Job, String> {
     // SAFETY: plain Win32 calls with valid, initialised arguments.
     unsafe {
         let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -142,6 +140,7 @@ struct StateCell {
 
 pub struct Supervisor {
     child: Shared<Child>,
+    sidecar: Option<Arc<RunningSidecar>>,
     cell: Arc<StateCell>,
     pid: Arc<AtomicU32>,
     clash: Clash,
@@ -173,39 +172,18 @@ fn backoff(attempt: u32) -> Duration {
 
 /// Open `exe` with read-only sharing (denying write/delete) and verify its SHA-256 without TOCTOU.
 fn open_verified_exe(exe: &Path, want: &str) -> Result<File, String> {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(exe)
-        .map_err(|e| format!("read sing-box.exe: {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| format!("read sing-box.exe: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    if hex(&hasher.finalize()) != want {
-        return Err("sing-box.exe does not match the pinned SHA-256; refusing to start".into());
-    }
-    Ok(f)
+    open_verified_exe_with(exe, want, "sing-box.exe")
 }
 
-/// Spawns sing-box suspended, puts it in the job, resumes it and starts the log pumps.
-fn spawn_engine(exe: &Path, run_dir: &Path, job: &Job, lines: &Shared<VecDeque<String>>) -> Result<Child, String> {
-    let mut child = Command::new(exe)
-        .args(["run", "-c"])
-        .arg(run_dir.join("config.json"))
-        .arg("-D")
-        .arg(run_dir)
+/// Spawns `cmd` suspended, assigns it to `job`, and resumes its main thread.
+pub(crate) fn spawn_in_job(cmd: &mut Command, job: &Job, label: &str) -> Result<Child, String> {
+    let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("spawn sing-box: {e}"))?;
+        .map_err(|e| format!("spawn {label}: {e}"))?;
     // The child is born suspended, so it runs no code until it is in the kill-on-close job:
     // a service crash can never orphan a running engine.
     let raw = child.as_raw_handle() as HANDLE;
@@ -225,17 +203,25 @@ fn spawn_engine(exe: &Path, run_dir: &Path, job: &Job, lines: &Shared<VecDeque<S
         let _ = child.wait();
         return Err(e);
     }
+    Ok(child)
+}
+
+/// Spawns sing-box suspended, puts it in the job, resumes it and starts the log pumps.
+fn spawn_engine(exe: &Path, run_dir: &Path, job: &Job, lines: &Shared<VecDeque<String>>) -> Result<Child, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["run", "-c"]).arg(run_dir.join("config.json")).arg("-D").arg(run_dir);
+    let mut child = spawn_in_job(&mut cmd, job, "sing-box")?;
     pump(child.stdout.take().unwrap(), lines.clone());
     pump(child.stderr.take().unwrap(), lines.clone());
     Ok(child)
 }
 
-fn free_port() -> Result<u16, String> {
+pub(crate) fn free_port() -> Result<u16, String> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Ok(l.local_addr().map_err(|e| e.to_string())?.port())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -243,7 +229,7 @@ fn lines_text(lines: &Shared<VecDeque<String>>) -> String {
     lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -476,14 +462,33 @@ impl Supervisor {
         write_json_atomic(&user_direct, &direct_rs)?;
         write_json_atomic(&user_proxy, &proxy_rs)?;
 
+        let job = Arc::new(new_job()?);
+        let sidecar = match target {
+            Target::Single(p) => match p.engine() {
+                EngineKind::Sidecar(kind) => Some(Arc::new(RunningSidecar::start(
+                    p,
+                    kind,
+                    engine_dir,
+                    run_dir,
+                    &job,
+                    &start_opts.cancel,
+                )?)),
+                EngineKind::SingBox => None,
+                EngineKind::KernelTunnel => {
+                    return Err(format!("{} requires kernel tunnel support (not yet implemented)", p.protocol_name()));
+                }
+            },
+            Target::Group(_) => None,
+        };
+
         let opts = BuildOptions {
             mode: start_opts.mode,
             clash_api_port: clash_port,
             clash_api_secret: secret.clone(),
             mixed_port,
             log_path: run_dir.join("sing-box.log").to_string_lossy().into_owned(),
-            sidecar: None,
-            sidecar_binaries: Vec::new(),
+            sidecar: sidecar.as_ref().map(|s| s.endpoint()),
+            sidecar_binaries: sidecar.as_ref().map_or_else(Vec::new, |s| s.binary_paths_strings()),
             remote_dns: start_opts.remote_dns.clone(),
             local_dns: start_opts.local_dns.clone(),
             rule_set_base_url: start_opts.rule_set_urls.clone(),
@@ -495,7 +500,6 @@ impl Supervisor {
                 user_proxy.to_string_lossy().into_owned(),
             )),
         };
-        // shortcut: Sidecar-kind protocols (OpenVPN/IKEv2) land with ADR 0006 drivers.
         let cfg = match target {
             Target::Single(p) => build_config(p, split, &opts),
             Target::Group(ps) => {
@@ -509,7 +513,6 @@ impl Supervisor {
             .map_err(|e| format!("write config: {e}"))?;
 
         let _ = std::fs::remove_file(run_dir.join("sing-box.log")); // so a failure shows only this attempt
-        let job = Arc::new(new_job()?);
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let child = spawn_engine(&exe, run_dir, &job, &lines)?;
         log_info!("sing-box spawned pid {} (+{:?})", child.id(), t0.elapsed());
@@ -518,6 +521,7 @@ impl Supervisor {
         let cell = Arc::new(StateCell { state: Mutex::new(EngineState::Starting), cv: Condvar::new() });
         let w = Watcher {
             child: child.clone(),
+            sidecar: sidecar.clone(),
             cell: cell.clone(),
             pid: pid.clone(),
             job: job.clone(),
@@ -532,6 +536,7 @@ impl Supervisor {
 
         let sup = Self {
             child,
+            sidecar,
             cell,
             pid,
             clash: Clash { port: clash_port, secret: secret.clone() },
@@ -722,12 +727,21 @@ impl Supervisor {
         self.cell.cv.notify_all();
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(ref sc) = self.sidecar {
+            sc.stop();
+        }
     }
+}
+
+enum ExitKind {
+    SingBox(String),
+    Sidecar(String),
 }
 
 /// Watches the engine and restarts it with backoff after an unexpected exit.
 struct Watcher {
     child: Shared<Child>,
+    sidecar: Option<Arc<RunningSidecar>>,
     cell: Arc<StateCell>,
     pid: Arc<AtomicU32>,
     job: Arc<Job>,
@@ -752,8 +766,8 @@ impl Watcher {
         *self.cell.state.lock().unwrap() == EngineState::Stopped
     }
 
-    /// Blocks until the current child exits; None when stop() was called.
-    fn wait_exit(&self) -> Option<String> {
+    /// Blocks until the current child (or attached sidecar) exits; None when stop() was called.
+    fn wait_exit(&self) -> Option<ExitKind> {
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let exited = self.child.lock().unwrap().try_wait();
@@ -762,7 +776,19 @@ impl Watcher {
             }
             if let Ok(Some(code)) = exited {
                 std::thread::sleep(Duration::from_millis(100)); // let pumps drain
-                return Some(format!("sing-box exited ({code}):\n{}", engine_output(&self.lines, &self.run_dir)));
+                return Some(ExitKind::SingBox(format!(
+                    "sing-box exited ({code}):\n{}",
+                    engine_output(&self.lines, &self.run_dir)
+                )));
+            }
+            if let Some(ref sc) = self.sidecar
+                && let Ok(Some(code)) = sc.try_wait()
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut child = self.child.lock().unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(ExitKind::Sidecar(format!("sidecar exited ({code}):\n{}", sc.output())));
             }
         }
     }
@@ -771,7 +797,14 @@ impl Watcher {
         let mut failures = 0u32;
         let mut healthy_since = Instant::now();
         loop {
-            let Some(msg) = self.wait_exit() else { return };
+            let msg = match self.wait_exit() {
+                None => return,
+                Some(ExitKind::Sidecar(msg)) => {
+                    self.set(EngineState::Failed(msg));
+                    return;
+                }
+                Some(ExitKind::SingBox(msg)) => msg,
+            };
             if *self.cell.state.lock().unwrap() != EngineState::Running {
                 // Died while starting (or a restart that never got healthy): no further restart.
                 self.set(EngineState::Failed(msg));

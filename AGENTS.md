@@ -6,7 +6,7 @@ Read this file and the scoped guide for your area ([crates/AGENTS.md](crates/AGE
 
 - **Product:** Windows-first proxy/VPN client with per-app, IP/CIDR, domain, and GeoIP/GeoSite split tunneling in `Off` / `Include` / `Exclude` modes.
 - **Architecture:** Split privilege model ([ADR 0003](docs/adr/0003-rust-core-privileged-service.md)) — unprivileged WinUI 3 app + CLI talk newline-delimited JSON over `\\.\pipe\xsecure` to a LocalSystem Rust service (`xsecure-service`) that supervises `sing-box.exe` ([ADR 0001](docs/adr/0001-sing-box-primary-engine.md)).
-- **Current milestone:** M1 & M1b complete (including URL latency test `profiles.urltest`, QR export, tray server switcher & icon, `fetch-engines` offline tests, service-wide live split-rule apply per [ADR 0005](docs/adr/0005-split-tunneling-model.md), `xsecure-native-host`, and the Chrome/Edge/Firefox MV3 extension per [ADR 0009](docs/adr/0009-browser-extension.md)). Next: **M2** (xray/tor/psiphon sidecars) -> **M3** (AWG/OpenConnect/OpenVPN/IKEv2 + signed split-tunnel drivers) -> `licenses/` + MSI installer.
+- **Current milestone:** M1, M1b, one-click SCM service lifecycle, and **M2** SOCKS sidecars complete (Xray `26.11.9` + `fragment` + `xhttp`, Tor `16.0.1` + `lyrebird` + bridge parser, Psiphon config/supervision ready for a pinned `psiphon-tunnel-core.exe`, TCP-only UDP blocking & UI/CLI badges, `ServiceControl` UAC actions & `--install/--start/--stop/--uninstall/--status`). Next: **M3** (AWG/OpenConnect/OpenVPN/IKEv2 + signed split-tunnel drivers) -> **M4** (`licenses/` + custom themed installer / WiX MSI + release packaging workflow per [ADR 0010](docs/adr/0010-installer-and-release-packaging.md)).
 
 ## Repository Map
 
@@ -19,9 +19,9 @@ Read this file and the scoped guide for your area ([crates/AGENTS.md](crates/AGE
 | `crates/xsecure-cli/` | `xsecure` command-line client talking to `\\.\pipe\xsecure` | `GPL-2.0-or-later` |
 | `extensions/browser/` | Zero-dep MV3 browser extension for Chrome, Edge, and Firefox (`dist/chrome`, `dist/firefox`) | `MIT` |
 | `ui/windows/Xsecure.App/` | Self-contained unpackaged WinUI 3 desktop app (C#, .NET 8, `win-x64`) | `MIT` |
-| `engines/` | `versions.toml` engine pins + `engines/bin/sing-box.exe` (`1.14.4`) & `.sha256` | Separate processes |
+| `engines/` | `versions.toml` engine pins (`sing-box` `1.14.4`, `xray` `26.11.9`, `tor` `16.0.1` + `lyrebird`, `psiphon-tunnel-core` build notes) + `engines/bin/` | Separate processes |
 | `scripts/` | `fetch-engines.ps1`, `test-fetch-engines.ps1`, `register-native-host.ps1`, `dev-service.ps1`, `elevated-checks.ps1` | `GPL-2.0-or-later` |
-| `docs/` | `architecture.md`, `features.md`, `known-issues.md`, `ipc-schema.json`, `adr/0001..0009` | — |
+| `docs/` | `architecture.md`, `features.md`, `known-issues.md`, `ipc-schema.json`, `adr/0001..0010` | — |
 
 See also:
 - Rust workspace details & gotchas: [crates/AGENTS.md](crates/AGENTS.md)

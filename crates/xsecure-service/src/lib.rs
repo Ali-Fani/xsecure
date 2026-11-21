@@ -13,4 +13,8 @@ pub mod killswitch;
 #[cfg(windows)]
 pub mod netif;
 #[cfg(windows)]
+pub mod service_ctl;
+#[cfg(windows)]
+pub mod sidecar;
+#[cfg(windows)]
 mod winsec;

@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
-use crate::profile::{Profile, Protocol, Security, Transport};
+use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
 
 // Encode everything outside RFC 3986 unreserved characters for userinfo / query / fragments.
 const PART: &AsciiSet = &CONTROLS
@@ -144,20 +144,47 @@ fn userpass(u: &Option<String>, p: &Option<String>) -> Option<String> {
     }
 }
 
+fn fmt_fragment(frag: &TlsFragment) -> String {
+    format!("{},{},{}", frag.packets, frag.length, frag.interval)
+}
+
+fn build_hostless_url(scheme: &str, host: &str, profile: &Profile, q: &[(String, String)]) -> String {
+    let mut s = format!("{scheme}://{host}");
+    if !q.is_empty() {
+        s.push('?');
+        for (i, (k, v)) in q.iter().enumerate() {
+            if i > 0 {
+                s.push('&');
+            }
+            s.push_str(&enc(k));
+            s.push('=');
+            s.push_str(&enc(v));
+        }
+    }
+    if !profile.name.is_empty() {
+        s.push('#');
+        s.push_str(&enc(&profile.name));
+    }
+    s
+}
+
 /// Serialize a `Profile` into its canonical share-link representation.
 pub fn to_link(profile: &Profile) -> String {
     let mut q: Vec<(String, String)> = Vec::new();
     match &profile.protocol {
-        Protocol::Vless { uuid, flow, security, transport, mux } => {
+        Protocol::Vless { uuid, flow, security, transport, mux, fragment } => {
             push_opt(&mut q, "flow", flow);
             push_security(&mut q, security);
             push_transport(&mut q, transport);
             if *mux {
                 q.push(("mux".into(), "1".into()));
             }
+            if let Some(frag) = fragment {
+                q.push(("fragment".into(), fmt_fragment(frag)));
+            }
             build_url("vless", Some(&enc(uuid)), profile, &q)
         }
-        Protocol::Vmess { uuid, alter_id, cipher, security, transport, mux } => {
+        Protocol::Vmess { uuid, alter_id, cipher, security, transport, mux, fragment } => {
             let mut m = Map::new();
             m.insert("v".into(), json!("2"));
             m.insert("ps".into(), json!(profile.name));
@@ -235,14 +262,20 @@ pub fn to_link(profile: &Profile) -> String {
             if *mux {
                 m.insert("mux".into(), json!("1"));
             }
+            if let Some(frag) = fragment {
+                m.insert("fragment".into(), json!(fmt_fragment(frag)));
+            }
             let payload = serde_json::to_string(&Value::Object(m)).expect("valid JSON");
             format!("vmess://{}", STANDARD.encode(payload))
         }
-        Protocol::Trojan { password, security, transport, mux } => {
+        Protocol::Trojan { password, security, transport, mux, fragment } => {
             push_security(&mut q, security);
             push_transport(&mut q, transport);
             if *mux {
                 q.push(("mux".into(), "1".into()));
+            }
+            if let Some(frag) = fragment {
+                q.push(("fragment".into(), fmt_fragment(frag)));
             }
             build_url("trojan", Some(&enc(password)), profile, &q)
         }
@@ -364,6 +397,22 @@ pub fn to_link(profile: &Profile) -> String {
                 Security::Reality { .. } => "https",
             };
             build_url(scheme, auth.as_deref(), profile, &q)
+        }
+        Protocol::Tor { bridges, transport } => {
+            let mode = if bridges.is_empty() { "direct" } else { "bridges" };
+            push_opt(&mut q, "transport", transport);
+            for b in bridges {
+                if !b.is_empty() {
+                    q.push(("bridge".into(), b.clone()));
+                }
+            }
+            build_hostless_url("tor", mode, profile, &q)
+        }
+        Protocol::Psiphon { region, sponsor_id, propagation_channel_id } => {
+            let host = region.as_deref().filter(|r| !r.is_empty()).unwrap_or("auto");
+            push_opt(&mut q, "sponsor", sponsor_id);
+            push_opt(&mut q, "propagation", propagation_channel_id);
+            build_hostless_url("psiphon", host, profile, &q)
         }
     }
 }

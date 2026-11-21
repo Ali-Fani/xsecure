@@ -60,6 +60,7 @@ public sealed class TrayIcon : IDisposable
 
     public event Action? OpenRequested;
     public event Action? ConnectToggleRequested;
+    public event Action? StartServiceRequested;
     public event Action<string>? RoutingSelected;
     public event Action<string>? ProfileSelected;
     public event Action? QuitRequested;
@@ -250,6 +251,14 @@ public sealed class TrayIcon : IDisposable
             AppendMenuW(menu, MfString | MfGrayed, 0, statusText);
             AppendMenuW(menu, MfSeparator, 0, null);
 
+            if (!connectedToService)
+            {
+                var svcText = ServiceControl.QueryState() == WinServiceState.NotInstalled
+                    ? Strings.T("btn_svc_install_start")
+                    : Strings.T("btn_svc_start");
+                AppendMenuW(menu, MfString, 4, svcText);
+            }
+
             var toggleText = _status.State switch
             {
                 "starting" => Strings.T("tray_cancel"),
@@ -299,6 +308,7 @@ public sealed class TrayIcon : IDisposable
             if (cmd == 1) OpenRequested?.Invoke();
             else if (cmd == 2) ConnectToggleRequested?.Invoke();
             else if (cmd == 3) QuitRequested?.Invoke();
+            else if (cmd == 4) StartServiceRequested?.Invoke();
             else if (cmd == 2000) ProfileSelected?.Invoke("__auto__");
             else if (cmd >= 2001 && cmd - 2001 < _profiles.Count)
             {

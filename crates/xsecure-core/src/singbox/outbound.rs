@@ -112,7 +112,10 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
     o.insert("server_port".into(), json!(p.port));
     let ty = |o: &mut Map<String, Value>, t: &str| o.insert("type".into(), json!(t));
     match &p.protocol {
-        Protocol::Vless { uuid, flow, security, transport: tr, mux } => {
+        Protocol::Vless { uuid, flow, security, transport: tr, mux, fragment } => {
+            if fragment.is_some() {
+                return Err(BuildError::Unsupported("TLS fragment requires the xray sidecar"));
+            }
             ty(&mut o, "vless");
             o.insert("uuid".into(), json!(uuid));
             put(&mut o, "flow", some_str(flow));
@@ -120,7 +123,10 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
             put(&mut o, "transport", transport(tr, security)?);
             put_mux(&mut o, *mux);
         }
-        Protocol::Vmess { uuid, alter_id, cipher, security, transport: tr, mux } => {
+        Protocol::Vmess { uuid, alter_id, cipher, security, transport: tr, mux, fragment } => {
+            if fragment.is_some() {
+                return Err(BuildError::Unsupported("TLS fragment requires the xray sidecar"));
+            }
             ty(&mut o, "vmess");
             o.insert("uuid".into(), json!(uuid));
             o.insert("alter_id".into(), json!(alter_id));
@@ -129,7 +135,10 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
             put(&mut o, "transport", transport(tr, security)?);
             put_mux(&mut o, *mux);
         }
-        Protocol::Trojan { password, security, transport: tr, mux } => {
+        Protocol::Trojan { password, security, transport: tr, mux, fragment } => {
+            if fragment.is_some() {
+                return Err(BuildError::Unsupported("TLS fragment requires the xray sidecar"));
+            }
             ty(&mut o, "trojan");
             o.insert("password".into(), json!(password));
             put(&mut o, "tls", tls(security));
@@ -233,6 +242,7 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
             e.insert("peers".into(), json!([Value::Object(peer)]));
             return Ok(Proxy::Endpoint(Value::Object(e)));
         }
+        Protocol::Tor { .. } | Protocol::Psiphon { .. } => return Err(BuildError::NotSingBox),
     }
     Ok(Proxy::Outbound(Value::Object(o)))
 }

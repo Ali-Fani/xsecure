@@ -29,6 +29,7 @@ public sealed partial class MainWindow : Window
         _tray = new TrayIcon();
         _tray.OpenRequested += ShowFromTray;
         _tray.ConnectToggleRequested += () => _ = ToggleFromTrayAsync();
+        _tray.StartServiceRequested += () => _ = StartServiceFromTrayAsync();
         _tray.RoutingSelected += id => _ = ActivateRoutingFromTrayAsync(id);
         _tray.ProfileSelected += id => _ = ConnectProfileFromTrayAsync(id);
         _tray.QuitRequested += QuitApp;
@@ -113,6 +114,15 @@ public sealed partial class MainWindow : Window
 
     internal void QuitForTest() => QuitApp();
 #endif
+
+    private async Task StartServiceFromTrayAsync()
+    {
+        var res = await ServiceControl.StartOrInstallElevatedAsync();
+        if (!res.Ok && !res.CancelledByUser && !string.IsNullOrEmpty(res.ErrorMessage))
+        {
+            _tray.ShowBalloon(Strings.T("svc_start_failed_title"), res.ErrorMessage, isError: true);
+        }
+    }
 
     private async Task ToggleFromTrayAsync()
     {

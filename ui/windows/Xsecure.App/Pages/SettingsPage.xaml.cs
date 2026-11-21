@@ -12,6 +12,7 @@ public sealed partial class SettingsPage : Page
     private Settings _current = new();
     private bool _ready;
     private bool _loading = true;
+    private bool _svcBusy;
 
     public SettingsPage()
     {
@@ -65,8 +66,10 @@ public sealed partial class SettingsPage : Page
         GeositeUrlBox.Header = Strings.T("settings_geosite_url");
         SaveDnsButton.Content = Strings.T("btn_save_dns");
         LanguageBox.Header = Strings.T("settings_language");
+        ServiceHeader.Text = Strings.T("settings_service_header");
         OpenLogsButton.Content = Strings.T("btn_open_logs");
         ProxyStatusText.Text = SystemProxy.StatusSummary();
+        RefreshServiceControls();
     }
 
     private void OnConnection(bool connected) => _ = LoadAsync();
@@ -115,6 +118,82 @@ public sealed partial class SettingsPage : Page
         finally
         {
             _loading = false;
+            RefreshServiceControls();
+        }
+    }
+
+    private void RefreshServiceControls()
+    {
+        var state = ServiceControl.QueryState();
+        var exe = ServiceControl.FindServiceExe();
+        var exeNote = exe ?? Strings.T("svc_exe_missing_note");
+        ServiceStateText.Text = $"{Strings.T("svc_state_label")}: {ServiceControl.DescribeState(state)} ({exeNote})";
+
+        SvcStartButton.Content = state == WinServiceState.NotInstalled
+            ? Strings.T("btn_svc_install_start")
+            : Strings.T("btn_svc_start");
+        SvcStopButton.Content = Strings.T("btn_svc_stop");
+        SvcUninstallButton.Content = Strings.T("btn_svc_uninstall");
+
+        if (_svcBusy)
+        {
+            SvcStartButton.IsEnabled = false;
+            SvcStopButton.IsEnabled = false;
+            SvcUninstallButton.IsEnabled = false;
+            return;
+        }
+
+        SvcStartButton.IsEnabled = state is not (WinServiceState.Running or WinServiceState.StartPending);
+        SvcStopButton.IsEnabled = state is WinServiceState.Running or WinServiceState.StartPending;
+        SvcUninstallButton.IsEnabled = state != WinServiceState.NotInstalled;
+    }
+
+    private async void OnSvcStartClick(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _svcBusy) return;
+        await RunServiceActionAsync(ServiceControl.StartOrInstallElevatedAsync, Strings.T("svc_action_started"));
+    }
+
+    private async void OnSvcStopClick(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _svcBusy) return;
+        await RunServiceActionAsync(ServiceControl.StopElevatedAsync, Strings.T("svc_action_stopped"));
+    }
+
+    private async void OnSvcUninstallClick(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _svcBusy) return;
+        var dialog = new ContentDialog
+        {
+            Title = Strings.T("svc_uninstall_title"),
+            Content = Strings.T("svc_uninstall_confirm"),
+            PrimaryButtonText = Strings.T("btn_svc_uninstall"),
+            CloseButtonText = Strings.T("btn_cancel"),
+            DefaultButton = ContentDialogButton.Close,
+            FlowDirection = Strings.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+            XamlRoot = XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+
+        await RunServiceActionAsync(ServiceControl.UninstallElevatedAsync, Strings.T("svc_action_uninstalled"));
+    }
+
+    private async Task RunServiceActionAsync(Func<Task<ServiceActionResult>> action, string successMessage)
+    {
+        _svcBusy = true;
+        RefreshServiceControls();
+        try
+        {
+            var res = await action();
+            if (res.Ok)
+                Status(true, successMessage);
+            else
+                Status(false, res.ErrorMessage ?? Strings.T("svc_start_failed_title"));
+        }
+        finally
+        {
+            _svcBusy = false;
+            RefreshServiceControls();
         }
     }
 

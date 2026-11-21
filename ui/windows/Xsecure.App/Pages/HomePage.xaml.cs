@@ -11,6 +11,7 @@ public sealed partial class HomePage : Page
 {
     private readonly ServiceClient _client = ServiceClient.Instance;
     private readonly DispatcherQueueTimer _connTimer;
+    private bool _ready;
     private bool _hooked;
     private bool _connecting;
     private bool _cancelling;
@@ -20,6 +21,7 @@ public sealed partial class HomePage : Page
     public HomePage()
     {
         InitializeComponent();
+        _ready = true;
         _connTimer = DispatcherQueue.CreateTimer();
         _connTimer.Interval = TimeSpan.FromSeconds(2);
         _connTimer.Tick += async (_, _) => await RefreshConnectionsAsync();
@@ -72,7 +74,25 @@ public sealed partial class HomePage : Page
         DelaySubLabel.Text = Strings.T("home_delay_sub");
         ConnectionsHeader.Text = Strings.T("home_connections");
         NoConnectionsText.Text = Strings.T("home_no_connections");
+        UpdateServiceBanner();
         if (_client.LastStatus is { } st) Apply(st);
+        else UpdateProfileBadges(null);
+    }
+
+    private void UpdateServiceBanner()
+    {
+        var state = ServiceControl.QueryState();
+        ServiceBar.Title = Strings.T("service_not_running");
+        if (state == WinServiceState.NotInstalled)
+        {
+            ServiceBar.Message = Strings.T("svc_banner_not_installed");
+            StartServiceButton.Content = Strings.T("btn_svc_install_start");
+        }
+        else
+        {
+            ServiceBar.Message = Strings.T("svc_banner_stopped");
+            StartServiceButton.Content = Strings.T("btn_svc_start");
+        }
     }
 
     private void OnStatus(Status status) => Apply(status);
@@ -97,6 +117,7 @@ public sealed partial class HomePage : Page
         }
 
         _serviceDown = true;
+        UpdateServiceBanner();
         Apply(new Status());
         UpRate.Text = DownRate.Text = DelayText.Text = "—";
         ConnectionsList.ItemsSource = null;
@@ -108,6 +129,7 @@ public sealed partial class HomePage : Page
         if (!_client.IsConnected)
         {
             _serviceDown = true;
+            UpdateServiceBanner();
             ServiceBar.IsOpen = true;
             Apply(new Status());
             return;
@@ -140,6 +162,36 @@ public sealed partial class HomePage : Page
         ServerBox.ItemsSource = items;
         ServerBox.SelectedItem = items.FirstOrDefault(p => p.Id == keep) ?? items.FirstOrDefault();
         ServerBox.PlaceholderText = items.Count == 0 ? "No servers yet — import one on the Servers page" : "Pick a server";
+        UpdateProfileBadges(_client.LastStatus);
+    }
+
+    private void OnServerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready) return;
+        UpdateProfileBadges(_client.LastStatus);
+    }
+
+    private void UpdateProfileBadges(Status? status)
+    {
+        if (!_ready) return;
+        var selected = ServerBox.SelectedItem as ProfileSummary;
+
+        var tcpOnly = (status?.IsActive == true && status.TcpOnly) || (selected?.TcpOnly == true);
+        TcpOnlyChipText.Text = Strings.T("tcp_only_badge");
+        TcpOnlyChip.Visibility = tcpOnly ? Visibility.Visible : Visibility.Collapsed;
+
+        var engine = status?.IsActive == true && !string.IsNullOrEmpty(status.Engine)
+            ? status.Engine
+            : selected?.Engine;
+        if (!string.IsNullOrEmpty(engine) && !string.Equals(engine, "sing-box", StringComparison.OrdinalIgnoreCase))
+        {
+            EngineChipText.Text = Strings.EngineLabel(engine);
+            EngineChip.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            EngineChip.Visibility = Visibility.Collapsed;
+        }
     }
 
     private async Task LoadRoutingAsync()
@@ -232,6 +284,7 @@ public sealed partial class HomePage : Page
         {
             ProxyChip.Visibility = Visibility.Collapsed;
         }
+        UpdateProfileBadges(status);
 
         if (status.State == "starting")
         {
@@ -325,6 +378,27 @@ public sealed partial class HomePage : Page
             _connecting = false;
             if (_client.LastStatus is { } st) Apply(st);
             else ConnectButton.IsEnabled = _client.IsConnected;
+        }
+    }
+
+    private async void OnStartServiceClick(object sender, RoutedEventArgs e)
+    {
+        StartServiceButton.IsEnabled = false;
+        try
+        {
+            var res = await ServiceControl.StartOrInstallElevatedAsync();
+            if (res.Ok)
+            {
+                ServiceBar.Message = Strings.T("svc_starting");
+            }
+            else
+            {
+                ServiceBar.Message = res.ErrorMessage ?? Strings.T("svc_start_failed_title");
+            }
+        }
+        finally
+        {
+            StartServiceButton.IsEnabled = true;
         }
     }
 

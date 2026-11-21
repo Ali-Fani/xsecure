@@ -29,7 +29,10 @@ We still want **one** place that owns the tunnel and split-tunnel rules.
   trait Sidecar { fn build_config(&self, p: &Profile) -> Result<Files>; fn ready(&self) -> Readiness; }
   ```
   `core::engine_for(profile)` picks the sidecar, and that choice is unit tested.
-- All binaries are pinned and checksummed in `engines/versions.toml`.
+- All binaries are pinned and checksummed in `engines/versions.toml`:
+  - `xray` (`v26.11.9`, `Xray-windows-64.zip` + `xray.exe` SHA-256) — also provides Xray `fragment` and XHTTP/REALITY/Vision variants.
+  - `tor` (`16.0.1` Tor Expert Bundle, bundling Tor `0.4.9.16` `tor.exe` + `lyrebird.exe` SHA-256).
+  - `psiphon-tunnel-core`: `Psiphon-Labs/psiphon-tunnel-core` (`v2.0.43`, commit `66e249dde58a8f90fed17d3773d987942f100425`) publishes only mobile/client library zips (`Psiphon-*-Library.zip`) and `Psiphon-Labs/psiphon-tunnel-core-binaries` has no releases (only a 32-bit `psiphon-tunnel-core-i686.exe` RC file). Windows x64 `psiphon-tunnel-core.exe` must be built from the pinned commit with Go 1.26.0+ (`GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o psiphon-tunnel-core.exe ./ConsoleClient`); see `engines/versions.toml`.
 
 ```
 app ─▶ TUN (sing-box) ─▶ rules ─┬─▶ direct
@@ -43,5 +46,5 @@ app ─▶ TUN (sing-box) ─▶ rules ─┬─▶ direct
 - Split tunneling, geo rules and DNS are identical for every sidecar profile.
 - Adding a sidecar engine means one binary pin plus one `Sidecar` implementation.
 - UDP depends on the sidecar. Xray supports SOCKS UDP, Tor has none, and Psiphon's is limited. The UI must show "TCP only" for Tor, and UDP is blocked rather than leaked for those profiles.
-- **Licenses:** psiphon-tunnel-core is GPL-3.0 (to be verified) and is shipped as a separate, unmodified executable with its source offered. Tor is BSD-3. Xray is MPL-2.0. OpenConnect is LGPL-2.1. tunsocks still needs checking.
+- **Licenses:** `psiphon-tunnel-core` is **GPL-3.0-or-later** (verified in `ConsoleClient/main.go`) and is shipped as a separate, unmodified executable (built from pinned upstream source) with its source offered. Tor + lyrebird are BSD-3-Clause. Xray is MPL-2.0. OpenConnect is LGPL-2.1. tunsocks still needs checking.
 - `xsecure-awg` is **our own separate program**. It links amneziawg-go (MIT) and gVisor's netstack (Apache-2.0), and Apache-2.0 can't be combined with GPL-2.0. So it is licensed **GPL-3.0-or-later** (or MIT), and it never contains ported Windscribe code ([ADR 0008](0008-license-gpl-2.md)).

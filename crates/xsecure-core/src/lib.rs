@@ -8,12 +8,16 @@
 pub mod links;
 pub mod profile;
 pub mod protocol;
+pub mod sidecar;
 pub mod singbox;
 pub mod split_tunnel;
 
 pub use links::{LinkError, parse_link, parse_many, parse_wireguard_conf, to_link};
-pub use profile::{Profile, Protocol, Security, Transport};
-pub use protocol::ProtocolKind;
+pub use profile::{Profile, Protocol, Security, TlsFragment, Transport};
+pub use protocol::{EngineKind, ProtocolKind, SidecarKind};
+pub use sidecar::{
+    SidecarConfigError, SidecarFiles, build_psiphon_config, build_tor_config, build_xray_config,
+};
 pub use singbox::{
     BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, build_config,
     build_group_config, build_urltest_config, build_user_rule_sets, validate_dns_url,
