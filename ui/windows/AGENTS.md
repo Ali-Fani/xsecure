@@ -11,13 +11,13 @@ Read [../../AGENTS.md](../../AGENTS.md) first. Everything under `ui/windows/` is
 | `MainWindow.xaml`, `MainWindow.xaml.cs` | `NavigationView` shell (6 tabs), tray event wiring, close-to-tray, RTL `FlowDirection`, window cleanup |
 | `Ipc/ServiceClient.cs` | Auto-reconnecting pipe client (`\\.\pipe\xsecure`, `FILE_READ_DATA | FILE_WRITE_DATA`, 2 s retry), UI-thread event dispatch (`StatusChanged`, `TrafficChanged`, `ConnectionChanged`, `LogReceived`) |
 | `Ipc/Wire.cs` | `SnakeCaseLower` JSON DTOs matching [docs/ipc-schema.json](../../docs/ipc-schema.json) |
-| `Pages/HomePage.xaml(.cs)` | Server/Auto-fastest picker, routing profile selector, TUN/System-proxy selector, Connect/Cancel/Disconnect, traffic & delay, 2 s `connections.list` poll |
-| `Pages/ProfilesPage.xaml(.cs)`, `QrCode.cs` | Link & `.conf` import, search/group/sort filters, server list, TCP ping & `URL test` (`profiles.urltest`), share-link & self-contained QR dialog (`QrCode`) |
+| `Pages/HomePage.xaml(.cs)` | Server/Auto-fastest picker, routing/mode selectors, Connect/Cancel/Disconnect, `Engine`/`TCP only` chips, UAC service banner, traffic & 2 s `connections.list` poll |
+| `Pages/ProfilesPage.xaml(.cs)`, `QrCode.cs` | Link & `.conf` import, search/group/sort filters, server badges (`Engine`/`TCP only`), Tor/Psiphon/OpenConnect dialog, TCP ping & `URL test`, share-link & QR dialog |
 | `Pages/SplitPage.xaml(.cs)` | Split-tunnel profile CRUD (`routing.upsert/remove/activate`), presets, running/registry app picker, `.exe` browser |
 | `Pages/SubscriptionsPage.xaml(.cs)` | HTTPS subscription add/refresh/remove (optional User-Agent) |
 | `Pages/LogsPage.xaml(.cs)` | Unified UI + service/engine ring log viewer (`logs.tail` + `"log"` stream), level/source/text filters |
-| `Pages/SettingsPage.xaml(.cs)` | Local UI settings (`UiSettings` + `Startup` + `SystemProxy`) and service settings (`KillSwitch`, `AllowLan`, `AutoConnect`, `ProxyPort`, DNS, rule-sets) |
-| `TrayIcon.cs`, `Notifications.cs`, `Assets/xsecure.ico` | Win32 `Shell_NotifyIconW` tray icon (`xsecure.ico`), connect/server/routing popup menu, balloon notifications |
+| `Pages/SettingsPage.xaml(.cs)` | Local UI settings, service settings (`KillSwitch`, `AllowLan`, `AutoConnect`, `ProxyPort`, DNS, rule-sets), and elevated SCM Start/Stop/Uninstall controls |
+| `ServiceControl.cs`, `TrayIcon.cs`, `Notifications.cs`, `Assets/xsecure.ico` | Non-elevated SCM status + `runas` service lifecycle, Win32 tray icon (`xsecure.ico`) & menu, balloon notifications |
 | `SystemProxy.cs` | `HKCU\...\Internet Settings` proxy toggle + `%LOCALAPPDATA%\xsecure\proxy-backup.json` crash recovery |
 | `Startup.cs`, `UiSettings.cs` | `HKCU\...\Run` startup entry (`--minimized`) and `%LOCALAPPDATA%\xsecure\ui-settings.json` |
 | `Strings.cs`, `Theme.cs`, `Format.cs`, `Log.cs` | EN/FA bilingual strings, theme brush helper, byte/rate formatting, `%LOCALAPPDATA%\xsecure\logs\ui-YYYYMMDD.log` |

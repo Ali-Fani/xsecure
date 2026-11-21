@@ -12,6 +12,73 @@ pub struct TlsFragment {
     pub interval: String,
 }
 
+/// AmneziaWG obfuscation parameters (`[Interface]` `Jc`/`Jmin`/`Jmax`/`S1`/`S2`/`H1`..`H4`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AmneziaWgParams {
+    #[serde(default)]
+    pub jc: Option<u16>,
+    #[serde(default)]
+    pub jmin: Option<u16>,
+    #[serde(default)]
+    pub jmax: Option<u16>,
+    #[serde(default)]
+    pub s1: Option<u16>,
+    #[serde(default)]
+    pub s2: Option<u16>,
+    #[serde(default)]
+    pub h1: Option<u32>,
+    #[serde(default)]
+    pub h2: Option<u32>,
+    #[serde(default)]
+    pub h3: Option<u32>,
+    #[serde(default)]
+    pub h4: Option<u32>,
+}
+
+impl AmneziaWgParams {
+    /// Returns `true` when no AmneziaWG obfuscation parameters are set.
+    pub fn is_empty(&self) -> bool {
+        self.jc.is_none()
+            && self.jmin.is_none()
+            && self.jmax.is_none()
+            && self.s1.is_none()
+            && self.s2.is_none()
+            && self.h1.is_none()
+            && self.h2.is_none()
+            && self.h3.is_none()
+            && self.h4.is_none()
+    }
+}
+
+/// OpenConnect `--protocol` backend selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenConnectProto {
+    #[default]
+    AnyConnect,
+    GlobalProtect,
+    Fortinet,
+    Pulse,
+    Nc,
+    F5,
+    Array,
+}
+
+impl OpenConnectProto {
+    /// Lowercase protocol name expected by OpenConnect (`--protocol=<name>` / `protocol=<name>`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AnyConnect => "anyconnect",
+            Self::GlobalProtect => "gp",
+            Self::Fortinet => "fortinet",
+            Self::Pulse => "pulse",
+            Self::Nc => "nc",
+            Self::F5 => "f5",
+            Self::Array => "array",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
@@ -135,6 +202,23 @@ pub enum Protocol {
         #[serde(default)]
         propagation_channel_id: Option<String>,
     },
+    AmneziaWg {
+        private_key: String,
+        peer_public_key: String,
+        pre_shared_key: Option<String>,
+        local_addresses: Vec<String>,
+        mtu: Option<u16>,
+        #[serde(default)]
+        awg: AmneziaWgParams,
+    },
+    OpenConnect {
+        #[serde(default)]
+        protocol: OpenConnectProto,
+        username: Option<String>,
+        password: Option<String>,
+        authgroup: Option<String>,
+        servercert: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +262,8 @@ impl Profile {
             }
             Protocol::Tor { .. } => EngineKind::Sidecar(SidecarKind::Tor),
             Protocol::Psiphon { .. } => EngineKind::Sidecar(SidecarKind::Psiphon),
+            Protocol::AmneziaWg { .. } => EngineKind::Sidecar(SidecarKind::AmneziaWg),
+            Protocol::OpenConnect { .. } => EngineKind::Sidecar(SidecarKind::OpenConnect),
             _ => EngineKind::SingBox,
         }
     }
@@ -189,7 +275,10 @@ impl Profile {
 
     /// Whether this profile's underlying transport/sidecar supports UDP forwarding.
     pub fn supports_udp(&self) -> bool {
-        !matches!(self.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. })
+        !matches!(
+            self.protocol,
+            Protocol::Tor { .. } | Protocol::Psiphon { .. } | Protocol::OpenConnect { .. }
+        )
     }
 
     /// Lowercase engine identifier used by logs and supervisor.
@@ -199,6 +288,8 @@ impl Profile {
             EngineKind::Sidecar(SidecarKind::Xray) => "xray",
             EngineKind::Sidecar(SidecarKind::Tor) => "tor",
             EngineKind::Sidecar(SidecarKind::Psiphon) => "psiphon",
+            EngineKind::Sidecar(SidecarKind::AmneziaWg) => "xsecure-awg",
+            EngineKind::Sidecar(SidecarKind::OpenConnect) => "openconnect",
             EngineKind::KernelTunnel => "kernel-tunnel",
         }
     }
@@ -222,6 +313,8 @@ impl Profile {
             Protocol::Http { .. } => "http",
             Protocol::Tor { .. } => "tor",
             Protocol::Psiphon { .. } => "psiphon",
+            Protocol::AmneziaWg { .. } => "amneziawg",
+            Protocol::OpenConnect { .. } => "openconnect",
         }
     }
 }
@@ -295,6 +388,44 @@ mod tests {
         assert_eq!(ss.kind(), ProtocolKind::SingBox);
         assert_eq!(ss.engine_name(), "sing-box");
         assert_eq!(ss.protocol_name(), "shadowsocks");
+
+        let awg = Profile {
+            name: "a".into(),
+            server: "1.2.3.4".into(),
+            port: 51820,
+            protocol: Protocol::AmneziaWg {
+                private_key: "priv".into(),
+                peer_public_key: "pub".into(),
+                pre_shared_key: None,
+                local_addresses: vec!["10.0.0.2/32".into()],
+                mtu: None,
+                awg: AmneziaWgParams { jc: Some(4), ..Default::default() },
+            },
+        };
+        assert_eq!(awg.engine(), EngineKind::Sidecar(SidecarKind::AmneziaWg));
+        assert_eq!(awg.kind(), ProtocolKind::Sidecar);
+        assert_eq!(awg.engine_name(), "xsecure-awg");
+        assert_eq!(awg.protocol_name(), "amneziawg");
+        assert!(awg.supports_udp());
+        assert!(AmneziaWgParams::default().is_empty());
+
+        let oc = Profile {
+            name: "oc".into(),
+            server: "vpn.example.com".into(),
+            port: 443,
+            protocol: Protocol::OpenConnect {
+                protocol: OpenConnectProto::GlobalProtect,
+                username: Some("alice".into()),
+                password: None,
+                authgroup: None,
+                servercert: None,
+            },
+        };
+        assert_eq!(oc.engine(), EngineKind::Sidecar(SidecarKind::OpenConnect));
+        assert_eq!(oc.kind(), ProtocolKind::Sidecar);
+        assert_eq!(oc.engine_name(), "openconnect");
+        assert_eq!(oc.protocol_name(), "openconnect");
+        assert!(!oc.supports_udp());
     }
 
     #[test]

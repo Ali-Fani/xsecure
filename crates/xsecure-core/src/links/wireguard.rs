@@ -3,7 +3,7 @@
 //! WireGuard `.conf` INI parser (`[Interface]` + `[Peer]`).
 
 use super::{LinkError, Res, default_name, host_port, list, non_empty, require};
-use crate::profile::{Profile, Protocol};
+use crate::profile::{AmneziaWgParams, Profile, Protocol};
 
 enum Section {
     None,
@@ -12,11 +12,20 @@ enum Section {
     Other,
 }
 
-/// Parse a WireGuard `.conf` file into a `Profile`.
+fn parse_u16(val: &str, what: &'static str) -> Res<u16> {
+    val.parse::<u16>().map_err(|_| LinkError::BadValue(what))
+}
+
+fn parse_u32(val: &str, what: &'static str) -> Res<u32> {
+    val.parse::<u32>().map_err(|_| LinkError::BadValue(what))
+}
+
+/// Parse a WireGuard or AmneziaWG `.conf` file into a `Profile`.
 pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
     let (mut private_key, mut mtu, mut local_addresses) = (None::<String>, None::<u16>, Vec::new());
     let (mut peer_public_key, mut pre_shared_key, mut endpoint, mut reserved) =
         (None::<String>, None::<String>, None::<String>, None::<[u8; 3]>);
+    let mut awg = AmneziaWgParams::default();
     let mut section = Section::None;
     let mut seen_interface = false;
     let mut seen_peer = false;
@@ -57,8 +66,17 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
                 "privatekey" => private_key = Some(val.to_string()),
                 "address" => local_addresses.extend(list(Some(val))),
                 "mtu" => {
-                    mtu = Some(val.parse::<u16>().map_err(|_| LinkError::BadValue("mtu"))?);
+                    mtu = Some(parse_u16(val, "mtu")?);
                 }
+                "jc" => awg.jc = Some(parse_u16(val, "jc")?),
+                "jmin" => awg.jmin = Some(parse_u16(val, "jmin")?),
+                "jmax" => awg.jmax = Some(parse_u16(val, "jmax")?),
+                "s1" => awg.s1 = Some(parse_u16(val, "s1")?),
+                "s2" => awg.s2 = Some(parse_u16(val, "s2")?),
+                "h1" => awg.h1 = Some(parse_u32(val, "h1")?),
+                "h2" => awg.h2 = Some(parse_u32(val, "h2")?),
+                "h3" => awg.h3 = Some(parse_u32(val, "h3")?),
+                "h4" => awg.h4 = Some(parse_u32(val, "h4")?),
                 _ => {}
             },
             Section::Peer => match key.as_str() {
@@ -85,22 +103,34 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
     if !seen_peer {
         return Err(LinkError::Missing("[Peer]"));
     }
+    if let (Some(jmin), Some(jmax)) = (awg.jmin, awg.jmax)
+        && jmin > jmax
+    {
+        return Err(LinkError::BadValue("jmin > jmax"));
+    }
     let private_key = require(private_key.unwrap_or_default(), "private key")?;
     let peer_public_key = require(peer_public_key.unwrap_or_default(), "peer public key")?;
     let ep = endpoint.ok_or(LinkError::Missing("endpoint"))?;
     let (server, port) = host_port(&ep)?;
     let name = non_empty(Some(fallback_name.trim().to_string())).unwrap_or_else(|| default_name(&server, port));
-    Ok(Profile {
-        name,
-        server,
-        port,
-        protocol: Protocol::WireGuard {
+    let protocol = if awg.is_empty() {
+        Protocol::WireGuard {
             private_key,
             peer_public_key,
             pre_shared_key,
             local_addresses,
             mtu,
             reserved,
-        },
-    })
+        }
+    } else {
+        Protocol::AmneziaWg {
+            private_key,
+            peer_public_key,
+            pre_shared_key,
+            local_addresses,
+            mtu,
+            awg,
+        }
+    };
+    Ok(Profile { name, server, port, protocol })
 }

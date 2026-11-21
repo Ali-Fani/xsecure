@@ -585,3 +585,66 @@ fn tcp_only_sidecar_blocks_udp_in_all_modes() {
         }
     }
 }
+
+#[test]
+fn amneziawg_and_openconnect_sidecar_singbox_checks() {
+    let awg = profile(
+        "198.51.100.2",
+        Protocol::AmneziaWg {
+            private_key: "PRIV=".into(),
+            peer_public_key: "PUB=".into(),
+            pre_shared_key: None,
+            local_addresses: vec!["10.8.1.2/32".into()],
+            mtu: Some(1420),
+            awg: AmneziaWgParams { jc: Some(4), ..Default::default() },
+        },
+    );
+    assert_eq!(awg.engine(), EngineKind::Sidecar(SidecarKind::AmneziaWg));
+    let mut o_awg = opts(ConnectMode::Tun);
+    o_awg.sidecar = Some(SidecarEndpoint {
+        port: 11820,
+        username: Some("u".into()),
+        password: Some("p".into()),
+        udp: true,
+    });
+    o_awg.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\xsecure-awg.exe".into()];
+    let cfg_awg = build_config(&awg, &split(SplitMode::Off), &o_awg).unwrap();
+    check_refs("awg_sidecar", &cfg_awg);
+    let proxy_awg = &cfg_awg["outbounds"][0];
+    assert_eq!(proxy_awg["type"], "socks");
+    assert!(proxy_awg.get("network").is_none());
+    let rules_awg = cfg_awg["route"]["rules"].as_array().unwrap();
+    assert!(!rules_awg.iter().any(|r| r["network"] == "udp" && r["action"] == "reject"));
+
+    let oc = profile(
+        "vpn.example.com",
+        Protocol::OpenConnect {
+            protocol: OpenConnectProto::GlobalProtect,
+            username: Some("alice".into()),
+            password: Some("pw".into()),
+            authgroup: None,
+            servercert: None,
+        },
+    );
+    assert_eq!(oc.engine(), EngineKind::Sidecar(SidecarKind::OpenConnect));
+    let mut o_oc = opts(ConnectMode::Tun);
+    o_oc.sidecar = Some(SidecarEndpoint { port: 11821, username: None, password: None, udp: false });
+    o_oc.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\openconnect.exe".into()];
+    let cfg_oc = build_config(&oc, &split(SplitMode::Off), &o_oc).unwrap();
+    check_refs("openconnect_sidecar", &cfg_oc);
+    let proxy_oc = &cfg_oc["outbounds"][0];
+    assert_eq!(proxy_oc["type"], "socks");
+    assert_eq!(proxy_oc["network"], "tcp");
+    let rules_oc = cfg_oc["route"]["rules"].as_array().unwrap();
+    assert!(rules_oc.iter().any(|r| r["network"] == "udp" && r["action"] == "reject"));
+
+    if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+        for (label, cfg) in [("awg", &cfg_awg), ("openconnect", &cfg_oc)] {
+            let tmp = std::env::temp_dir().join(format!("xsecure-check-{label}.json"));
+            std::fs::write(&tmp, serde_json::to_vec(cfg).unwrap()).unwrap();
+            let out = std::process::Command::new(&bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(out.status.success(), "{label}: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}

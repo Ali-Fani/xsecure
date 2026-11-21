@@ -414,5 +414,39 @@ pub fn to_link(profile: &Profile) -> String {
             push_opt(&mut q, "propagation", propagation_channel_id);
             build_hostless_url("psiphon", host, profile, &q)
         }
+        Protocol::AmneziaWg { private_key, peer_public_key, pre_shared_key, local_addresses, mtu, awg } => {
+            q.push(("publickey".into(), peer_public_key.clone()));
+            push_opt(&mut q, "presharedkey", pre_shared_key);
+            if !local_addresses.is_empty() {
+                q.push(("address".into(), local_addresses.join(",")));
+            }
+            if let Some(m) = mtu {
+                q.push(("mtu".into(), m.to_string()));
+            }
+            for (k, v) in [
+                ("jc", awg.jc),
+                ("jmin", awg.jmin),
+                ("jmax", awg.jmax),
+                ("s1", awg.s1),
+                ("s2", awg.s2),
+            ] {
+                if let Some(n) = v {
+                    q.push((k.into(), n.to_string()));
+                }
+            }
+            for (k, v) in [("h1", awg.h1), ("h2", awg.h2), ("h3", awg.h3), ("h4", awg.h4)] {
+                if let Some(n) = v {
+                    q.push((k.into(), n.to_string()));
+                }
+            }
+            build_url("awg", Some(&enc(private_key)), profile, &q)
+        }
+        Protocol::OpenConnect { protocol, username, password, authgroup, servercert } => {
+            q.push(("protocol".into(), protocol.as_str().into()));
+            push_opt(&mut q, "authgroup", authgroup);
+            push_opt(&mut q, "servercert", servercert);
+            let auth = userpass(username, password);
+            build_url("openconnect", auth.as_deref(), profile, &q)
+        }
     }
 }

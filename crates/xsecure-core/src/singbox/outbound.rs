@@ -242,7 +242,10 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
             e.insert("peers".into(), json!([Value::Object(peer)]));
             return Ok(Proxy::Endpoint(Value::Object(e)));
         }
-        Protocol::Tor { .. } | Protocol::Psiphon { .. } => return Err(BuildError::NotSingBox),
+        Protocol::Tor { .. }
+        | Protocol::Psiphon { .. }
+        | Protocol::AmneziaWg { .. }
+        | Protocol::OpenConnect { .. } => return Err(BuildError::NotSingBox),
     }
     Ok(Proxy::Outbound(Value::Object(o)))
 }

@@ -13,10 +13,11 @@ pub mod singbox;
 pub mod split_tunnel;
 
 pub use links::{LinkError, parse_link, parse_many, parse_wireguard_conf, to_link};
-pub use profile::{Profile, Protocol, Security, TlsFragment, Transport};
+pub use profile::{AmneziaWgParams, OpenConnectProto, Profile, Protocol, Security, TlsFragment, Transport};
 pub use protocol::{EngineKind, ProtocolKind, SidecarKind};
 pub use sidecar::{
-    SidecarConfigError, SidecarFiles, build_psiphon_config, build_tor_config, build_xray_config,
+    SidecarConfigError, SidecarFiles, build_awg_config, build_openconnect_config, build_psiphon_config,
+    build_tor_config, build_xray_config, openconnect_stdin_secret,
 };
 pub use singbox::{
     BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, build_config,

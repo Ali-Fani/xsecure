@@ -40,11 +40,11 @@ xsecure/
   extensions/
     browser/                 # MV3 TypeScript extension, Chrome/Edge + Firefox builds (MIT)
   helpers/
-    xsecure-awg/             # Go, AmneziaWG to SOCKS (GPL-3.0-or-later, separate program)
+    xsecure-awg/             # Go, AmneziaWG to SOCKS5 (GPL-3.0-or-later, separate program; M3a)
   ui/
     windows/                 # WinUI 3 solution (C#)
   engines/
-    versions.toml            # pinned engines (sing-box, xray, tor+lyrebird; psiphon build-from-source note) & SHA-256
+    versions.toml            # pinned engines (sing-box, xray, tor+lyrebird; psiphon/xsecure-awg/openconnect build & pin notes) & SHA-256
   licenses/                  # third-party license texts + source links (M4)
   installer/                 # WiX v5 MSI + custom themed setup bootstrapper (M4, ADR 0010)
   scripts/                   # engine fetcher/tests, native-host reg, dev service, package.ps1 (M4)

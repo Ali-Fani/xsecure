@@ -16,6 +16,8 @@ pub enum SidecarKind {
     Xray,
     Tor,
     Psiphon,
+    AmneziaWg,
+    OpenConnect,
 }
 
 /// Concrete engine selection for a profile.

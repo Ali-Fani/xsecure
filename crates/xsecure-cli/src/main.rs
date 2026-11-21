@@ -23,6 +23,7 @@ fn main() {
 #[cfg(windows)]
 const USAGE: &str = "usage: xsecure status | list | import <file> | export <id> | remove <id> | connect <id|auto> [--tun] | disconnect | watch
        xsecure add-tor [--name <n>] [--bridge <line>...] | add-psiphon [--name <n>] [--region <CC>]
+       xsecure add-openconnect <host[:port]> [--protocol anyconnect|gp|fortinet|pulse|nc|f5|array] [--user <u>] [--pass <p>] [--authgroup <g>] [--servercert <pin>] [--name <n>]
        xsecure subs add <name> <url> [user-agent] | subs list | subs remove <id> | subs refresh [id]
        xsecure ping [id...] | urltest [id...] | killswitch on|off|status | proxy-port [auto|<1024-65535>]
        xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]";
@@ -277,6 +278,181 @@ fn build_psiphon_uri(args: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(windows)]
+fn validate_openconnect_host(host: &str) -> Result<(), String> {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '/' | '@' | '?' | '#' | '\\'))
+    {
+        return Err("invalid openconnect host".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn parse_openconnect_host_port(raw: &str) -> Result<(String, u16, bool), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("openconnect host is required".into());
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or("invalid bracketed IPv6 host")?;
+        validate_openconnect_host(host)?;
+        if host.contains('[') {
+            return Err("invalid bracketed IPv6 host".into());
+        }
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or("openconnect port must be 1-65535")?
+        } else {
+            return Err("invalid openconnect host:port".into());
+        };
+        return Ok((host.to_string(), port, true));
+    }
+    if let Some((host, p)) = s.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("bracket IPv6 addresses as [addr]:port".into());
+        }
+        validate_openconnect_host(host)?;
+        let port = p
+            .parse::<u16>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or("openconnect port must be 1-65535")?;
+        return Ok((host.to_string(), port, false));
+    }
+    validate_openconnect_host(s)?;
+    Ok((s.to_string(), 443, false))
+}
+
+#[cfg(windows)]
+fn validate_openconnect_field(val: &str, what: &str) -> Result<String, String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err(format!("invalid openconnect {what}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(windows)]
+fn build_openconnect_uri(args: &[&str]) -> Result<String, String> {
+    let raw_host = args.first().ok_or("usage: xsecure add-openconnect <host[:port]> [options]")?;
+    let (host, port, is_v6) = parse_openconnect_host_port(raw_host)?;
+
+    let mut protocol: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut pass: Option<String> = None;
+    let mut authgroup: Option<String> = None;
+    let mut servercert: Option<String> = None;
+    let mut name: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i] {
+            "--protocol" => {
+                let val = args.get(i + 1).ok_or("--protocol requires a value")?.trim();
+                let lower = val.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "anyconnect" | "gp" | "fortinet" | "pulse" | "nc" | "f5" | "array") {
+                    return Err("openconnect --protocol must be one of: anyconnect, gp, fortinet, pulse, nc, f5, array".into());
+                }
+                protocol = Some(lower);
+                i += 2;
+            }
+            "--user" => {
+                let val = args.get(i + 1).ok_or("--user requires a value")?;
+                user = Some(validate_openconnect_field(val, "user")?);
+                i += 2;
+            }
+            "--pass" => {
+                let val = args.get(i + 1).ok_or("--pass requires a value")?;
+                if val.chars().any(char::is_control) {
+                    return Err("invalid openconnect password".into());
+                }
+                pass = Some((*val).to_string());
+                i += 2;
+            }
+            "--authgroup" => {
+                let val = args.get(i + 1).ok_or("--authgroup requires a value")?;
+                authgroup = Some(validate_openconnect_field(val, "authgroup")?);
+                i += 2;
+            }
+            "--servercert" => {
+                let val = args.get(i + 1).ok_or("--servercert requires a value")?;
+                servercert = Some(validate_openconnect_field(val, "servercert")?);
+                i += 2;
+            }
+            "--name" => {
+                let val = args.get(i + 1).ok_or("--name requires a value")?;
+                let trimmed = val.trim();
+                if trimmed.chars().any(char::is_control) {
+                    return Err("invalid profile name".into());
+                }
+                if !trimmed.is_empty() {
+                    name = Some(trimmed.to_string());
+                }
+                i += 2;
+            }
+            other => return Err(format!("unknown add-openconnect option: {other}")),
+        }
+    }
+
+    let mut uri = String::from("openconnect://");
+    match (user.as_deref(), pass.as_deref()) {
+        (Some(u), Some(p)) => {
+            uri.push_str(&pct_encode(u));
+            uri.push(':');
+            uri.push_str(&pct_encode(p));
+            uri.push('@');
+        }
+        (Some(u), None) => {
+            uri.push_str(&pct_encode(u));
+            uri.push('@');
+        }
+        (None, Some(p)) => {
+            uri.push(':');
+            uri.push_str(&pct_encode(p));
+            uri.push('@');
+        }
+        (None, None) => {}
+    }
+
+    if is_v6 {
+        uri.push('[');
+        uri.push_str(&host);
+        uri.push(']');
+    } else {
+        uri.push_str(&pct_encode(&host));
+    }
+    uri.push(':');
+    uri.push_str(&port.to_string());
+
+    let mut query: Vec<String> = Vec::new();
+    if let Some(p) = protocol {
+        query.push(format!("protocol={p}"));
+    }
+    if let Some(g) = authgroup {
+        query.push(format!("authgroup={}", pct_encode(&g)));
+    }
+    if let Some(cert) = servercert {
+        query.push(format!("servercert={}", pct_encode(&cert)));
+    }
+    if !query.is_empty() {
+        uri.push('?');
+        uri.push_str(&query.join("&"));
+    }
+    if let Some(n) = name {
+        uri.push('#');
+        uri.push_str(&pct_encode(&n));
+    }
+    Ok(uri)
+}
+
+#[cfg(windows)]
 fn human(b: u64) -> String {
     match b {
         0..1024 => format!("{b} B"),
@@ -315,6 +491,10 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         ["add-psiphon", rest @ ..] => {
             let uri = build_psiphon_uri(rest)?;
+            import_text(&uri)?;
+        }
+        ["add-openconnect", rest @ ..] => {
+            let uri = build_openconnect_uri(rest)?;
             import_text(&uri)?;
         }
         ["export", id] => {
@@ -494,5 +674,56 @@ mod tests {
         assert_eq!(build_psiphon_uri(&["--region", "auto"]).unwrap(), "psiphon://auto");
         assert_eq!(build_psiphon_uri(&["--region", "de", "--name", "Psiphon DE"]).unwrap(), "psiphon://DE#Psiphon%20DE");
         assert!(build_psiphon_uri(&["--region", "USA"]).is_err());
+    }
+
+    #[test]
+    fn openconnect_uri_valid_and_rejections() {
+        assert_eq!(
+            build_openconnect_uri(&["vpn.example.com"]).unwrap(),
+            "openconnect://vpn.example.com:443"
+        );
+        assert_eq!(
+            build_openconnect_uri(&[
+                "vpn.example.com:8443",
+                "--protocol",
+                "gp",
+                "--user",
+                "alice",
+                "--pass",
+                "s3cr3t!",
+                "--authgroup",
+                "staff",
+                "--servercert",
+                "pin-sha256:abc=",
+                "--name",
+                "Work VPN",
+            ])
+            .unwrap(),
+            "openconnect://alice:s3cr3t%21@vpn.example.com:8443?protocol=gp&authgroup=staff&servercert=pin-sha256%3Aabc%3D#Work%20VPN"
+        );
+        assert_eq!(
+            build_openconnect_uri(&["[2001:db8::1]:4443", "--protocol", "fortinet"]).unwrap(),
+            "openconnect://[2001:db8::1]:4443?protocol=fortinet"
+        );
+        assert_eq!(
+            build_openconnect_uri(&["[2001:db8::1]"]).unwrap(),
+            "openconnect://[2001:db8::1]:443"
+        );
+
+        // Rejections: missing host, flag injection, control chars, bad port, bad protocol
+        assert!(build_openconnect_uri(&[]).is_err());
+        assert!(build_openconnect_uri(&["-evil.example.com"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com:0"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com:99999"]).is_err());
+        assert!(build_openconnect_uri(&["bad/host"]).is_err());
+        assert!(build_openconnect_uri(&["bad@host"]).is_err());
+        assert!(build_openconnect_uri(&["bad\"host"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--protocol", "ssh"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--user", "-flag"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--authgroup", "-flag"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--servercert", "-flag"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--user", "bad\nuser"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--pass", "bad\npass"]).is_err());
+        assert!(build_openconnect_uri(&["vpn.example.com", "--name", "bad\0name"]).is_err());
     }
 }

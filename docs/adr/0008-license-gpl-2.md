@@ -37,9 +37,9 @@ That repo is licensed **GPL-2.0**. Its LICENSE file is GPL v2, and the source he
     - Package versions are pinned in the csproj.
   - **Other packages:** CommunityToolkit.Mvvm is MIT. Microsoft.Windows.SDK.BuildTools is build-time only and not redistributed.
 - **Bundled engines run as separate processes and are not linked:**
-  - sing-box (GPL-3.0-or-later), xray (MPL-2.0), tor + lyrebird (BSD-3-Clause), psiphon-tunnel-core (GPL-3.0-or-later, verified in `ConsoleClient/main.go`), openvpn (GPL-2.0), openconnect (LGPL-2.1), tunsocks (to verify), wintun (prebuilt, redistributable under its own license)
+  - sing-box (GPL-3.0-or-later), xray (MPL-2.0), tor + lyrebird (BSD-3-Clause), psiphon-tunnel-core (GPL-3.0-or-later, verified in `ConsoleClient/main.go`), openvpn (GPL-2.0), openconnect (LGPL-2.1), tunsocks (BSD-3-Clause, modified BSD / lwIP license from `russdill/tunsocks`), wintun (prebuilt, redistributable under its own license)
   - Drivers: ovpn-dco-win (MIT), WindscribeSplitTunnel (GPL-2.0), mullvad-split-tunnel (MPL-2.0 option)
-  - Our own `xsecure-awg` helper is a **separate program** under GPL-3.0-or-later (or MIT), because it links gVisor (Apache-2.0). It must never contain GPL-2.0-only ported code.
+  - Our own `xsecure-awg` helper (`helpers/xsecure-awg/`) is a **separate program** under GPL-3.0-or-later (or MIT), because it links gVisor (Apache-2.0). It must never contain GPL-2.0-only ported code.
   - These count as **aggregation**, not one combined work, so their licenses don't change ours.
   - We still meet each one's terms: we ship their license texts in `licenses/`, offer their corresponding source (a link to the exact tag plus a source archive in each release), and keep them unmodified.
 - **Windows system DLLs** (WFP, RAS, DPAPI) fall under the GPL's system library exception.

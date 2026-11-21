@@ -238,9 +238,11 @@ public sealed partial class ProfilesPage : Page
 
         var torRadio = new RadioButton { Content = Strings.T("tor_kind_tor"), GroupName = "SidecarKind", IsChecked = true };
         var psiphonRadio = new RadioButton { Content = Strings.T("tor_kind_psiphon"), GroupName = "SidecarKind" };
+        var openconnectRadio = new RadioButton { Content = Strings.T("tor_kind_openconnect"), GroupName = "SidecarKind" };
         var kindRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
         kindRow.Children.Add(torRadio);
         kindRow.Children.Add(psiphonRadio);
+        kindRow.Children.Add(openconnectRadio);
 
         var directRadio = new RadioButton { Content = Strings.T("tor_mode_direct"), GroupName = "TorMode", IsChecked = true };
         var bridgesRadio = new RadioButton { Content = Strings.T("tor_mode_bridges"), GroupName = "TorMode" };
@@ -285,6 +287,63 @@ public sealed partial class ProfilesPage : Page
         psiphonPanel.Children.Add(regionBox);
         psiphonPanel.Children.Add(psiphonNameBox);
 
+        var ocHostBox = new TextBox
+        {
+            Header = Strings.T("oc_host_label"),
+            PlaceholderText = Strings.T("oc_host_placeholder"),
+        };
+        var ocPortBox = new TextBox
+        {
+            Header = Strings.T("oc_port_label"),
+            PlaceholderText = "443",
+            Text = "443",
+        };
+        var ocProtocolBox = new ComboBox
+        {
+            Header = Strings.T("oc_protocol_label"),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        ocProtocolBox.Items.Add(new ComboBoxItem { Content = "AnyConnect", Tag = "anyconnect" });
+        ocProtocolBox.Items.Add(new ComboBoxItem { Content = "GlobalProtect", Tag = "gp" });
+        ocProtocolBox.Items.Add(new ComboBoxItem { Content = "Fortinet", Tag = "fortinet" });
+        ocProtocolBox.Items.Add(new ComboBoxItem { Content = "Pulse", Tag = "pulse" });
+        ocProtocolBox.SelectedIndex = 0;
+
+        var ocUserBox = new TextBox
+        {
+            Header = Strings.T("oc_user_label"),
+            PlaceholderText = Strings.T("oc_user_placeholder"),
+        };
+        var ocPassBox = new PasswordBox
+        {
+            Header = Strings.T("oc_pass_label"),
+        };
+        var ocAuthGroupBox = new TextBox
+        {
+            Header = Strings.T("oc_authgroup_label"),
+            PlaceholderText = Strings.T("oc_authgroup_placeholder"),
+        };
+        var ocServerCertBox = new TextBox
+        {
+            Header = Strings.T("oc_servercert_label"),
+            PlaceholderText = Strings.T("oc_servercert_placeholder"),
+        };
+        var ocNameBox = new TextBox
+        {
+            Header = Strings.T("tor_name_label"),
+            PlaceholderText = Strings.T("oc_name_placeholder"),
+        };
+
+        var openconnectPanel = new StackPanel { Spacing = 10, Visibility = Visibility.Collapsed };
+        openconnectPanel.Children.Add(ocHostBox);
+        openconnectPanel.Children.Add(ocPortBox);
+        openconnectPanel.Children.Add(ocProtocolBox);
+        openconnectPanel.Children.Add(ocUserBox);
+        openconnectPanel.Children.Add(ocPassBox);
+        openconnectPanel.Children.Add(ocAuthGroupBox);
+        openconnectPanel.Children.Add(ocServerCertBox);
+        openconnectPanel.Children.Add(ocNameBox);
+
         var errorText = new TextBlock
         {
             Foreground = Theme.Brush("SystemFillColorCriticalBrush"),
@@ -295,14 +354,18 @@ public sealed partial class ProfilesPage : Page
         void SyncVisibility()
         {
             var isTor = torRadio.IsChecked == true;
+            var isPsiphon = psiphonRadio.IsChecked == true;
+            var isOpenConnect = openconnectRadio.IsChecked == true;
             torPanel.Visibility = isTor ? Visibility.Visible : Visibility.Collapsed;
-            psiphonPanel.Visibility = isTor ? Visibility.Collapsed : Visibility.Visible;
+            psiphonPanel.Visibility = isPsiphon ? Visibility.Visible : Visibility.Collapsed;
+            openconnectPanel.Visibility = isOpenConnect ? Visibility.Visible : Visibility.Collapsed;
             bridgesBox.Visibility = bridgesRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             errorText.Visibility = Visibility.Collapsed;
         }
 
         torRadio.Checked += (_, _) => SyncVisibility();
         psiphonRadio.Checked += (_, _) => SyncVisibility();
+        openconnectRadio.Checked += (_, _) => SyncVisibility();
         directRadio.Checked += (_, _) => SyncVisibility();
         bridgesRadio.Checked += (_, _) => SyncVisibility();
 
@@ -310,6 +373,7 @@ public sealed partial class ProfilesPage : Page
         root.Children.Add(kindRow);
         root.Children.Add(torPanel);
         root.Children.Add(psiphonPanel);
+        root.Children.Add(openconnectPanel);
         root.Children.Add(errorText);
 
         string? builtUri = null;
@@ -317,7 +381,11 @@ public sealed partial class ProfilesPage : Page
         {
             XamlRoot = XamlRoot,
             Title = Strings.T("tor_psiphon_title"),
-            Content = root,
+            Content = new ScrollViewer
+            {
+                Content = root,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            },
             PrimaryButtonText = Strings.T("btn_add"),
             CloseButtonText = Strings.T("btn_cancel"),
             DefaultButton = ContentDialogButton.Primary,
@@ -327,7 +395,17 @@ public sealed partial class ProfilesPage : Page
         {
             var (uri, err) = torRadio.IsChecked == true
                 ? BuildTorUri(bridgesRadio.IsChecked == true, bridgesBox.Text, torNameBox.Text)
-                : BuildPsiphonUri(regionBox.Text, psiphonNameBox.Text);
+                : psiphonRadio.IsChecked == true
+                    ? BuildPsiphonUri(regionBox.Text, psiphonNameBox.Text)
+                    : BuildOpenConnectUri(
+                        ocHostBox.Text,
+                        ocPortBox.Text,
+                        (ocProtocolBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "anyconnect",
+                        ocUserBox.Text,
+                        ocPassBox.Password,
+                        ocAuthGroupBox.Text,
+                        ocServerCertBox.Text,
+                        ocNameBox.Text);
             if (err is not null)
             {
                 errorText.Text = err;
@@ -420,6 +498,99 @@ public sealed partial class ProfilesPage : Page
         }
 
         var uri = $"psiphon://{host}";
+        if (name.Length > 0)
+        {
+            uri += "#" + Uri.EscapeDataString(name);
+        }
+        return (uri, null);
+    }
+
+    private static bool IsCleanOpenConnectField(string value) =>
+        !value.StartsWith('-')
+        && !value.Any(c => char.IsControl(c) || c is '"' or '\'');
+
+    private static (string? Uri, string? Error) BuildOpenConnectUri(
+        string rawHost,
+        string rawPort,
+        string protocol,
+        string rawUser,
+        string rawPass,
+        string rawAuthGroup,
+        string rawServerCert,
+        string rawName)
+    {
+        var host = rawHost.Trim();
+        var isBracketedV6 = host.StartsWith('[') && host.EndsWith(']') && host.Length > 2;
+        var hostInner = isBracketedV6 ? host[1..^1] : host;
+        if (hostInner.Length == 0
+            || hostInner.StartsWith('-')
+            || hostInner.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c is '"' or '\'' or '/' or '@' or '?' or '#' or '\\' or '[' or ']'))
+        {
+            return (null, Strings.T("oc_err_bad_host"));
+        }
+
+        var portText = rawPort.Trim();
+        if (portText.Length == 0) portText = "443";
+        if (!ushort.TryParse(portText, out var port) || port == 0)
+        {
+            return (null, Strings.T("oc_err_bad_port"));
+        }
+
+        var user = rawUser.Trim();
+        var authGroup = rawAuthGroup.Trim();
+        var serverCert = rawServerCert.Trim();
+        if ((user.Length > 0 && !IsCleanOpenConnectField(user))
+            || (authGroup.Length > 0 && !IsCleanOpenConnectField(authGroup))
+            || (serverCert.Length > 0 && !IsCleanOpenConnectField(serverCert)))
+        {
+            return (null, Strings.T("oc_err_bad_field"));
+        }
+
+        if (rawPass.Any(char.IsControl))
+        {
+            return (null, Strings.T("oc_err_bad_pass"));
+        }
+
+        var name = rawName.Trim();
+        if (name.Any(c => char.IsControl(c) || c is '"' or '\''))
+        {
+            return (null, Strings.T("tor_err_bad_name"));
+        }
+
+        var userInfo = "";
+        if (user.Length > 0 && rawPass.Length > 0)
+        {
+            userInfo = $"{Uri.EscapeDataString(user)}:{Uri.EscapeDataString(rawPass)}@";
+        }
+        else if (user.Length > 0)
+        {
+            userInfo = $"{Uri.EscapeDataString(user)}@";
+        }
+        else if (rawPass.Length > 0)
+        {
+            userInfo = $":{Uri.EscapeDataString(rawPass)}@";
+        }
+
+        var hostPart = isBracketedV6 ? $"[{hostInner}]" : Uri.EscapeDataString(hostInner);
+        var query = new List<string>();
+        if (!string.IsNullOrEmpty(protocol))
+        {
+            query.Add("protocol=" + Uri.EscapeDataString(protocol));
+        }
+        if (authGroup.Length > 0)
+        {
+            query.Add("authgroup=" + Uri.EscapeDataString(authGroup));
+        }
+        if (serverCert.Length > 0)
+        {
+            query.Add("servercert=" + Uri.EscapeDataString(serverCert));
+        }
+
+        var uri = $"openconnect://{userInfo}{hostPart}:{port}";
+        if (query.Count > 0)
+        {
+            uri += "?" + string.Join("&", query);
+        }
         if (name.Length > 0)
         {
             uri += "#" + Uri.EscapeDataString(name);

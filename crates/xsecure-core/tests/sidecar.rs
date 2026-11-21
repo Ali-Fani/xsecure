@@ -2,8 +2,9 @@
 
 use serde_json::Value;
 use xsecure_core::{
-    Profile, Protocol, Security, SidecarConfigError, TlsFragment, Transport, build_psiphon_config,
-    build_tor_config, build_xray_config,
+    AmneziaWgParams, OpenConnectProto, Profile, Protocol, Security, SidecarConfigError, TlsFragment,
+    Transport, build_awg_config, build_openconnect_config, build_psiphon_config, build_tor_config,
+    build_xray_config, openconnect_stdin_secret,
 };
 
 fn tls() -> Security {
@@ -176,4 +177,121 @@ fn psiphon_config_generation_and_guards() {
         build_psiphon_config(&bad_region, 11080, "data"),
         Err(SidecarConfigError::InvalidValue("psiphon region"))
     );
+}
+
+#[test]
+fn awg_config_generation_and_validation() {
+    let awg = Profile {
+        name: "AWG".into(),
+        server: "2001:db8::1".into(),
+        port: 51820,
+        protocol: Protocol::AmneziaWg {
+            private_key: "PRIV=".into(),
+            peer_public_key: "PUB=".into(),
+            pre_shared_key: Some("PSK=".into()),
+            local_addresses: vec!["10.8.1.2/32".into(), "fd00::2/128".into()],
+            mtu: Some(1420),
+            awg: AmneziaWgParams {
+                jc: Some(4),
+                jmin: Some(40),
+                jmax: Some(70),
+                s1: Some(15),
+                s2: Some(25),
+                h1: Some(100),
+                h2: Some(200),
+                h3: Some(300),
+                h4: Some(400),
+            },
+        },
+    };
+    let files = build_awg_config(&awg, 11820, "awguser", "awgpass").unwrap();
+    assert_eq!(files.files.len(), 1);
+    assert_eq!(files.files[0].0, "awg.json");
+    let cfg: Value = serde_json::from_slice(&files.files[0].1).unwrap();
+    assert_eq!(cfg["listen"], "127.0.0.1:11820");
+    assert_eq!(cfg["username"], "awguser");
+    assert_eq!(cfg["password"], "awgpass");
+    assert_eq!(cfg["private_key"], "PRIV=");
+    assert_eq!(cfg["peer_public_key"], "PUB=");
+    assert_eq!(cfg["pre_shared_key"], "PSK=");
+    assert_eq!(cfg["endpoint"], "[2001:db8::1]:51820");
+    assert_eq!(cfg["local_addresses"], serde_json::json!(["10.8.1.2/32", "fd00::2/128"]));
+    assert_eq!(cfg["mtu"], 1420);
+    assert_eq!(cfg["jc"], 4);
+    assert_eq!(cfg["jmin"], 40);
+    assert_eq!(cfg["jmax"], 70);
+    assert_eq!(cfg["s1"], 15);
+    assert_eq!(cfg["s2"], 25);
+    assert_eq!(cfg["h1"], 100);
+    assert_eq!(cfg["h2"], 200);
+    assert_eq!(cfg["h3"], 300);
+    assert_eq!(cfg["h4"], 400);
+
+    let bad_j = Profile {
+        name: "Bad".into(),
+        server: "1.2.3.4".into(),
+        port: 51820,
+        protocol: Protocol::AmneziaWg {
+            private_key: "PRIV=".into(),
+            peer_public_key: "PUB=".into(),
+            pre_shared_key: None,
+            local_addresses: vec![],
+            mtu: None,
+            awg: AmneziaWgParams { jmin: Some(80), jmax: Some(40), ..Default::default() },
+        },
+    };
+    assert_eq!(
+        build_awg_config(&bad_j, 11820, "u", "p"),
+        Err(SidecarConfigError::InvalidValue("jmin > jmax"))
+    );
+}
+
+#[test]
+fn openconnect_config_stdin_secret_and_guards() {
+    let oc = Profile {
+        name: "OC".into(),
+        server: "vpn.example.com".into(),
+        port: 443,
+        protocol: Protocol::OpenConnect {
+            protocol: OpenConnectProto::GlobalProtect,
+            username: Some("alice".into()),
+            password: Some("super-secret".into()),
+            authgroup: Some("corp".into()),
+            servercert: Some("pin-sha256:AbCdEf=".into()),
+        },
+    };
+    let files = build_openconnect_config(&oc).unwrap();
+    assert_eq!(files.files.len(), 1);
+    assert_eq!(files.files[0].0, "openconnect.conf");
+    let text = String::from_utf8(files.files[0].1.clone()).unwrap();
+    assert!(text.contains("protocol=gp\n"));
+    assert!(text.contains("non-inter\n"));
+    assert!(text.contains("passwd-on-stdin\n"));
+    assert!(text.contains("user=alice\n"));
+    assert!(text.contains("authgroup=corp\n"));
+    assert!(text.contains("servercert=pin-sha256:AbCdEf=\n"));
+    assert!(!text.contains("super-secret"), "password must never be written to openconnect.conf");
+    assert_eq!(openconnect_stdin_secret(&oc), Some("super-secret"));
+
+    for (server, user, group, cert) in [
+        ("-evil.com", None, None, None),
+        ("vpn.example.com", Some("-flag"), None, None),
+        ("vpn.example.com", Some("a=b"), None, None),
+        ("vpn.example.com", None, Some("a\nb"), None),
+        ("vpn.example.com", None, None, Some("-cert")),
+    ] {
+        let bad = Profile {
+            name: "Bad".into(),
+            server: server.into(),
+            port: 443,
+            protocol: Protocol::OpenConnect {
+                protocol: OpenConnectProto::AnyConnect,
+                username: user.map(String::from),
+                password: None,
+                authgroup: group.map(String::from),
+                servercert: cert.map(String::from),
+            },
+        };
+        assert!(build_openconnect_config(&bad).is_err(), "expected error for ({server}, {user:?}, {group:?}, {cert:?})");
+    }
 }

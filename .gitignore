@@ -6,3 +6,4 @@
 ui/windows/**/bin/
 ui/windows/**/obj/
 /extensions/browser/dist/
+/helpers/xsecure-awg/*.exe

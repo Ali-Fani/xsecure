@@ -492,3 +492,133 @@ fn tor_and_psiphon_links_and_injection_guards() {
         assert!(parse_link(bad).is_err(), "should fail: {bad:?}");
     }
 }
+
+#[test]
+fn amneziawg_conf_awg_and_vpn_links() {
+    use xsecure_core::{AmneziaWgParams, EngineKind, SidecarKind};
+
+    let awg_conf = r#"
+[Interface]
+PrivateKey = PRIVKEY=
+Address = 10.8.1.2/32, fd00::2/128
+MTU = 1420
+jc = 4
+Jmin = 40
+jmax = 70
+S1 = 15
+S2 = 25
+H1 = 100
+H2 = 200
+H3 = 300
+H4 = 400
+
+[Peer]
+PublicKey = PUBKEY=
+PresharedKey = PSK=
+Endpoint = [2001:db8::2]:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+"#;
+    let p = parse_wireguard_conf(awg_conf, "Amnezia Home").unwrap();
+    assert_eq!(p.engine(), EngineKind::Sidecar(SidecarKind::AmneziaWg));
+    assert_eq!(p.engine_name(), "xsecure-awg");
+    assert_eq!(p.protocol_name(), "amneziawg");
+    assert!(p.supports_udp());
+    assert_eq!(
+        p.protocol,
+        Protocol::AmneziaWg {
+            private_key: "PRIVKEY=".into(),
+            peer_public_key: "PUBKEY=".into(),
+            pre_shared_key: Some("PSK=".into()),
+            local_addresses: vec!["10.8.1.2/32".into(), "fd00::2/128".into()],
+            mtu: Some(1420),
+            awg: AmneziaWgParams {
+                jc: Some(4),
+                jmin: Some(40),
+                jmax: Some(70),
+                s1: Some(15),
+                s2: Some(25),
+                h1: Some(100),
+                h2: Some(200),
+                h3: Some(300),
+                h4: Some(400),
+            },
+        }
+    );
+
+    // Round-trip awg:// export -> parse
+    let exported = to_link(&p);
+    assert!(exported.starts_with("awg://"));
+    assert_eq!(ok(&exported), p);
+
+    // jmin > jmax rejected in both .conf and awg://
+    assert!(parse_wireguard_conf("[Interface]\nPrivateKey=a\nJmin=80\nJmax=40\n[Peer]\nPublicKey=b\nEndpoint=1.2.3.4:1\n", "x").is_err());
+    assert!(parse_link("awg://PRIV@1.2.3.4:51820?publickey=PUB&jmin=80&jmax=40").is_err());
+
+    // vpn:// uncompressed JSON with containers -> awg -> last_config
+    let vpn_json = serde_json::json!({
+        "description": "Amnezia JSON",
+        "containers": [{
+            "container": "amnezia-awg",
+            "awg": { "last_config": awg_conf }
+        }]
+    });
+    let vpn_url = format!("vpn://{}", URL_SAFE_NO_PAD.encode(vpn_json.to_string()));
+    let p_vpn = ok(&vpn_url);
+    assert_eq!(p_vpn.name, "Amnezia JSON");
+    assert_eq!(p_vpn.protocol, p.protocol);
+
+    // vpn:// Qt qCompress binary framing -> clear error mentioning .conf or awg://
+    let qcompress_bytes: Vec<u8> = vec![0x00, 0x00, 0x00, 0x20, 0x78, 0x9c, 0xff, 0x00, 0xfe];
+    let qcompress_url = format!("vpn://{}", URL_SAFE_NO_PAD.encode(&qcompress_bytes));
+    let err = parse_link(&qcompress_url).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains(".conf") && msg.contains("awg://"), "unexpected error: {msg}");
+}
+
+#[test]
+fn openconnect_links_round_trip_and_guards() {
+    use xsecure_core::{EngineKind, OpenConnectProto, SidecarKind};
+
+    let oc = ok("openconnect://alice:s%40cret@vpn.example.com:8443?protocol=gp&authgroup=corp&servercert=pin-sha256%3Aabc%3D#CorpVPN");
+    assert_eq!(oc.engine(), EngineKind::Sidecar(SidecarKind::OpenConnect));
+    assert!(!oc.supports_udp());
+    assert_eq!(oc.engine_name(), "openconnect");
+    assert_eq!(oc.protocol_name(), "openconnect");
+    assert_eq!(oc.port, 8443);
+    assert_eq!(
+        oc.protocol,
+        Protocol::OpenConnect {
+            protocol: OpenConnectProto::GlobalProtect,
+            username: Some("alice".into()),
+            password: Some("s@cret".into()),
+            authgroup: Some("corp".into()),
+            servercert: Some("pin-sha256:abc=".into()),
+        }
+    );
+    assert_eq!(ok(&to_link(&oc)), oc);
+
+    let default_port = ok("openconnect://vpn.example.com");
+    assert_eq!(default_port.port, 443);
+    assert_eq!(
+        default_port.protocol,
+        Protocol::OpenConnect {
+            protocol: OpenConnectProto::AnyConnect,
+            username: None,
+            password: None,
+            authgroup: None,
+            servercert: None,
+        }
+    );
+
+    for bad in [
+        "openconnect://-admin@vpn.example.com",
+        "openconnect://alice@-vpn.example.com",
+        "openconnect://alice@vpn.example.com?authgroup=-flag",
+        "openconnect://alice@vpn.example.com?servercert=-flag",
+        "openconnect://alice@vpn.example.com?authgroup=a%0Ab",
+        "openconnect://alice@vpn.example.com?servercert=pin%22quote",
+        "openconnect://alice@vpn.example.com?protocol=unknown",
+    ] {
+        assert!(parse_link(bad).is_err(), "should fail: {bad:?}");
+    }
+}

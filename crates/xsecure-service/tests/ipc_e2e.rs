@@ -918,3 +918,105 @@ fn sidecar_profiles_metadata_and_missing_binary() {
     handle.stop();
     t.join().unwrap();
 }
+
+#[test]
+fn m3a_amneziawg_and_openconnect_profiles() {
+    watchdog(30);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let has_singbox = engine_dir().join("sing-box.exe").is_file();
+    let server = if has_singbox {
+        start(&pipe).unwrap()
+    } else {
+        start_in(&pipe, tmp("state"), tmp("empty-engines")).unwrap()
+    };
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let awg_conf = concat!(
+        "[Interface]\n",
+        "PrivateKey = cHJpdmF0ZWtleTFjb25mMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=\n",
+        "Address = 10.8.0.2/32\n",
+        "Jc = 4\n",
+        "Jmin = 40\n",
+        "Jmax = 70\n",
+        "S1 = 15\n",
+        "S2 = 25\n",
+        "H1 = 100\n",
+        "H2 = 200\n",
+        "H3 = 300\n",
+        "H4 = 400\n",
+        "[Peer]\n",
+        "PublicKey = cHVibGlja2V5MWNvbmYxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ=\n",
+        "Endpoint = 198.51.100.10:51820\n",
+    );
+    let imp_conf = c.call("profiles.import", json!({ "text": awg_conf })).unwrap();
+    assert_eq!(imp_conf["added"].as_array().unwrap().len(), 1, "{imp_conf}");
+
+    let links = concat!(
+        "awg://bmV3c2VjcmV0a2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY=@203.0.113.20:51821?pk=cGVlcnB1YmxpY2tleTEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2&addr=10.9.0.2/32&jc=5#MyAwgLink\n",
+        "openconnect://user:SECRET@vpn.example.com:443?protocol=gp&authgroup=staff#Corp\n",
+    );
+    let imp_links = c.call("profiles.import", json!({ "text": links })).unwrap();
+    assert_eq!(imp_links["added"].as_array().unwrap().len(), 2, "{imp_links}");
+    assert_eq!(imp_links["errors"].as_array().unwrap().len(), 0, "{imp_links}");
+
+    let list = c.call("profiles.list", json!({})).unwrap();
+    let list_json = serde_json::to_string(&list).unwrap();
+    assert!(!list_json.contains("SECRET"), "password leaked in profiles.list: {list_json}");
+    assert!(
+        !list_json.contains("cHJpdmF0ZWtleTFjb25mMTIzNDU2Nzg5MDEyMzQ1Njc4OTA="),
+        "private key leaked in profiles.list: {list_json}"
+    );
+    assert!(
+        !list_json.contains("bmV3c2VjcmV0a2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY="),
+        "private key leaked in profiles.list: {list_json}"
+    );
+
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "{list}");
+
+    let awg_profiles: Vec<_> = arr.iter().filter(|p| p["engine"] == "xsecure-awg").collect();
+    assert_eq!(awg_profiles.len(), 2, "{list}");
+    for p in &awg_profiles {
+        assert_eq!(p["tcp_only"], false, "{p}");
+        let exported = c.call("profiles.export", json!({ "id": p["id"] })).unwrap()["link"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(exported.starts_with("awg://"), "{exported}");
+    }
+
+    let oc = arr.iter().find(|p| p["engine"] == "openconnect").unwrap();
+    assert_eq!(oc["tcp_only"], true, "{oc}");
+    let oc_exported = c.call("profiles.export", json!({ "id": oc["id"] })).unwrap()["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(oc_exported.starts_with("openconnect://"), "{oc_exported}");
+
+    let err_awg = c
+        .call("connect", json!({ "profile_id": awg_profiles[0]["id"], "mode": "system_proxy" }))
+        .unwrap_err();
+    if has_singbox {
+        assert!(err_awg.contains("not bundled or pinned"), "{err_awg}");
+    } else {
+        assert!(!err_awg.is_empty());
+    }
+    assert_eq!(c.call("status", json!({})).unwrap()["state"], "failed");
+
+    let err_oc = c
+        .call("connect", json!({ "profile_id": oc["id"], "mode": "system_proxy" }))
+        .unwrap_err();
+    if has_singbox {
+        assert!(err_oc.contains("not bundled or pinned"), "{err_oc}");
+    } else {
+        assert!(!err_oc.is_empty());
+    }
+    assert_eq!(c.call("status", json!({})).unwrap()["state"], "failed");
+
+    handle.stop();
+    t.join().unwrap();
+}

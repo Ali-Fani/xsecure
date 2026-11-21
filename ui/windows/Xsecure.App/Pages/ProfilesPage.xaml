@@ -15,7 +15,7 @@
         <TextBlock Text="Import" Style="{ThemeResource BodyStrongTextBlockStyle}" />
         <TextBlock TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                   Text="Paste share links or WireGuard .conf: vless://, vmess://, trojan://, ss://, hysteria2://, hysteria://, tuic://, wireguard://, ssh://, anytls://, shadowtls://, socks5://, https://." />
+                   Text="Paste share links or WireGuard / AmneziaWG .conf: vless://, vmess://, trojan://, ss://, hysteria2://, hysteria://, tuic://, wireguard://, awg://, ssh://, anytls://, shadowtls://, socks5://, https://, openconnect://." />
         <TextBox x:Name="ImportBox" AcceptsReturn="True" TextWrapping="Wrap" Height="96"
                  AutomationProperties.Name="Import links"
                  FontFamily="Consolas" PlaceholderText="vless://uuid@host:443?...#name" />
@@ -24,7 +24,7 @@
                   Click="OnImport" />
           <Button x:Name="PasteButton" Content="Paste clipboard" Click="OnPasteClipboard" />
           <Button x:Name="ImportFileButton" Content="Import .conf…" Click="OnImportFile" />
-          <Button x:Name="AddTorPsiphonButton" Content="Add Tor / Psiphon…" Click="OnAddTorPsiphon" />
+          <Button x:Name="AddTorPsiphonButton" Content="Add Tor / Psiphon / OpenConnect…" Click="OnAddTorPsiphon" />
           <Button x:Name="ClearButton" Content="Clear" Click="OnClear" />
         </StackPanel>
         <InfoBar x:Name="ImportBar" IsOpen="False" IsClosable="True" />

@@ -177,9 +177,20 @@ fn open_verified_exe(exe: &Path, want: &str) -> Result<File, String> {
 
 /// Spawns `cmd` suspended, assigns it to `job`, and resumes its main thread.
 pub(crate) fn spawn_in_job(cmd: &mut Command, job: &Job, label: &str) -> Result<Child, String> {
+    spawn_in_job_with_stdin(cmd, job, label, None)
+}
+
+/// Spawns `cmd` suspended, assigns it to `job`, resumes its main thread, and optionally writes `stdin_bytes` + `\n` before closing stdin.
+pub(crate) fn spawn_in_job_with_stdin(
+    cmd: &mut Command,
+    job: &Job,
+    label: &str,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Child, String> {
+    let stdin_cfg = if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() };
     let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-        .stdin(Stdio::null())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -202,6 +213,19 @@ pub(crate) fn spawn_in_job(cmd: &mut Command, job: &Job, label: &str) -> Result<
         let _ = child.kill();
         let _ = child.wait();
         return Err(e);
+    }
+    if let Some(secret) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let mut buf = Vec::with_capacity(secret.len() + 1);
+        buf.extend_from_slice(secret);
+        buf.push(b'\n');
+        if let Err(e) = stdin.write_all(&buf).and_then(|()| stdin.flush()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("write {label} stdin: {e}"));
+        }
+        // ChildStdin drops here so EOF reaches the child immediately.
     }
     Ok(child)
 }

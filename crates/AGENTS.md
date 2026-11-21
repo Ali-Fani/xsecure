@@ -7,18 +7,20 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 ### `crates/xsecure-core` (pure model, zero OS calls)
 - `src/lib.rs`: Public re-exports.
 - `src/profile.rs`: `Profile`, `Protocol` (`Vless`, `Vmess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `Hysteria`, `Tuic`, `WireGuard`, `Ssh`, `AnyTls`, `ShadowTls`, `Naive`, `Socks`, `Http`, `XhttpVless`, `Tor`, `Psiphon`, `AmneziaWg`, `OpenConnect`, `OpenVpn`, `IkeV2`), `Security`, `Transport` (`Tcp`, `Ws`, `Grpc`, `Http2`, `HttpUpgrade`, `Quic`), `mux: bool`.
-- `src/protocol.rs`: Maps `Protocol` -> `ProtocolKind` (`SingBox` / `Sidecar` / `KernelTunnel`).
-- `src/links/mod.rs`, `vmess.rs`, `wireguard.rs`, `export.rs`: Share-link parsers (`parse_link`, `parse_many`), WireGuard `.conf` parser (`parse_wireguard_conf`), canonical link exporter (`to_link`).
+- `src/protocol.rs`: Maps `Protocol` -> `SidecarKind` / `EngineKind` / `ProtocolKind` (`SingBox` / `Sidecar` / `KernelTunnel`).
+- `src/links/{mod,vmess,wireguard,tor,amnezia,export}.rs`: Share-link parsers (`parse_link`, `parse_many`), WG/AWG `.conf` parser (`parse_wireguard_conf`), canonical exporter (`to_link`).
+- `src/sidecar/{mod,xray,tor,psiphon,awg,openconnect}.rs`: Pure sidecar config builders (`SidecarFiles`) and `openconnect_stdin_secret`.
 - `src/split_tunnel.rs`: `SplitMode` (`Off`, `Include`, `Exclude`), `SplitTunnel`, `AppMatch`, `DomainMatch`, `RouteMatch`, `match_host`.
 - `src/singbox/mod.rs`, `outbound.rs`: sing-box 1.14 config builders (`build_config`, `build_group_config`, `build_urltest_config`, `build_user_rule_sets`), validators (`validate_dns_url`, `validate_split`, `validate_rule_set_template`).
-- `tests/links.rs`, `tests/singbox.rs`, `tests/golden/*.json`: Link/conf round-trip tests, 5,500+ fuzz inputs, golden JSON diffs, and `sing-box check` verification.
+- `tests/{links,sidecar,singbox}.rs`, `tests/golden/*.json`: Link/conf/sidecar tests, 5,500+ fuzz inputs, golden JSON diffs, and `sing-box check` verification.
 
 ### `crates/xsecure-ipc` (wire protocol v1)
 - `src/lib.rs`: `PROTOCOL_VERSION = 1`, `Request`, `Response`, `Event`, DTO structs/enums (`Settings`, `Status`, `ProfileSummary`, `RoutingSet`, `ConnectionInfo`, `LogEntry`, etc.), and `schema()` (gated by `feature = "schema"`).
 - `tests/schema.rs`: Fails if `docs/ipc-schema.json` drifts. Regenerate with `$env:UPDATE_SCHEMA="1"; cargo test -p xsecure-ipc --locked`.
 
 ### `crates/xsecure-service` (privileged Windows service)
-- `src/main.rs`: SCM service entrypoint (`run_service`, `early_stop` flag) and `--console` / `--cleanup-killswitch` / `--killswitch-status`.
+- `src/main.rs` & `src/service_ctl.rs`: SCM service entrypoint (`run_service`, `early_stop`), `--console` / `--cleanup-killswitch` / `--killswitch-status`, and `--install` / `--start` / `--stop` / `--uninstall` / `--status`.
+- `src/sidecar.rs`: `Sidecar` trait & `RunningSidecar` supervision (`XraySidecar`, `TorSidecar`, `PsiphonSidecar`, `AmneziaWgSidecar`, `OpenConnectSidecar`) with SHA-256 `FILE_SHARE_READ` locks & Job-Object capture.
 - `src/log.rs`: 500-entry ring buffer, file logger (`service-YYYYMMDD.log`), stderr mirror in `--console`, live listener hook (drop ring lock before invoking callback).
 - `src/store.rs`: Atomic encrypted `%ProgramData%\xsecure\state.bin` (`protect`/`unprotect`), `dpapi::secure_dir` (logs Windows Event Log warning if wiping an untrusted-owner dir), `import_links` deduplication, `add_from_links` (used by `tests/store.rs`), routing/subscription/settings storage.
 - `src/killswitch.rs`, `src/winsec.rs`, `src/netif.rs`: WFP persistent/session filters, pipe DACL/SDDL, adapter LUID lookup & conflicting VPN detection.

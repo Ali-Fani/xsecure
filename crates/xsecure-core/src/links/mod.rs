@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
 
+mod amnezia;
 mod export;
 mod tor;
 mod vmess;
@@ -135,6 +136,9 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
         "https" => http_proxy(s, true),
         "tor" => tor::parse_tor_url(s),
         "psiphon" => psiphon(s),
+        "awg" => amnezia::parse_awg_link(s),
+        "vpn" => amnezia::parse_vpn_link(rest),
+        "openconnect" => amnezia::parse_openconnect_link(s),
         other => Err(LinkError::UnknownScheme(other.chars().take(16).collect())),
     }
 }
