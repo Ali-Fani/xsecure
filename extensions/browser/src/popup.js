@@ -38,7 +38,13 @@ const ui = {
   relatedList: document.getElementById("related-list"),
   toggleBrowserOnly: document.getElementById("toggle-browser-only"),
   toggleWebRtc: document.getElementById("toggle-webrtc"),
+  extVersion: document.getElementById("ext-version"),
 };
+
+if (ui.extVersion && typeof chrome !== "undefined" && chrome.runtime?.getManifest) {
+  const v = chrome.runtime.getManifest()?.version;
+  if (v) ui.extVersion.textContent = `v${v}`;
+}
 
 let snapshot = null;
 let selectedProfileId = "__auto__";

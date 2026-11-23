@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -170,6 +171,18 @@ test("manifests and generated PNG icons are valid", () => {
   assert.equal(chromeManifest.background.service_worker, "background.js");
   assert.equal(chromeManifest.permissions.includes("proxy"), true);
   assert.equal(chromeManifest.optional_permissions.includes("proxy"), false);
+  assert.equal(typeof chromeManifest.key, "string");
+  const keyHash = crypto
+    .createHash("sha256")
+    .update(Buffer.from(chromeManifest.key, "base64"))
+    .digest();
+  let derivedId = "";
+  for (let i = 0; i < 16; i++) {
+    const b = keyHash[i];
+    derivedId +=
+      String.fromCharCode(97 + (b >> 4)) + String.fromCharCode(97 + (b & 0xf));
+  }
+  assert.equal(derivedId, "oinemcpmkkflojighiaoanmgghbfnkma");
   assert.equal(firefoxManifest.manifest_version, 3);
   assert.deepEqual(firefoxManifest.background.scripts, ["background.js"]);
   assert.equal(

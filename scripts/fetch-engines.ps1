@@ -67,13 +67,32 @@ try {
         if ($selected.Count -gt 0 -and ($selected -notcontains $name)) { continue }
 
         $e = $engines[$name]
+        $primaryExeName = if ($e.ContainsKey('exe_name') -and $e.exe_name.Trim() -ne '') { $e.exe_name.Trim() } else { "$name.exe" }
+        $exe            = Join-Path $binDir $primaryExeName
+        $sidecar        = Join-Path $binDir "$name.sha256"
+
+        if ($e.ContainsKey('source') -and $e.source.Trim().ToLowerInvariant() -eq 'local') {
+            if (-not $e.ContainsKey('version')) { Fail "${name}: missing 'version' in versions.toml" }
+            if (Test-Path -LiteralPath $exe) {
+                $actualExe = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($e.ContainsKey('exe_sha256') -and $e.exe_sha256.Trim() -ne '') {
+                    $pinnedExe = $e.exe_sha256.Trim().ToLowerInvariant()
+                    if ($actualExe -ne $pinnedExe) {
+                        Fail "${name}: local binary SHA-256 mismatch (pinned $pinnedExe, got $actualExe)"
+                    }
+                }
+                Set-Content -LiteralPath $sidecar -Value $actualExe -Encoding ASCII
+                Write-Host "$name $($e.version): verified local build"
+            } else {
+                Write-Host "$name $($e.version): skipped (local source build; see engines/versions.toml)"
+            }
+            continue
+        }
+
         foreach ($k in 'version', 'asset', 'sha256', 'url') {
             if (-not $e.ContainsKey($k)) { Fail "${name}: missing '$k' in versions.toml" }
         }
         $pinned         = $e.sha256.ToLowerInvariant()
-        $primaryExeName = if ($e.ContainsKey('exe_name') -and $e.exe_name.Trim() -ne '') { $e.exe_name.Trim() } else { "$name.exe" }
-        $exe            = Join-Path $binDir $primaryExeName
-        $sidecar        = Join-Path $binDir "$name.sha256"
 
         $extraExes = @()
         if ($e.ContainsKey('extra_exes') -and $e.extra_exes.Trim() -ne '') {

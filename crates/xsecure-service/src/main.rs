@@ -51,7 +51,7 @@ mod win {
     use xsecure_service::{log, log_error, log_info, log_warn};
 
     const NAME: &str = "xsecure";
-    const USAGE: &str = "usage: xsecure-service [--console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --install [--start] [--auto] [--engine-dir <path>] [--install-dir <path>] | --start | --stop | --uninstall [--install-dir <path>] | --status | --cleanup-killswitch | --killswitch-status]";
+    const USAGE: &str = "usage: xsecure-service [--version | -V | --console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --install [--start] [--auto] [--engine-dir <path>] [--install-dir <path>] | --start | --stop | --uninstall [--install-dir <path>] | --status | --cleanup-killswitch | --killswitch-status]";
 
     define_windows_service!(ffi_service_main, service_main);
 
@@ -63,6 +63,8 @@ mod win {
                 eprintln!("not started by the service manager ({e}); use --console for development");
                 std::process::exit(1);
             }
+        } else if args == ["--version"] || args == ["-V"] {
+            println!("xsecure-service {}", env!("CARGO_PKG_VERSION"));
         } else if args[0] == "--console" {
             std::process::exit(match console(&args[1..]) {
                 Ok(()) => 0,
@@ -95,6 +97,8 @@ mod win {
                 Ok(cmd) => std::process::exit(match service_ctl::run(cmd) {
                     Ok(()) => 0,
                     Err(e) => {
+                        log::init(&log::default_dir(), false);
+                        log_error!("service command {args:?} failed: {e}");
                         eprintln!("error: {e}");
                         1
                     }

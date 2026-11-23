@@ -924,11 +924,15 @@ fn m3a_amneziawg_and_openconnect_profiles() {
     watchdog(30);
     let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
     let has_singbox = engine_dir().join("sing-box.exe").is_file();
-    let server = if has_singbox {
-        start(&pipe).unwrap()
-    } else {
-        start_in(&pipe, tmp("state"), tmp("empty-engines")).unwrap()
-    };
+    let test_engines = tmp("m3a-engines");
+    if has_singbox {
+        std::fs::copy(engine_dir().join("sing-box.exe"), test_engines.join("sing-box.exe")).unwrap();
+        let sb_sha = engine_dir().join("sing-box.sha256");
+        if sb_sha.is_file() {
+            std::fs::copy(&sb_sha, test_engines.join("sing-box.sha256")).unwrap();
+        }
+    }
+    let server = start_in(&pipe, tmp("state"), test_engines).unwrap();
     let handle = server.handle();
     let t = std::thread::spawn(move || server.run().unwrap());
 
@@ -1001,7 +1005,7 @@ fn m3a_amneziawg_and_openconnect_profiles() {
         .call("connect", json!({ "profile_id": awg_profiles[0]["id"], "mode": "system_proxy" }))
         .unwrap_err();
     if has_singbox {
-        assert!(err_awg.contains("not bundled or pinned"), "{err_awg}");
+        assert!(err_awg.contains("xsecure-awg.exe"), "{err_awg}");
     } else {
         assert!(!err_awg.is_empty());
     }

@@ -128,6 +128,14 @@ public sealed partial class SettingsPage : Page
         var exe = ServiceControl.FindServiceExe();
         var exeNote = exe ?? Strings.T("svc_exe_missing_note");
         ServiceStateText.Text = $"{Strings.T("svc_state_label")}: {ServiceControl.DescribeState(state)} ({exeNote})";
+        var rawUiVer = System.Reflection.Assembly.GetExecutingAssembly()
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion ?? "0.1.0";
+        var plusIdx = rawUiVer.IndexOf('+');
+        var uiVer = plusIdx >= 0 ? rawUiVer[..plusIdx] : rawUiVer;
+        var svcVer = _client.ServiceVersion ?? Strings.T("settings_version_offline");
+        VersionText.Text = $"{Strings.T("settings_version_ui")}: v{uiVer} · {Strings.T("settings_version_service")}: {( _client.ServiceVersion is not null ? $"v{svcVer}" : svcVer )}";
 
         SvcStartButton.Content = state == WinServiceState.NotInstalled
             ? Strings.T("btn_svc_install_start")

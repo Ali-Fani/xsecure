@@ -26,7 +26,8 @@ const USAGE: &str = "usage: xsecure status | list | import <file> | export <id> 
        xsecure add-openconnect <host[:port]> [--protocol anyconnect|gp|fortinet|pulse|nc|f5|array] [--user <u>] [--pass <p>] [--authgroup <g>] [--servercert <pin>] [--name <n>]
        xsecure subs add <name> <url> [user-agent] | subs list | subs remove <id> | subs refresh [id]
        xsecure ping [id...] | urltest [id...] | killswitch on|off|status | proxy-port [auto|<1024-65535>]
-       xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]";
+       xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]
+       xsecure version | --version | -V";
 
 #[cfg(windows)]
 struct Client {
@@ -466,6 +467,9 @@ fn run(args: &[String]) -> Result<(), String> {
     use serde_json::json;
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
+        ["--version"] | ["-V"] | ["version"] => {
+            println!("xsecure {}", env!("CARGO_PKG_VERSION"));
+        }
         ["status"] => show_status(&parse(Client::open()?.call("status", json!({}))?)?),
         ["list"] => {
             let list: Vec<ipc::ProfileSummary> = parse(Client::open()?.call("profiles.list", json!({}))?)?;

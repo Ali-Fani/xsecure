@@ -249,21 +249,47 @@ function scheduleReconnect() {
   }, delay);
 }
 
+function markPipeDown(reason) {
+  state.pipeConnected = false;
+  state.lastError = reason || "service not running";
+  state.status = { state: "stopped", detail: state.lastError };
+  state.traffic = { up_bps: 0, down_bps: 0 };
+  updateBadge();
+  void syncBrowserPolicies();
+  broadcast({
+    type: "xsecure:connection",
+    pipeConnected: false,
+    nativeMissing: false,
+    lastError: state.lastError,
+  });
+}
+
 function handleNativeMessage(msg) {
   if (!msg || typeof msg !== "object") return;
-  state.pipeConnected = true;
-  state.nativeMissing = false;
-  state.reconnectDelayMs = RECONNECT_MIN_MS;
 
   if (msg.id !== undefined && msg.id !== null) {
     const entry = state.pending.get(msg.id);
-    if (entry) {
-      state.pending.delete(msg.id);
-      clearTimeout(entry.timer);
-      if (msg.error) {
-        const errMsg = typeof msg.error === "string" ? msg.error : msg.error.message || "Native error";
-        entry.reject(new Error(errMsg));
+    if (msg.error) {
+      const errMsg = typeof msg.error === "string" ? msg.error : msg.error.message || "Native error";
+      if (/service not running/i.test(errMsg)) {
+        markPipeDown(errMsg);
       } else {
+        state.pipeConnected = true;
+        state.nativeMissing = false;
+        state.reconnectDelayMs = RECONNECT_MIN_MS;
+      }
+      if (entry) {
+        state.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.reject(new Error(errMsg));
+      }
+    } else {
+      state.pipeConnected = true;
+      state.nativeMissing = false;
+      state.reconnectDelayMs = RECONNECT_MIN_MS;
+      if (entry) {
+        state.pending.delete(msg.id);
+        clearTimeout(entry.timer);
         entry.resolve(msg.result ?? null);
       }
     }
@@ -273,12 +299,41 @@ function handleNativeMessage(msg) {
   const eventName = msg.event || (msg.type === "event" ? msg.name : null);
   const data = msg.data ?? msg.params ?? null;
 
+  if (eventName === "pipe" && data) {
+    if (data.connected === false) {
+      markPipeDown(data.detail || "service not running");
+    } else if (data.connected === true) {
+      state.pipeConnected = true;
+      state.nativeMissing = false;
+      state.lastError = null;
+      state.reconnectDelayMs = RECONNECT_MIN_MS;
+      updateBadge();
+      broadcast({
+        type: "xsecure:connection",
+        pipeConnected: true,
+        nativeMissing: false,
+        lastError: null,
+      });
+      void refreshAll();
+    }
+    return;
+  }
+
   if (eventName === "state" && data) {
+    if (typeof data.detail === "string" && /service not running/i.test(data.detail)) {
+      markPipeDown(data.detail);
+      return;
+    }
+    state.pipeConnected = true;
+    state.nativeMissing = false;
+    state.reconnectDelayMs = RECONNECT_MIN_MS;
     state.status = data;
     updateBadge();
     void syncBrowserPolicies();
     broadcast({ type: "xsecure:state", status: state.status });
   } else if (eventName === "traffic" && data) {
+    state.pipeConnected = true;
+    state.nativeMissing = false;
     state.traffic = {
       up_bps: Number(data.up_bps) || 0,
       down_bps: Number(data.down_bps) || 0,

@@ -134,7 +134,15 @@ function ensureIcons() {
   }
 }
 
-function validateManifest(manifestPath) {
+function readExpectedExtensionVersion() {
+  const versionsPath = path.resolve(__dirname, "..", "..", "versions.toml");
+  if (!fs.existsSync(versionsPath)) return null;
+  const raw = fs.readFileSync(versionsPath, "utf8");
+  const match = raw.match(/\[extension\]\r?\n\s*version\s*=\s*"([^"]+)"/);
+  return match ? match[1] : null;
+}
+
+function validateManifest(manifestPath, expectedVersion) {
   const raw = fs.readFileSync(manifestPath, "utf8");
   const parsed = JSON.parse(raw);
   if (parsed.manifest_version !== 3) {
@@ -142,6 +150,11 @@ function validateManifest(manifestPath) {
   }
   if (!parsed.name || !parsed.version || !parsed.action?.default_popup) {
     throw new Error(`${manifestPath}: missing required fields`);
+  }
+  if (expectedVersion && parsed.version !== expectedVersion) {
+    throw new Error(
+      `${manifestPath}: version "${parsed.version}" does not match versions.toml [extension] "${expectedVersion}"`
+    );
   }
   return parsed;
 }
@@ -159,13 +172,13 @@ function copyDirRecursive(src, dest) {
   }
 }
 
-function buildTarget(targetName, manifestFile) {
+function buildTarget(targetName, manifestFile, expectedVersion) {
   const outDir = path.join(DIST_DIR, targetName);
   fs.rmSync(outDir, { recursive: true, force: true });
   copyDirRecursive(SRC_DIR, outDir);
 
   const manifestSrc = path.join(__dirname, manifestFile);
-  const manifest = validateManifest(manifestSrc);
+  const manifest = validateManifest(manifestSrc, expectedVersion);
   fs.writeFileSync(
     path.join(outDir, "manifest.json"),
     JSON.stringify(manifest, null, 2) + "\n",
@@ -176,7 +189,8 @@ function buildTarget(targetName, manifestFile) {
 }
 
 ensureIcons();
-const chromeOut = buildTarget("chrome", "manifest.chrome.json");
-const firefoxOut = buildTarget("firefox", "manifest.firefox.json");
+const expectedVersion = readExpectedExtensionVersion();
+const chromeOut = buildTarget("chrome", "manifest.chrome.json", expectedVersion);
+const firefoxOut = buildTarget("firefox", "manifest.firefox.json", expectedVersion);
 console.log(`Built Chrome/Edge package: ${chromeOut}`);
 console.log(`Built Firefox package:     ${firefoxOut}`);

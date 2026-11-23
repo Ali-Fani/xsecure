@@ -134,10 +134,12 @@ mod win {
                     Ok(conn) => {
                         pipe = Some(conn);
                         notified_down = false;
+                        send_pipe_event(&out_tx, true, None);
                     }
                     Err(_) => {
                         if !notified_down {
                             send_service_stopped_event(&out_tx);
+                            send_pipe_event(&out_tx, false, Some("service not running"));
                             notified_down = true;
                         }
                         sleep_with_shutdown(&shutdown, Duration::from_millis(RECONNECT_DELAY_MS));
@@ -161,6 +163,7 @@ mod win {
                             let _ = err;
                             pipe = None;
                             send_service_stopped_event(&out_tx);
+                            send_pipe_event(&out_tx, false, Some("service not running"));
                             notified_down = true;
                             break;
                         }
@@ -181,6 +184,7 @@ mod win {
                     if read_available(conn, avail as usize, &out_tx).is_err() {
                         pipe = None;
                         send_service_stopped_event(&out_tx);
+                        send_pipe_event(&out_tx, false, Some("service not running"));
                         notified_down = true;
                         continue;
                     }
@@ -188,6 +192,7 @@ mod win {
                 Err(_) => {
                     pipe = None;
                     send_service_stopped_event(&out_tx);
+                    send_pipe_event(&out_tx, false, Some("service not running"));
                     notified_down = true;
                     continue;
                 }
@@ -358,6 +363,21 @@ mod win {
                 "state": "stopped",
                 "detail": "service not running",
             }
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = out_tx.send(bytes);
+        }
+    }
+
+    fn send_pipe_event(out_tx: &Sender<Vec<u8>>, connected: bool, detail: Option<&str>) {
+        let mut data = serde_json::Map::new();
+        data.insert("connected".to_string(), Value::Bool(connected));
+        if let Some(d) = detail {
+            data.insert("detail".to_string(), Value::String(d.to_string()));
+        }
+        let payload = json!({
+            "event": "pipe",
+            "data": Value::Object(data),
         });
         if let Ok(bytes) = serde_json::to_vec(&payload) {
             let _ = out_tx.send(bytes);

@@ -491,7 +491,9 @@ mod tests {
         assert_eq!(pins.get("xray", "exe_sha256").map(str::len), Some(64));
         assert_eq!(pins.get("tor", "exe_sha256").map(str::len), Some(64));
         assert_eq!(pins.get("tor", "lyrebird_sha256").map(str::len), Some(64));
-        assert!(pins.get("psiphon-tunnel-core", "exe_sha256").is_none());
+        assert_eq!(pins.get("xsecure-awg", "exe_sha256").map(str::len), Some(64));
+        assert_eq!(pins.get("psiphon-tunnel-core", "exe_sha256").map(str::len), Some(64));
+        assert!(pins.get("openconnect", "exe_sha256").is_none());
     }
 
     #[test]
@@ -527,8 +529,8 @@ mod tests {
         let psiphon = xsecure_core::parse_link("psiphon://US#p").unwrap();
         let err = RunningSidecar::start(&psiphon, SidecarKind::Psiphon, &tmp, &tmp, &job, &cancel)
             .err()
-            .expect("unpinned psiphon must fail");
-        assert!(err.contains("not bundled or pinned"), "{err}");
+            .expect("missing psiphon-tunnel-core.exe must fail");
+        assert!(err.contains("psiphon-tunnel-core.exe"), "{err}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -559,7 +561,7 @@ mod tests {
     #[test]
     fn unpinned_m3a_sidecars_fail_without_launching() {
         let pins = EnginePins::embedded();
-        assert!(pins.get("xsecure-awg", "exe_sha256").is_none());
+        assert_eq!(pins.get("xsecure-awg", "exe_sha256").map(str::len), Some(64));
         assert!(pins.get("openconnect", "exe_sha256").is_none());
         assert!(pins.get("openconnect", "tunsocks_sha256").is_none());
 
@@ -574,8 +576,8 @@ mod tests {
         .unwrap();
         let err = RunningSidecar::start(&awg, SidecarKind::AmneziaWg, &tmp, &tmp, &job, &cancel)
             .err()
-            .expect("unpinned xsecure-awg must fail");
-        assert!(err.contains("not bundled or pinned"), "{err}");
+            .expect("missing xsecure-awg.exe must fail");
+        assert!(err.contains("xsecure-awg.exe"), "{err}");
 
         let oc = xsecure_core::parse_link("openconnect://user:SECRET@vpn.example.com:443?protocol=gp#Corp").unwrap();
         let err = RunningSidecar::start(&oc, SidecarKind::OpenConnect, &tmp, &tmp, &job, &cancel)

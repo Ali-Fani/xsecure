@@ -30,27 +30,28 @@ exe_sha256 = "da22856f95ee24f8ace4ad1ab04acbd818fd6c3042bc3cf8f1d7cc3fa3edcb2b"
 extra_exes = "lyrebird.exe"
 lyrebird_sha256 = "9339fb4b7a41fab806e6a7961dc15afed29b8931291c4d2b756db74c471438ac"
 
-# [psiphon-tunnel-core]
+[psiphon-tunnel-core]
 # Upstream status (checked 2026-11-21):
-# - Psiphon-Labs/psiphon-tunnel-core (latest tag v2.0.43, commit 66e249dde58a8f90fed17d3773d987942f100425)
-#   publishes only Psiphon-Android-Library.zip, Psiphon-Client-Library.zip, and Psiphon-iOS-Library.zip;
-#   it does NOT publish a standalone Windows x64 ConsoleClient / psiphon-tunnel-core.exe release asset.
-# - Psiphon-Labs/psiphon-tunnel-core-binaries has 0 GitHub releases and only a 32-bit
-#   windows/psiphon-tunnel-core-i686.exe release-candidate file in git.
+# - Psiphon-Labs/psiphon-tunnel-core (tag v2.0.43, commit 66e249dde58a8f90fed17d3773d987942f100425)
+#   does NOT publish a standalone Windows x64 ConsoleClient release asset.
 # - License: GPL-3.0-or-later (verified in ConsoleClient/main.go).
-# - Pinned-commit Go build instructions (requires Go 1.26.0+ per upstream go.mod):
-#     git clone https://github.com/Psiphon-Labs/psiphon-tunnel-core.git
-#     git checkout 66e249dde58a8f90fed17d3773d987942f100425
-#     GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o psiphon-tunnel-core.exe ./ConsoleClient
-#   Once built/hosted for release packaging, pin exe_sha256 in a [psiphon-tunnel-core] table here.
+# - Built locally from pinned commit:
+#     GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o psiphon-tunnel-core.exe ./ConsoleClient
+version = "2.0.43"
+source = "local"
+exe_name = "psiphon-tunnel-core.exe"
+exe_sha256 = "3c4c9ed37909853d98585255682c50dfaa71b53c89af442fa51f8ed230b1253c"
 
-# [xsecure-awg]
+[xsecure-awg]
 # First-party Go SOCKS5 sidecar helper in helpers/xsecure-awg/ (amneziawg-go + gVisor netstack).
 # License: GPL-3.0-or-later (separate executable, never contains GPL-2.0-only ported code).
-# Build instructions:
+# Built locally:
 #     cd helpers/xsecure-awg
-#     GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o xsecure-awg.exe .
-# Before M4 release packaging, pin exe_sha256 (and release asset URL/sha256) in an [xsecure-awg] table here.
+#     GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o ..\..\engines\bin\xsecure-awg.exe .
+version = "0.1.0"
+source = "local"
+exe_name = "xsecure-awg.exe"
+exe_sha256 = "71064dad533011d8e5658398ebcb703f1896c8524c46a2dbc3140585fa7d9da6"
 
 # [openconnect]
 # Upstream status:

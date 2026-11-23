@@ -20,6 +20,9 @@ use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 const SERVICE_NAME: &str = "xsecure";
 const SERVICE_DISPLAY_NAME: &str = "xsecure VPN Service";
 const SERVICE_DESCRIPTION: &str = "Privileged proxy/VPN service for xsecure";
+const NATIVE_HOST_NAME: &str = "com.xsecure.native";
+const CHROME_EXTENSION_ID: &str = "oinemcpmkkflojighiaoanmgghbfnkma";
+const FIREFOX_EXTENSION_ID: &str = "xsecure@xsecure.local";
 const STATE_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -160,6 +163,210 @@ pub fn find_engine_dir(explicit: Option<&Path>, current_exe: &Path) -> Result<Pa
         "could not locate sing-box.exe (checked <exe_dir>\\engines and ancestor engines\\bin; pass --engine-dir <path>)"
             .into(),
     )
+}
+
+/// Locates `xsecure-native-host.exe` next to `current_exe` or in an ancestor `target\{release,debug}` directory.
+pub fn find_native_host_exe(current_exe: &Path) -> Option<PathBuf> {
+    let exe_dir = current_exe.parent()?;
+    let sibling = exe_dir.join("xsecure-native-host.exe");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+
+    for ancestor in exe_dir.ancestors() {
+        let release = ancestor.join("target").join("release").join("xsecure-native-host.exe");
+        let debug = ancestor.join("target").join("debug").join("xsecure-native-host.exe");
+        match (release.is_file(), debug.is_file()) {
+            (true, true) => {
+                let rel_t = fs::metadata(&release).and_then(|m| m.modified()).ok();
+                let dbg_t = fs::metadata(&debug).and_then(|m| m.modified()).ok();
+                return match (rel_t, dbg_t) {
+                    (Some(r), Some(d)) if d > r => Some(debug),
+                    _ => Some(release),
+                };
+            }
+            (true, false) => return Some(release),
+            (false, true) => return Some(debug),
+            (false, false) => {}
+        }
+    }
+
+    None
+}
+
+/// Writes the Chromium and Firefox native messaging host manifests into `install_dir`.
+pub fn write_native_host_manifests(install_dir: &Path, host_exe: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    fs::create_dir_all(install_dir)?;
+    let host_path = host_exe.to_string_lossy().into_owned();
+
+    let chromium_manifest = install_dir.join(format!("{NATIVE_HOST_NAME}.chromium.json"));
+    let chromium_json = serde_json::to_string_pretty(&serde_json::json!({
+        "name": NATIVE_HOST_NAME,
+        "description": "xsecure native messaging host",
+        "path": host_path,
+        "type": "stdio",
+        "allowed_origins": [format!("chrome-extension://{CHROME_EXTENSION_ID}/")],
+    }))
+    .map_err(io::Error::other)?;
+    fs::write(&chromium_manifest, chromium_json)?;
+
+    let firefox_manifest = install_dir.join(format!("{NATIVE_HOST_NAME}.firefox.json"));
+    let firefox_json = serde_json::to_string_pretty(&serde_json::json!({
+        "name": NATIVE_HOST_NAME,
+        "description": "xsecure native messaging host",
+        "path": host_path,
+        "type": "stdio",
+        "allowed_extensions": [FIREFOX_EXTENSION_ID],
+    }))
+    .map_err(io::Error::other)?;
+    fs::write(&firefox_manifest, firefox_json)?;
+
+    Ok((chromium_manifest, firefox_manifest))
+}
+
+#[cfg(windows)]
+mod native_host_reg {
+    use std::ffi::c_void;
+    use std::io;
+    use std::path::Path;
+
+    use super::NATIVE_HOST_NAME;
+
+    type Hkey = *mut c_void;
+    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002_usize as Hkey;
+    const KEY_WRITE: u32 = 0x0002_0006;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            phk_result: *mut Hkey,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteKeyW(hkey: Hkey, sub_key: *const u16) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_default_sz(subkey: &str, value: &Path) -> io::Result<()> {
+        let wide_subkey = to_wide(subkey);
+        let wide_val = to_wide(&value.to_string_lossy());
+        let mut hkey: Hkey = std::ptr::null_mut();
+        // SAFETY: wide_subkey is null-terminated UTF-16; hkey receives the opened/created handle.
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                wide_subkey.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let cb_data = (wide_val.len() * 2) as u32;
+        // SAFETY: hkey is a valid registry key handle and wide_val is null-terminated UTF-16.
+        let set_rc = unsafe {
+            let res = RegSetValueExW(
+                hkey,
+                std::ptr::null(),
+                0,
+                REG_SZ,
+                wide_val.as_ptr().cast::<u8>(),
+                cb_data,
+            );
+            RegCloseKey(hkey);
+            res
+        };
+        if set_rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(set_rc));
+        }
+        Ok(())
+    }
+
+    pub fn register_hklm(chromium_manifest: &Path, firefox_manifest: &Path) -> io::Result<()> {
+        let entries = [
+            (format!(r"SOFTWARE\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}"), chromium_manifest),
+            (format!(r"SOFTWARE\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}"), chromium_manifest),
+            (format!(r"SOFTWARE\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}"), firefox_manifest),
+        ];
+        for (subkey, manifest) in entries {
+            set_default_sz(&subkey, manifest)?;
+        }
+        Ok(())
+    }
+
+    pub fn unregister_hklm() -> io::Result<()> {
+        let subkeys = [
+            format!(r"SOFTWARE\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+            format!(r"SOFTWARE\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+            format!(r"SOFTWARE\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}"),
+        ];
+        for subkey in subkeys {
+            let wide = to_wide(&subkey);
+            // SAFETY: wide is null-terminated UTF-16.
+            let rc = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, wide.as_ptr()) };
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn install_native_host(current_exe: &Path, install_dir: &Path) {
+    let Some(src_host) = find_native_host_exe(current_exe) else {
+        eprintln!("warning: xsecure-native-host.exe not found; skipping browser native messaging registration");
+        return;
+    };
+    let dest_host = install_dir.join("xsecure-native-host.exe");
+    if !same_path(&src_host, &dest_host)
+        && let Err(e) = fs::copy(&src_host, &dest_host)
+    {
+        eprintln!("warning: failed to copy {}: {e}", dest_host.display());
+        return;
+    }
+    let (chromium_manifest, firefox_manifest) = match write_native_host_manifests(install_dir, &dest_host) {
+        Ok(paths) => paths,
+        Err(e) => {
+            eprintln!("warning: failed to write native messaging manifests: {e}");
+            return;
+        }
+    };
+    #[cfg(windows)]
+    if let Err(e) = native_host_reg::register_hklm(&chromium_manifest, &firefox_manifest) {
+        eprintln!("warning: failed to register native messaging host in HKLM: {e}");
+    } else {
+        println!(
+            "registered browser native messaging host '{NATIVE_HOST_NAME}' -> {}",
+            dest_host.display()
+        );
+    }
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -345,6 +552,7 @@ fn install(opts: InstallOpts) -> Result<(), Box<dyn std::error::Error>> {
     service.update_failure_actions(failure_actions)?;
 
     println!("installed service '{SERVICE_NAME}' at {}", dest_exe.display());
+    install_native_host(&current_exe, &install_dir);
 
     if opts.start {
         service.start::<&OsStr>(&[])?;
@@ -400,24 +608,45 @@ fn uninstall(opts: UninstallOpts) -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     }
 
+    #[cfg(windows)]
+    if let Err(e) = native_host_reg::unregister_hklm() {
+        eprintln!("warning: failed to unregister native messaging host from HKLM: {e}");
+    }
+
     let target_dir = match opts.install_dir {
         Some(d) => Some(d),
         None => default_install_dir().ok(),
     };
     if let Some(dir) = target_dir {
         let exe_path = dir.join("xsecure-service.exe");
-        if exe_path.exists()
-            && let Err(e) = fs::remove_file(&exe_path)
-        {
-            eprintln!("warning: could not remove {}: {e}", exe_path.display());
+        let is_self = std::env::current_exe().ok().is_some_and(|cur| same_path(&cur, &exe_path));
+        if is_self {
+            println!(
+                "unregistered service '{SERVICE_NAME}'; leaving {} and engines in place because uninstall was run from the install directory",
+                exe_path.display()
+            );
+        } else {
+            for file_name in [
+                "xsecure-service.exe",
+                "xsecure-native-host.exe",
+                "com.xsecure.native.chromium.json",
+                "com.xsecure.native.firefox.json",
+            ] {
+                let path = dir.join(file_name);
+                if path.exists()
+                    && let Err(e) = fs::remove_file(&path)
+                {
+                    eprintln!("warning: could not remove {}: {e}", path.display());
+                }
+            }
+            let engines_dir = dir.join("engines");
+            if engines_dir.exists()
+                && let Err(e) = fs::remove_dir_all(&engines_dir)
+            {
+                eprintln!("warning: could not remove {}: {e}", engines_dir.display());
+            }
+            let _ = fs::remove_dir(&dir);
         }
-        let engines_dir = dir.join("engines");
-        if engines_dir.exists()
-            && let Err(e) = fs::remove_dir_all(&engines_dir)
-        {
-            eprintln!("warning: could not remove {}: {e}", engines_dir.display());
-        }
-        let _ = fs::remove_dir(&dir);
     }
 
     Ok(())
@@ -588,5 +817,45 @@ mod tests {
         assert_eq!(state_token(ServiceState::Paused), "unknown");
         assert_eq!(state_token(ServiceState::PausePending), "unknown");
         assert_eq!(state_token(ServiceState::ContinuePending), "unknown");
+    }
+
+    #[test]
+    fn find_native_host_exe_sibling_and_ancestor() {
+        let tmp = TempDir::new("native-host");
+        let svc_dir = tmp.path().join("bin");
+        fs::create_dir_all(&svc_dir).unwrap();
+        let svc_exe = svc_dir.join("xsecure-service.exe");
+        assert_eq!(find_native_host_exe(&svc_exe), None);
+
+        let ancestor_dbg = tmp.path().join("target").join("debug");
+        fs::create_dir_all(&ancestor_dbg).unwrap();
+        let dbg_host = ancestor_dbg.join("xsecure-native-host.exe");
+        fs::write(&dbg_host, b"").unwrap();
+        assert_eq!(find_native_host_exe(&svc_exe), Some(dbg_host));
+
+        let sibling_host = svc_dir.join("xsecure-native-host.exe");
+        fs::write(&sibling_host, b"").unwrap();
+        assert_eq!(find_native_host_exe(&svc_exe), Some(sibling_host));
+    }
+
+    #[test]
+    fn write_native_host_manifests_valid_json() {
+        let tmp = TempDir::new("manifests");
+        let host_exe = tmp.path().join("xsecure-native-host.exe");
+        let (chromium_path, firefox_path) = write_native_host_manifests(tmp.path(), &host_exe).unwrap();
+
+        let chromium: serde_json::Value = serde_json::from_str(&fs::read_to_string(&chromium_path).unwrap()).unwrap();
+        assert_eq!(chromium["name"], NATIVE_HOST_NAME);
+        assert_eq!(chromium["type"], "stdio");
+        assert_eq!(chromium["path"], host_exe.to_string_lossy().as_ref());
+        assert_eq!(
+            chromium["allowed_origins"][0],
+            format!("chrome-extension://{CHROME_EXTENSION_ID}/")
+        );
+
+        let firefox: serde_json::Value = serde_json::from_str(&fs::read_to_string(&firefox_path).unwrap()).unwrap();
+        assert_eq!(firefox["name"], NATIVE_HOST_NAME);
+        assert_eq!(firefox["type"], "stdio");
+        assert_eq!(firefox["allowed_extensions"][0], FIREFOX_EXTENSION_ID);
     }
 }

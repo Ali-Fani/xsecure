@@ -277,6 +277,50 @@ lyrebird_sha256 = "$lyrebirdSha256"
     Assert-True ($resUnknown.Output -match 'unknown engine') "Test (e) expected 'unknown engine' error. Output:`n$($resUnknown.Output)"
     Write-Host 'PASS (e): -Engine filtering'
 
+    # (f) source = "local" (missing skip, matching hash pass, mismatch fail)
+    $outLocal = Join-Path $workRoot 'out-local'
+    $tmpLocal = Join-Path $workRoot 'tmp-local'
+    New-Item -ItemType Directory -Force -Path $outLocal, $tmpLocal | Out-Null
+
+    $localExeSha256 = (Get-FileHash -LiteralPath $dummyExeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+    $localManifest = Join-Path $workRoot 'versions-local.toml'
+    @"
+[local-dummy]
+version = "0.1.0"
+source = "local"
+exe_name = "dummy.exe"
+exe_sha256 = "$localExeSha256"
+"@ | Set-Content -LiteralPath $localManifest -Encoding ASCII
+
+    # f1: missing exe -> skip with exit 0
+    $resF1 = Invoke-FetchEngines -ManifestPath $localManifest -OutDir $outLocal -TempRoot $tmpLocal
+    Assert-True ($resF1.ExitCode -eq 0) "Test (f1) expected exit 0, got $($resF1.ExitCode). Output:`n$($resF1.Output)"
+    Assert-True ($resF1.Output -match 'skipped \(local source build') "Test (f1) expected skip message. Output:`n$($resF1.Output)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $outLocal 'local-dummy.sha256'))) 'Test (f1) .sha256 should not be written when exe is missing'
+
+    # f2: matching exe -> verify and write .sha256
+    Copy-Item -LiteralPath $dummyExeSrc -Destination (Join-Path $outLocal 'dummy.exe') -Force
+    $resF2 = Invoke-FetchEngines -ManifestPath $localManifest -OutDir $outLocal -TempRoot $tmpLocal
+    Assert-True ($resF2.ExitCode -eq 0) "Test (f2) expected exit 0, got $($resF2.ExitCode). Output:`n$($resF2.Output)"
+    Assert-True ($resF2.Output -match 'verified local build') "Test (f2) expected verified local build message. Output:`n$($resF2.Output)"
+    $localSidecar = Join-Path $outLocal 'local-dummy.sha256'
+    Assert-True (Test-Path -LiteralPath $localSidecar) 'Test (f2) local-dummy.sha256 not written'
+    Assert-True (((Get-Content -LiteralPath $localSidecar -Raw).Trim().ToLowerInvariant()) -eq $localExeSha256) 'Test (f2) local-dummy.sha256 mismatch'
+
+    # f3: mismatching exe -> fail
+    $badLocalManifest = Join-Path $workRoot 'versions-local-bad.toml'
+    @"
+[local-dummy]
+version = "0.1.0"
+source = "local"
+exe_name = "dummy.exe"
+exe_sha256 = "$wrongSha"
+"@ | Set-Content -LiteralPath $badLocalManifest -Encoding ASCII
+    $resF3 = Invoke-FetchEngines -ManifestPath $badLocalManifest -OutDir $outLocal -TempRoot $tmpLocal
+    Assert-True ($resF3.ExitCode -ne 0) "Test (f3) expected non-zero exit code, got $($resF3.ExitCode)"
+    Assert-True ($resF3.Output -match 'local binary SHA-256 mismatch') "Test (f3) expected local binary SHA-256 mismatch. Output:`n$($resF3.Output)"
+    Write-Host 'PASS (f): source = "local" (missing skip, matching pass, mismatch fail)'
+
     Write-Host 'All fetch-engines tests passed.'
 } finally {
     if ($null -ne $listener) {

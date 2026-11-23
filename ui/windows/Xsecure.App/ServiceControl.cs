@@ -88,12 +88,6 @@ public static class ServiceControl
         var besideUi = Path.Combine(baseDir, "xsecure-service.exe");
         if (File.Exists(besideUi)) return besideUi;
 
-        var progFiles = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "xsecure",
-            "xsecure-service.exe");
-        if (File.Exists(progFiles)) return progFiles;
-
         var dir = new DirectoryInfo(baseDir);
         while (dir is not null)
         {
@@ -111,6 +105,12 @@ public static class ServiceControl
             if (hasDebug) return debug;
             dir = dir.Parent;
         }
+
+        var progFiles = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "xsecure",
+            "xsecure-service.exe");
+        if (File.Exists(progFiles)) return progFiles;
 
         return null;
     }
@@ -181,12 +181,13 @@ public static class ServiceControl
 
             if (exitCode == 0)
             {
-                Log.Info($"elevated service command succeeded: {Path.GetFileName(fileName)} {arguments}");
+                Log.Info($"elevated service command succeeded: \"{fileName}\" {arguments}");
                 return new ServiceActionResult(true, false, null);
             }
 
+            var logMsg = $"\"{fileName}\" {arguments} exited with code {exitCode}.";
+            Log.Warn(logMsg);
             var msg = $"{Path.GetFileName(fileName)} {arguments} exited with code {exitCode}.";
-            Log.Warn(msg);
             return new ServiceActionResult(false, false, msg);
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)

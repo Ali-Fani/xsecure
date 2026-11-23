@@ -133,6 +133,9 @@
           <TextBlock x:Name="ServiceStateText" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                      Style="{ThemeResource CaptionTextBlockStyle}" />
+          <TextBlock x:Name="VersionText" TextWrapping="Wrap"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                     Style="{ThemeResource CaptionTextBlockStyle}" />
           <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
             <Button x:Name="SvcStartButton" Content="Start service"
                     Style="{StaticResource AccentButtonStyle}" Click="OnSvcStartClick" />

@@ -51,6 +51,9 @@ public sealed class ServiceClient
     /// <summary>Latest <c>state</c> seen, or the last <c>status</c> result.</summary>
     public Status? LastStatus { get; private set; }
 
+    /// <summary>Core service version reported by the <c>hello</c> handshake.</summary>
+    public string? ServiceVersion { get; private set; }
+
     public bool IsConnected => _connected;
 
     /// <summary>Starts the background connect/read loop. Safe to call more than once.</summary>
@@ -102,6 +105,7 @@ public sealed class ServiceClient
             finally
             {
                 var wasConnected = _connected;
+                ServiceVersion = null;
                 ClosePipe();
                 SetConnected(false);
                 FailPending();
@@ -297,6 +301,14 @@ public sealed class ServiceClient
             if (!root.TryGetProperty("id", out var rid) || rid.GetInt64() != id) continue;
             if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
                 throw new IOException(err.GetString());
+            if (method == "hello" &&
+                root.TryGetProperty("result", out var res) &&
+                res.ValueKind == JsonValueKind.Object &&
+                res.TryGetProperty("service_version", out var sv) &&
+                sv.ValueKind == JsonValueKind.String)
+            {
+                ServiceVersion = sv.GetString();
+            }
             return;
         }
     }

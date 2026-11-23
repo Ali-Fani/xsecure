@@ -128,6 +128,9 @@ public static class Strings
         ["svc_action_uninstalled"] = "Service uninstalled.",
         ["svc_start_failed_title"] = "Failed to start service",
         ["settings_service_header"] = "Service",
+        ["settings_version_ui"] = "UI",
+        ["settings_version_service"] = "Service",
+        ["settings_version_offline"] = "offline",
 
         ["tcp_only_badge"] = "TCP only",
         ["engine_xray"] = "Xray",
@@ -296,6 +299,9 @@ public static class Strings
         ["svc_action_uninstalled"] = "سرویس حذف نصب شد.",
         ["svc_start_failed_title"] = "خطا در شروع سرویس",
         ["settings_service_header"] = "سرویس",
+        ["settings_version_ui"] = "رابط کاربری",
+        ["settings_version_service"] = "سرویس",
+        ["settings_version_offline"] = "آفلاین",
 
         ["tcp_only_badge"] = "فقط TCP",
         ["engine_xray"] = "Xray",

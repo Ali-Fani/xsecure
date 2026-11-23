@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$HostExe = "",
-    [string]$ExtensionId = "",
+    [string]$ExtensionId = "oinemcpmkkflojighiaoanmgghbfnkma",
     [switch]$Unregister
 )
 
