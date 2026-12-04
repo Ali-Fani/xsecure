@@ -999,14 +999,7 @@ ui.siteReloadBtn.addEventListener("click", async () => {
 });
 
 ui.enableRelatedBtn.addEventListener("click", async () => {
-  const granted = await requestOptionalPermissions({
-    permissions: ["webRequest"],
-    origins: ["<all_urls>"],
-  });
-  if (!granted) {
-    ui.siteFeedback.textContent = t(getLang(), "permissionDenied");
-    return;
-  }
+  // webRequest and <all_urls> are install-time permissions (see ADR 0009), so no prompt here.
   const res = await sendBg({ type: "enableTabDomainTracking" });
   trackingEnabled = Boolean(res.trackingEnabled);
   await refreshTabDomains();

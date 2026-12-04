@@ -45,7 +45,7 @@ pub struct Subscription {
     pub url: String,
     pub last_updated_unix: Option<u64>,
     pub last_error: Option<String>,
-    /// Ids of the profiles this subscription owns (replaced on every refresh).
+    /// Ids of the profiles this subscription owns (refreshed on every refresh; unchanged profiles keep their id).
     pub profile_ids: Vec<String>,
     #[serde(default)]
     pub user_agent: Option<String>,
@@ -145,6 +145,11 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// Dedup key. `Protocol` has no `Hash`, so its `Debug` form (stable, unit-like variants) stands in.
 fn endpoint_key(p: &Profile) -> (String, u16, String) {
     (p.server.clone(), p.port, format!("{:?}", p.protocol))
+}
+
+/// Refresh identity: same server, port and protocol parameters. The display name may change.
+fn same_params(a: &Profile, b: &Profile) -> bool {
+    a.server == b.server && a.port == b.port && a.protocol == b.protocol
 }
 
 fn over_limit_msg(skipped: usize) -> String {
@@ -400,7 +405,8 @@ impl Store {
     }
 
     /// Records a refresh outcome in one atomic save: on `Ok` the subscription's profiles are
-    /// replaced (profiles beyond `MAX_PROFILES` are skipped and noted in `last_error`); on `Err`
+    /// replaced, but a new profile with the same server, port and protocol as an old one keeps the
+    /// old id (profiles beyond `MAX_PROFILES` are skipped and noted in `last_error`); on `Err`
     /// they are kept and only `last_error` changes. `Ok(None)` = id vanished.
     pub fn apply_refresh(&mut self, id: &str, result: Result<Vec<Profile>, String>, now: u64) -> io::Result<Option<usize>> {
         self.mutate(|s| {
@@ -413,13 +419,23 @@ impl Store {
                 Ok(profiles) => {
                     let old: HashSet<String> = std::mem::take(&mut sub.profile_ids).into_iter().collect();
                     let group = Some(sub.name.clone());
-                    s.profiles.retain(|p| !old.contains(&p.id));
+                    // Old entries are pulled out so an unchanged profile can keep its id (connections
+                    // and routing refer to ids). Entries left in `pool` after the loop are removed.
+                    let (mut pool, rest): (Vec<StoredProfile>, Vec<StoredProfile>) =
+                        std::mem::take(&mut s.profiles).into_iter().partition(|p| old.contains(&p.id));
+                    s.profiles = rest;
                     let room = MAX_PROFILES.saturating_sub(s.profiles.len());
                     let skipped = profiles.len().saturating_sub(room);
                     let new: Vec<StoredProfile> = profiles
                         .into_iter()
                         .take(room)
-                        .map(|profile| StoredProfile { id: new_id(), profile, group: group.clone() })
+                        .map(|profile| match pool.iter().position(|o| same_params(&o.profile, &profile)) {
+                            Some(i) => {
+                                let o = pool.swap_remove(i);
+                                StoredProfile { id: o.id, profile, group: o.group }
+                            }
+                            None => StoredProfile { id: new_id(), profile, group: group.clone() },
+                        })
                         .collect();
                     sub.profile_ids = new.iter().map(|p| p.id.clone()).collect();
                     sub.last_error = (skipped > 0).then(|| over_limit_msg(skipped));
@@ -878,5 +894,52 @@ mod tests {
         assert_eq!(st.apply_refresh(&sub, Ok(vec![prof("a")]), 1).unwrap(), Some(0));
         assert_eq!(st.subscription(&sub).unwrap().last_error, Some(over_limit_msg(1)));
         assert_eq!(st.list().len(), MAX_PROFILES);
+    }
+
+    fn prof_at(host: &str, name: &str) -> Profile {
+        xsecure_core::parse_link(&format!("trojan://pw@{host}:443#{name}")).unwrap()
+    }
+
+    #[test]
+    fn refresh_with_identical_profiles_keeps_all_ids() {
+        let mut st = Store::open(tmp_dir("keep-all")).unwrap();
+        let sub = st.add_subscription("s".into(), "https://sub.example.com/x".into()).unwrap();
+        let batch = || vec![prof_at("a.example.com", "a"), prof_at("b.example.com", "b")];
+        st.apply_refresh(&sub, Ok(batch()), 1).unwrap();
+        let before = st.subscription(&sub).unwrap().profile_ids.clone();
+        st.apply_refresh(&sub, Ok(batch()), 2).unwrap();
+        assert_eq!(st.subscription(&sub).unwrap().profile_ids, before);
+        assert_eq!(st.list().len(), 2);
+    }
+
+    #[test]
+    fn refresh_removed_and_added_keeps_unchanged_ids() {
+        let mut st = Store::open(tmp_dir("keep-some")).unwrap();
+        let sub = st.add_subscription("s".into(), "https://sub.example.com/x".into()).unwrap();
+        st.apply_refresh(&sub, Ok(vec![prof_at("a.example.com", "a"), prof_at("b.example.com", "b")]), 1).unwrap();
+        let before = st.subscription(&sub).unwrap().profile_ids.clone();
+        // "b" is gone, "c" is new, "a" is unchanged.
+        st.apply_refresh(&sub, Ok(vec![prof_at("a.example.com", "a"), prof_at("c.example.com", "c")]), 2).unwrap();
+        let after = st.subscription(&sub).unwrap().profile_ids.clone();
+        assert_eq!(after[0], before[0]);
+        assert!(!after.contains(&before[1]));
+        assert_eq!(st.list().len(), 2);
+        assert!(st.get(&before[1]).is_none());
+        assert!(st.get(&after[1]).is_some());
+    }
+
+    #[test]
+    fn edited_profile_gets_a_new_id() {
+        let mut st = Store::open(tmp_dir("edited")).unwrap();
+        let sub = st.add_subscription("s".into(), "https://sub.example.com/x".into()).unwrap();
+        st.apply_refresh(&sub, Ok(vec![prof_at("a.example.com", "a")]), 1).unwrap();
+        let before = st.subscription(&sub).unwrap().profile_ids.clone();
+        // Same name and server, different password: different protocol parameters.
+        let edited = xsecure_core::parse_link("trojan://pw2@a.example.com:443#a").unwrap();
+        st.apply_refresh(&sub, Ok(vec![edited]), 2).unwrap();
+        let after = st.subscription(&sub).unwrap().profile_ids.clone();
+        assert_ne!(after[0], before[0]);
+        assert!(st.get(&before[0]).is_none());
+        assert_eq!(st.list().len(), 1);
     }
 }

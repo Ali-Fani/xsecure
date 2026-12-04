@@ -24,6 +24,7 @@ public readonly record struct ServiceActionResult(bool Ok, bool CancelledByUser,
 public static class ServiceControl
 {
     private const string ServiceName = "xsecure";
+    private const string ServiceExeName = "xsecure-service.exe";
     private const uint ScManagerConnect = 0x0001;
     private const uint ServiceQueryStatus = 0x0004;
     private const int ErrorServiceDoesNotExist = 1060;
@@ -84,26 +85,59 @@ public static class ServiceControl
 
     public static string? FindServiceExe()
     {
-        var baseDir = AppContext.BaseDirectory;
-        var besideUi = Path.Combine(baseDir, "xsecure-service.exe");
-        if (File.Exists(besideUi)) return besideUi;
+        var candidates = ServiceExeCandidates();
+        return candidates.Count > 0 ? candidates[0] : null;
+    }
+
+    /// <summary>
+    /// True when <paramref name="imagePath"/> is one of the service exe paths this app would launch
+    /// (compared as full normalized paths). Throws on a malformed path; callers must fail closed.
+    /// </summary>
+    internal static bool IsTrustedServicePath(string imagePath)
+    {
+        var full = Path.GetFullPath(imagePath);
+        foreach (var candidate in ServiceExeCandidates())
+        {
+            if (string.Equals(Path.GetFullPath(candidate), full, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Existing service exe paths in priority order: beside the UI, then (DEBUG) the newest build under the
+    /// repo's target folders, then Program Files. FindServiceExe returns the first entry.
+    /// </summary>
+    private static List<string> ServiceExeCandidates()
+    {
+        var list = new List<string>(4);
+        var besideUi = Path.Combine(AppContext.BaseDirectory, ServiceExeName);
+        if (File.Exists(besideUi)) list.Add(besideUi);
 
 #if DEBUG
-        var dir = new DirectoryInfo(baseDir);
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)
         {
-            var release = Path.Combine(dir.FullName, "target", "release", "xsecure-service.exe");
-            var debug = Path.Combine(dir.FullName, "target", "debug", "xsecure-service.exe");
+            var release = Path.Combine(dir.FullName, "target", "release", ServiceExeName);
+            var debug = Path.Combine(dir.FullName, "target", "debug", ServiceExeName);
             var hasRelease = File.Exists(release);
             var hasDebug = File.Exists(debug);
             if (hasRelease && hasDebug)
             {
-                return File.GetLastWriteTimeUtc(release) >= File.GetLastWriteTimeUtc(debug)
-                    ? release
-                    : debug;
+                // Newer build first, as FindServiceExe always preferred.
+                if (File.GetLastWriteTimeUtc(release) >= File.GetLastWriteTimeUtc(debug))
+                {
+                    list.Add(release);
+                    list.Add(debug);
+                }
+                else
+                {
+                    list.Add(debug);
+                    list.Add(release);
+                }
             }
-            if (hasRelease) return release;
-            if (hasDebug) return debug;
+            else if (hasRelease) list.Add(release);
+            else if (hasDebug) list.Add(debug);
+            if (hasRelease || hasDebug) break;
             dir = dir.Parent;
         }
 #endif
@@ -111,10 +145,10 @@ public static class ServiceControl
         var progFiles = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             "xsecure",
-            "xsecure-service.exe");
-        if (File.Exists(progFiles)) return progFiles;
+            ServiceExeName);
+        if (File.Exists(progFiles)) list.Add(progFiles);
 
-        return null;
+        return list;
     }
 
     public static Task<ServiceActionResult> StartOrInstallElevatedAsync()

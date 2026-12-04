@@ -885,72 +885,76 @@ export function createBackgroundController(chromeApi) {
 
   async function attachWebRequestListenerIfPermitted() {
     if (state.webRequestAttached || !chromeApi.webRequest?.onBeforeRequest) return false;
-    if (!(await hasPermission("webRequest"))) return false;
 
-    const filter = { urls: ["<all_urls>"] };
+    // webRequest is an install-time permission; the guard above covers missing APIs (tests, unusual hosts).
+    try {
+      const filter = { urls: ["<all_urls>"] };
 
-    chromeApi.webRequest.onBeforeRequest.addListener((details) => {
-      const { changed, reset } = tracker.onBeforeRequest({
-        tabId: details.tabId,
-        requestId: details.requestId,
-        url: details.url,
-        type: details.type,
-      });
-      ensureHangTimer();
-      if (reset) {
-        updateTabFailedBadge(details.tabId);
-      }
-      if (changed) {
-        saveTabSession();
-        broadcast({ type: "xsecure:tabUpdated", tabId: details.tabId });
-      }
-    }, filter);
-
-    if (chromeApi.webRequest.onHeadersReceived) {
-      chromeApi.webRequest.onHeadersReceived.addListener((details) => {
-        tracker.onHeadersReceived({ requestId: details.requestId });
-      }, filter);
-    }
-
-    if (chromeApi.webRequest.onBeforeRedirect) {
-      chromeApi.webRequest.onBeforeRedirect.addListener((details) => {
-        const { changed } = tracker.onBeforeRedirect({
+      chromeApi.webRequest.onBeforeRequest.addListener((details) => {
+        const { changed, reset } = tracker.onBeforeRequest({
           tabId: details.tabId,
           requestId: details.requestId,
-          redirectUrl: details.redirectUrl,
+          url: details.url,
           type: details.type,
         });
+        ensureHangTimer();
+        if (reset) {
+          updateTabFailedBadge(details.tabId);
+        }
         if (changed) {
           saveTabSession();
           broadcast({ type: "xsecure:tabUpdated", tabId: details.tabId });
         }
       }, filter);
-    }
 
-    if (chromeApi.webRequest.onCompleted) {
-      chromeApi.webRequest.onCompleted.addListener((details) => {
-        tracker.onCompleted({ requestId: details.requestId });
-      }, filter);
-    }
+      if (chromeApi.webRequest.onHeadersReceived) {
+        chromeApi.webRequest.onHeadersReceived.addListener((details) => {
+          tracker.onHeadersReceived({ requestId: details.requestId });
+        }, filter);
+      }
 
-    if (chromeApi.webRequest.onErrorOccurred) {
-      chromeApi.webRequest.onErrorOccurred.addListener((details) => {
-        const { failed } = tracker.onErrorOccurred({
-          tabId: details.tabId,
-          requestId: details.requestId,
-          url: details.url,
-          error: details.error,
-        });
-        if (failed) {
-          updateTabFailedBadge(details.tabId);
-          saveTabSession();
-          broadcast({ type: "xsecure:tabUpdated", tabId: details.tabId });
-        }
-      }, filter);
-    }
+      if (chromeApi.webRequest.onBeforeRedirect) {
+        chromeApi.webRequest.onBeforeRedirect.addListener((details) => {
+          const { changed } = tracker.onBeforeRedirect({
+            tabId: details.tabId,
+            requestId: details.requestId,
+            redirectUrl: details.redirectUrl,
+            type: details.type,
+          });
+          if (changed) {
+            saveTabSession();
+            broadcast({ type: "xsecure:tabUpdated", tabId: details.tabId });
+          }
+        }, filter);
+      }
 
-    state.webRequestAttached = true;
-    return true;
+      if (chromeApi.webRequest.onCompleted) {
+        chromeApi.webRequest.onCompleted.addListener((details) => {
+          tracker.onCompleted({ requestId: details.requestId });
+        }, filter);
+      }
+
+      if (chromeApi.webRequest.onErrorOccurred) {
+        chromeApi.webRequest.onErrorOccurred.addListener((details) => {
+          const { failed } = tracker.onErrorOccurred({
+            tabId: details.tabId,
+            requestId: details.requestId,
+            url: details.url,
+            error: details.error,
+          });
+          if (failed) {
+            updateTabFailedBadge(details.tabId);
+            saveTabSession();
+            broadcast({ type: "xsecure:tabUpdated", tabId: details.tabId });
+          }
+        }, filter);
+      }
+
+      state.webRequestAttached = true;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function setupContextMenus() {

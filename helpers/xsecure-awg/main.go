@@ -75,12 +75,6 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-		dev.Close()
-	}()
-
 	fmt.Printf("xsecure-awg listening on %s\n", ln.Addr().String())
 	if err := srv.Serve(ctx, ln); err != nil {
 		fmt.Fprintf(os.Stderr, "error: serve: %v\n", err)

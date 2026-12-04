@@ -111,6 +111,8 @@ func TestConfigAndUAPIBuilder(t *testing.T) {
 	t.Run("optional AWG params and psk omitted when nil", func(t *testing.T) {
 		cfg := Config{
 			Listen:        "[::1]:1080",
+			Username:      "u",
+			Password:      "p",
 			PrivateKey:    privB64,
 			PeerPublicKey: pubB64,
 			Endpoint:      "198.51.100.1:51820",
@@ -459,4 +461,157 @@ func TestUDPPacketFramingAndAssociate(t *testing.T) {
 			t.Fatalf("expected hello-udp, got %q", payload)
 		}
 	})
+}
+
+// openUDPAssociate runs no-auth negotiation and UDP ASSOCIATE with the given DST bytes
+// (ATYP onward). It returns the relay address and the TCP control connection.
+func openUDPAssociate(t *testing.T, addr string, dst []byte) (*net.UDPAddr, net.Conn) {
+	t.Helper()
+	tcpConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = tcpConn.Close() })
+	if _, err := tcpConn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("write method: %v", err)
+	}
+	var sel [2]byte
+	if _, err := io.ReadFull(tcpConn, sel[:]); err != nil || sel[1] != authMethodNone {
+		t.Fatalf("method selection: %v (%d)", err, sel[1])
+	}
+	req := append([]byte{0x05, cmdUDPAssociate, 0x00}, dst...)
+	if _, err := tcpConn.Write(req); err != nil {
+		t.Fatalf("write udp associate: %v", err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(tcpConn, rep[:]); err != nil || rep[1] != repSuccess {
+		t.Fatalf("udp associate reply: %v (rep %d)", err, rep[1])
+	}
+	relay := &net.UDPAddr{IP: net.IP(rep[4:8]), Port: int(binary.BigEndian.Uint16(rep[8:10]))}
+	return relay, tcpConn
+}
+
+func TestUDPRelayPinsClientSource(t *testing.T) {
+	echoConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo udp: %v", err)
+	}
+	defer echoConn.Close()
+	echoAddr := echoConn.LocalAddr().(*net.UDPAddr)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := echoConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echoConn.WriteTo(buf[:n], addr)
+		}
+	}()
+
+	addr, stop := startTestSOCKS5(t, &SOCKS5Server{ListenIP: net.IPv4(127, 0, 0, 1), Dialer: &mockDialer{}})
+	defer stop()
+
+	send := func(from net.PacketConn, relay *net.UDPAddr, payload string) {
+		t.Helper()
+		pkt, err := encodeUDPPacket(echoAddr.IP, uint16(echoAddr.Port), []byte(payload))
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		if _, err := from.WriteTo(pkt, relay); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	expectReply := func(c net.PacketConn, want string) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, _, err := c.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("expected reply %q: %v", want, err)
+		}
+		_, _, payload, err := decodeUDPPacket(buf[:n])
+		if err != nil || string(payload) != want {
+			t.Fatalf("expected reply %q, got %q (err %v)", want, payload, err)
+		}
+	}
+	expectSilence := func(c net.PacketConn) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		buf := make([]byte, 2048)
+		if n, _, err := c.ReadFrom(buf); err == nil {
+			t.Fatalf("unexpected reply of %d bytes", n)
+		}
+	}
+
+	t.Run("first datagram pins the client", func(t *testing.T) {
+		relay, _ := openUDPAssociate(t, addr, []byte{atypIPv4, 0, 0, 0, 0, 0, 0})
+		pinned, _ := net.ListenPacket("udp", "127.0.0.1:0")
+		defer pinned.Close()
+		intruder, _ := net.ListenPacket("udp", "127.0.0.1:0")
+		defer intruder.Close()
+
+		send(pinned, relay, "first")
+		expectReply(pinned, "first")
+
+		send(intruder, relay, "evil")
+		expectSilence(intruder)
+		expectSilence(pinned)
+
+		send(pinned, relay, "second")
+		expectReply(pinned, "second")
+	})
+
+	t.Run("request address pins the client", func(t *testing.T) {
+		pinned, _ := net.ListenPacket("udp", "127.0.0.1:0")
+		defer pinned.Close()
+		intruder, _ := net.ListenPacket("udp", "127.0.0.1:0")
+		defer intruder.Close()
+		port := uint16(pinned.LocalAddr().(*net.UDPAddr).Port)
+		dst := []byte{atypIPv4, 127, 0, 0, 1, byte(port >> 8), byte(port)}
+		relay, _ := openUDPAssociate(t, addr, dst)
+
+		send(intruder, relay, "evil")
+		expectSilence(intruder)
+		expectSilence(pinned)
+
+		send(pinned, relay, "ok")
+		expectReply(pinned, "ok")
+	})
+}
+
+func TestServeShutdownClosesIdleConnections(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &SOCKS5Server{ListenIP: net.IPv4(127, 0, 0, 1), Dialer: &mockDialer{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx, ln) }()
+
+	idle, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer idle.Close()
+	// Finish method selection so the handler is parked waiting for a request.
+	if _, err := idle.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("write method: %v", err)
+	}
+	var sel [2]byte
+	if _, err := io.ReadFull(idle, sel[:]); err != nil {
+		t.Fatalf("read method: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return within 2s of cancel with an idle connection open")
+	}
 }

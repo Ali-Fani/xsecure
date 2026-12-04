@@ -50,17 +50,17 @@ Follow-ups from this work (open):
 ## Remaining work
 
 - **T1** Pipe authorization (decision 1). Files: `ipc_server.rs` (`serve_conn`, `dispatch`), `winsec.rs`, `crates/xsecure-service/Cargo.toml`.
-- **Review follow-ups not done:**
-  - Pipe: idle timeout and bounded writes (DoS); engine stdout and failure `detail` reach every pipe client.
-  - Pipe-owner check in the UI is by exe name only; a fake `xsecure-service.exe` passes while the service is stopped. Use the install path.
+- **Fixed in the review-follow-up pass (uncommitted until the next commit; verified: clippy clean, workspace tests pass, Debug build 0 warnings, smoke-pages ok, Go and 23 extension tests pass):** pipe write watchdog (cancels a write blocked over 15 s, no idle read timeout on purpose); `set_settings` saves before touching the kill switch (and rolls the save back if disabling fails, untested); `disconnect` sets a status warning when the kill-switch removal fails; `last_profile_id` validated; per-session stop flag closes the watcher respawn race (`spawn_unless_stopped`); subscription refresh keeps ids of unchanged profiles (match on server, port, full protocol params, name ignored); UI pipe-owner check now requires the trusted install path (`ServiceControl.IsTrustedServicePath`); AmneziaWG UDP relay pins the client ip:port, shutdown closes open connections, empty SOCKS credentials rejected; extension no longer requests or gates on `webRequest`.
+- **Still open from the review:**
+  - Pipe: engine stdout and failure `detail` reach every pipe client (depends on the pipe-authorization decision). The watchdog is only unit-tested on its timing decision; test it live with a client that never reads. A rare race can make the cancel hit the next write and drop that connection.
+  - UI pipe-owner check does not compare against the registered service's SCM `ImagePath` (a service registered from a user-writable folder is not caught; needs a `QueryServiceConfigW` P/Invoke).
   - A hard crash of the UI still leaves the proxy set until relaunch; the service could restore it.
-  - AmneziaWG: UDP relay checks only the source IP; shutdown can hang on open connections; empty SOCKS credentials allowed; default DNS not wired (core cannot depend on `xsecure-ipc`; the service must pass it in); hostnames in a `DNS =` line are only rejected when the helper starts.
-  - `disconnect` and `set_settings` ordering (kill switch removed before save); profile ids change on subscription refresh while connected.
-  - Tor lyrebird path is unquoted under `C:\Program Files` (unconfirmed); `fetch-engines.ps1` trusts the `.sha256` sidecar; `cargo-deny` has no `[bans]` or `[sources]`.
-  - Monitor now holds `connect_op` per tick (connect/disconnect can wait up to about 5 s); IKEv2 status check runs under `inner`.
+  - AmneziaWG: UDP source pinning is still first-datagram-wins when the client sends `0.0.0.0:0` in ASSOCIATE (a local process can race it); check what the clients that use this SOCKS port send. Passwords over 255 bytes cannot be encoded in RFC 1929 and are not rejected. Default DNS not wired (core cannot depend on `xsecure-ipc`; the service must pass it in); hostnames in a `DNS =` line are only rejected when the helper starts. The tunnel path (netstack) and shutdown of UDP associations are untested.
+  - Tor lyrebird path is unquoted under `C:\Program Files` (unconfirmed, deliberately not changed: wrong quoting could break working bridges); `fetch-engines.ps1` trusts the `.sha256` sidecar; `cargo-deny` has no `[bans]` or `[sources]`.
+  - Monitor holds `connect_op` per tick (connect/disconnect can wait up to about 5 s); IKEv2 status check runs under `inner`.
   - Small XAML English left: ProfilesPage "Import" heading, sort items and some accessibility names; `SettingsPage` service text starts empty.
   - `OpenVPN` management password untested with a real `openvpn.exe`; no `[openvpn] exe_sha256` pin exists.
-  - Late-restart race in the sing-box watcher (old watcher can start sing-box with the new `config.json`); predates this work.
+  - Extension: if `addListener` throws partway in `attachWebRequestListenerIfPermitted`, listeners already added stay attached and a retry could add them twice; the function name still says "IfPermitted"; ADR 0009 still lists `webNavigation` for the v1.x blocked-site hint although no manifest declares it.
 - **Check by eye in the app:** status dots after a theme toggle (built-in brushes may not resolve per theme), RTL caption-button padding, Logs auto-scroll, the subscription rows on language switch, the Persian strings.
 - **Run elevated:** the suite once as Administrator (kill switch, TUN, `store::secure_dir_*`), see `docs/testing.md`.
 - **Deferred protocol work:** `docs/todo-protocols.md` (DNS tunnels, chaining, JSON import).

@@ -449,7 +449,7 @@ public sealed class ServiceClient
                 if (!IsServicePipeServer(pipe.SafePipeHandle))
                 {
                     pipe.Dispose();
-                    throw new IOException("pipe server is not " + ServiceExeName);
+                    throw new IOException("pipe server is not a trusted " + ServiceExeName);
                 }
                 return pipe;
             }
@@ -464,8 +464,9 @@ public sealed class ServiceClient
     }
 
     /// <summary>
-    /// True only when the pipe's server process image is xsecure-service.exe. Fails closed: any error
-    /// (access denied, unknown pid, missing API) rejects the server. The SYSTEM-owner alternative is
+    /// True only when the pipe's server process image is one of the install paths the app launches
+    /// (<see cref="ServiceControl.IsTrustedServicePath"/>), not just a file with the right name. Fails closed: any error
+    /// (access denied, unknown pid, missing API, bad path) rejects the server. The SYSTEM-owner alternative is
     /// not implemented: reading a SYSTEM process token needs elevation the UI does not have.
     /// </summary>
     private static bool IsServicePipeServer(SafePipeHandle pipe)
@@ -482,8 +483,7 @@ public sealed class ServiceClient
                 var path = new StringBuilder(1024);
                 var size = (uint)path.Capacity;
                 if (!QueryFullProcessImageNameW(process, 0, path, ref size)) return false;
-                var fileName = Path.GetFileName(path.ToString(0, (int)size));
-                return string.Equals(fileName, ServiceExeName, StringComparison.OrdinalIgnoreCase);
+                return ServiceControl.IsTrustedServicePath(path.ToString(0, (int)size));
             }
             finally
             {

@@ -2,18 +2,56 @@
 
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func validBaseConfig() Config {
+	return Config{
+		Username:       "u",
+		Password:       "p",
+		PrivateKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		PeerPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		Endpoint:       "198.51.100.1:51820",
+		Listen:         "127.0.0.1:1080",
+		LocalAddresses: []string{"10.0.0.2/32"},
+	}
+}
+
+func TestValidateConfigRequiresCredentials(t *testing.T) {
+	tests := []struct {
+		name    string
+		user    string
+		pass    string
+		wantErr bool
+	}{
+		{name: "both set", user: "alice-user-7", pass: "pass-secret-9", wantErr: false},
+		{name: "empty username", user: "", pass: "pass-secret-9", wantErr: true},
+		{name: "empty password", user: "alice-user-7", pass: "", wantErr: true},
+		{name: "both empty", user: "", pass: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validBaseConfig()
+			cfg.Username = tt.user
+			cfg.Password = tt.pass
+			err := validateConfig(&cfg)
+			if tt.wantErr && err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if err != nil && (strings.Contains(err.Error(), "alice-user-7") || strings.Contains(err.Error(), "pass-secret-9")) {
+				t.Fatalf("error echoes credentials: %v", err)
+			}
+		})
+	}
+}
 
 func TestValidateConfigDNS(t *testing.T) {
-	base := func() Config {
-		return Config{
-			PrivateKey:     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-			PeerPublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-			Endpoint:       "198.51.100.1:51820",
-			Listen:         "127.0.0.1:1080",
-			LocalAddresses: []string{"10.0.0.2/32"},
-		}
-	}
+	base := validBaseConfig
 
 	tests := []struct {
 		name    string

@@ -57,6 +57,62 @@ type SOCKS5Server struct {
 	Password string
 	Dialer   TunnelDialer
 	ListenIP net.IP
+
+	live *closerSet // open connections and UDP sockets, closed on shutdown; set by Serve
+}
+
+// closerSet tracks open sockets so Serve can close them all on shutdown.
+type closerSet struct {
+	mu     sync.Mutex
+	closed bool
+	items  map[io.Closer]struct{}
+}
+
+func newCloserSet() *closerSet {
+	return &closerSet{items: make(map[io.Closer]struct{})}
+}
+
+// add tracks c. If the set is already closed, c is closed and add returns false.
+// A nil set tracks nothing.
+func (cs *closerSet) add(c io.Closer) bool {
+	if cs == nil {
+		return true
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.closed {
+		_ = c.Close()
+		return false
+	}
+	cs.items[c] = struct{}{}
+	return true
+}
+
+func (cs *closerSet) remove(c io.Closer) {
+	if cs == nil {
+		return
+	}
+	cs.mu.Lock()
+	delete(cs.items, c)
+	cs.mu.Unlock()
+}
+
+// closeAll closes every tracked socket. Later add calls close their socket too.
+func (cs *closerSet) closeAll() {
+	if cs == nil {
+		return
+	}
+	cs.mu.Lock()
+	cs.closed = true
+	list := make([]io.Closer, 0, len(cs.items))
+	for c := range cs.items {
+		list = append(list, c)
+	}
+	clear(cs.items)
+	cs.mu.Unlock()
+	for _, c := range list {
+		_ = c.Close()
+	}
 }
 
 func (s *SOCKS5Server) requiresAuth() bool {
@@ -64,9 +120,25 @@ func (s *SOCKS5Server) requiresAuth() bool {
 }
 
 // Serve accepts incoming SOCKS5 connections until the listener is closed or ctx is cancelled.
+// On return every open connection is closed and all handlers have finished.
 func (s *SOCKS5Server) Serve(ctx context.Context, ln net.Listener) error {
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	s.live = newCloserSet()
+	stopWatch := make(chan struct{})
+	defer func() {
+		close(stopWatch)
+		s.live.closeAll()
+		wg.Wait()
+	}()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+			s.live.closeAll()
+		case <-stopWatch:
+		}
+	}()
 
 	for {
 		conn, err := ln.Accept()
@@ -82,9 +154,13 @@ func (s *SOCKS5Server) Serve(ctx context.Context, ln net.Listener) error {
 			return err
 		}
 
+		if !s.live.add(conn) {
+			continue
+		}
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
+			defer s.live.remove(c)
 			s.handleConn(ctx, c)
 		}(conn)
 	}
@@ -109,7 +185,7 @@ func (s *SOCKS5Server) handleConn(ctx context.Context, conn net.Conn) {
 	case cmdConnect:
 		s.handleConnect(ctx, conn, host, port)
 	case cmdUDPAssociate:
-		s.handleUDPAssociate(ctx, conn)
+		s.handleUDPAssociate(ctx, conn, host, port)
 	default:
 		_ = writeReply(conn, repCommandNotSupported, nil)
 	}
@@ -296,6 +372,10 @@ func (s *SOCKS5Server) handleConnect(ctx context.Context, clientConn net.Conn, h
 		_ = writeReply(clientConn, byte(rep), nil)
 		return
 	}
+	if !s.live.add(remoteConn) {
+		return
+	}
+	defer s.live.remove(remoteConn)
 	defer remoteConn.Close()
 
 	if err := writeReply(clientConn, repSuccess, remoteConn.LocalAddr()); err != nil {
@@ -325,7 +405,24 @@ func (s *SOCKS5Server) handleConnect(ctx context.Context, clientConn net.Conn, h
 	wg.Wait()
 }
 
-func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn) {
+// admitUDPSource reports whether a datagram from src may use an association.
+// The source must be on the TCP peer's IP. If pinned is still zero, the first
+// admitted source is pinned; after that only the pinned ip:port is accepted.
+func admitUDPSource(pinned *netip.AddrPort, peer netip.Addr, src netip.AddrPort) bool {
+	src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+	if peer.IsValid() && src.Addr() != peer {
+		return false
+	}
+	if !pinned.IsValid() {
+		*pinned = src
+		return true
+	}
+	return *pinned == src
+}
+
+// handleUDPAssociate relays UDP for one association. dstHost/dstPort are the
+// DST.ADDR/DST.PORT from the request; a non-zero value pins the client's UDP address up front.
+func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn, dstHost string, dstPort uint16) {
 	bindIP := s.ListenIP
 	if bindIP == nil {
 		if ta, ok := tcpConn.LocalAddr().(*net.TCPAddr); ok {
@@ -341,6 +438,10 @@ func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 		return
 	}
 	defer clientRelay.Close()
+	if !s.live.add(clientRelay) {
+		return
+	}
+	defer s.live.remove(clientRelay)
 
 	tunRelay, err := s.Dialer.ListenUDP()
 	if err != nil {
@@ -348,18 +449,29 @@ func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 		return
 	}
 	defer tunRelay.Close()
+	if !s.live.add(tunRelay) {
+		return
+	}
+	defer s.live.remove(tunRelay)
 
 	if err := writeReply(tcpConn, repSuccess, clientRelay.LocalAddr()); err != nil {
 		return
 	}
 
-	var expectedClientIP net.IP
+	var peerIP netip.Addr
 	if ta, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok {
-		expectedClientIP = ta.IP
+		if a, ok := netip.AddrFromSlice(ta.IP); ok {
+			peerIP = a.Unmap()
+		}
+	}
+
+	// Pin the client's UDP address from the request when it names one; otherwise the first datagram pins it.
+	var pinned netip.AddrPort
+	if a, err := netip.ParseAddr(dstHost); err == nil && !a.IsUnspecified() && dstPort != 0 {
+		pinned = netip.AddrPortFrom(a.Unmap(), dstPort)
 	}
 
 	var clientAddrMu sync.RWMutex
-	var clientUDPAddr net.Addr
 
 	done := make(chan struct{})
 	var closeOnce sync.Once
@@ -395,9 +507,9 @@ func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 				return
 			}
 			clientAddrMu.RLock()
-			dst := clientUDPAddr
+			dst := pinned
 			clientAddrMu.RUnlock()
-			if dst == nil {
+			if !dst.IsValid() {
 				continue
 			}
 
@@ -409,7 +521,7 @@ func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 			if err != nil {
 				continue
 			}
-			_, _ = clientRelay.WriteTo(pkt, dst)
+			_, _ = clientRelay.WriteTo(pkt, net.UDPAddrFromAddrPort(dst))
 		}
 	}()
 
@@ -424,13 +536,13 @@ func (s *SOCKS5Server) handleUDPAssociate(ctx context.Context, tcpConn net.Conn)
 		if !ok {
 			continue
 		}
-		if expectedClientIP != nil && !ua.IP.Equal(expectedClientIP) {
-			continue
-		}
 
 		clientAddrMu.Lock()
-		clientUDPAddr = srcAddr
+		admitted := admitUDPSource(&pinned, peerIP, ua.AddrPort())
 		clientAddrMu.Unlock()
+		if !admitted {
+			continue
+		}
 
 		host, port, payload, err := decodeUDPPacket(buf[:n])
 		if err != nil {

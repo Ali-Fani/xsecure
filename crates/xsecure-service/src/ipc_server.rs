@@ -13,10 +13,11 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -25,6 +26,7 @@ use serde_json::Value;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
@@ -837,11 +839,62 @@ fn peek(h: HANDLE) -> io::Result<u32> {
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(avail) }
 }
 
-fn write_line(f: &mut File, line: &str) -> io::Result<()> {
+/// Start time of the write currently blocked on one connection (None when no write is in progress).
+type WriteClock = Arc<Mutex<Option<Instant>>>;
+
+/// A write blocked longer than this means the client stopped reading; its connection is closed.
+const WRITE_STALL_LIMIT: Duration = Duration::from_secs(15);
+
+/// Pure timing decision for the write watchdog.
+fn write_stalled(started: Option<Instant>, now: Instant, limit: Duration) -> bool {
+    started.is_some_and(|t| now.saturating_duration_since(t) > limit)
+}
+
+/// Cancels a write stuck past `WRITE_STALL_LIMIT`. Dropping it stops and joins the thread, so it
+/// never touches the handle after the connection has closed it.
+// shortcut: cancels blocking synchronous pipe I/O with CancelIoEx; overlapped I/O with per-write timeouts is the proper fix.
+struct WriteWatchdog {
+    stop: Option<SyncSender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WriteWatchdog {
+    fn spawn(h: HANDLE, clock: WriteClock) -> Self {
+        let (stop, stop_rx) = sync_channel::<()>(0);
+        let h = h as usize;
+        let thread = std::thread::spawn(move || {
+            // Ends when the sender drops (connection over) or a stalled write was cancelled.
+            while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(Duration::from_secs(1)) {
+                let started = *lock_or_recover(&clock);
+                if write_stalled(started, Instant::now(), WRITE_STALL_LIMIT) {
+                    log_warn!("pipe client stopped reading; closing its connection");
+                    // SAFETY: the handle is open: Drop joins this thread before the File closes it.
+                    unsafe { CancelIoEx(h as HANDLE, null()) };
+                    return;
+                }
+            }
+        });
+        Self { stop: Some(stop), thread: Some(thread) }
+    }
+}
+
+impl Drop for WriteWatchdog {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn write_line(f: &mut File, clock: &WriteClock, line: &str) -> io::Result<()> {
     let mut b = Vec::with_capacity(line.len() + 1);
     b.extend_from_slice(line.as_bytes());
     b.push(b'\n');
-    f.write_all(&b)
+    *lock_or_recover(clock) = Some(Instant::now());
+    let r = f.write_all(&b);
+    *lock_or_recover(clock) = None;
+    r
 }
 
 fn reply(id: u64, r: Result<Value, String>) -> String {
@@ -863,12 +916,15 @@ fn serve(sh: &Arc<Shared>, h: HANDLE) {
 fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
     // SAFETY: we own h; File closes it.
     let mut f = unsafe { File::from_raw_handle(h as RawHandle) };
+    let clock: WriteClock = Arc::new(Mutex::new(None));
+    // Declared after `f`, so it drops first: the watchdog is joined before the handle closes.
+    let _watchdog = WriteWatchdog::spawn(h, Arc::clone(&clock));
     let (tx, rx): (SyncSender<String>, Receiver<String>) = sync_channel(256);
     let inflight = Arc::new(AtomicUsize::new(0));
     let (mut greeted, mut buf, mut chunk, start) = (false, Vec::<u8>::new(), vec![0u8; 64 * 1024], Instant::now());
     while !sh.stop.load(Ordering::SeqCst) {
         while let Ok(line) = rx.try_recv() {
-            if write_line(&mut f, &line).is_err() {
+            if write_line(&mut f, &clock, &line).is_err() {
                 return;
             }
         }
@@ -891,13 +947,13 @@ fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
             if line.len() > MAX_LINE + 1 {
-                let _ = write_line(&mut f, &reply(0, Err("request too large".into())));
+                let _ = write_line(&mut f, &clock, &reply(0, Err("request too large".into())));
                 return;
             }
             let raw = &line[..line.len() - 1];
             if !greeted {
                 let (out, close, now_greeted) = handle_hello(raw);
-                if write_line(&mut f, &out).is_err() || close {
+                if write_line(&mut f, &clock, &out).is_err() || close {
                     return;
                 }
                 if now_greeted {
@@ -909,7 +965,7 @@ fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
 
             let Ok(req) = serde_json::from_slice::<Request>(raw) else {
                 log_warn!("malformed request ({} bytes) from a client", raw.len());
-                let _ = write_line(&mut f, &reply(0, Err("malformed request".into())));
+                let _ = write_line(&mut f, &clock, &reply(0, Err("malformed request".into())));
                 return;
             };
 
@@ -937,7 +993,7 @@ fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
             });
         }
         if buf.len() > MAX_LINE {
-            let _ = write_line(&mut f, &reply(0, Err("request too large".into())));
+            let _ = write_line(&mut f, &clock, &reply(0, Err("request too large".into())));
             return;
         }
     }
@@ -1777,10 +1833,12 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
     drop(old);
     let _op = lock_or_recover(&sh.connect_op);
     let ks = lock_or_recover(&sh.inner).store.settings().kill_switch;
+    let mut warning = None;
     if ks && let Err(e) = KillSwitch::disable() {
         log_error!("kill switch disable failed: {e}");
+        warning = Some("kill switch could not be removed (administrator rights needed); traffic may stay blocked".to_string());
     }
-    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, None, false, None);
+    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, warning, false, None);
     Ok(Value::Null)
 }
 
@@ -1806,6 +1864,9 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
     if p.proxy_port.is_some_and(|port| port < 1024) {
         return Err("proxy port must be between 1024 and 65535 (or empty for automatic)".into());
     }
+    if p.last_profile_id.as_deref().is_some_and(|id| !valid_id(id)) {
+        return Err("last profile id is invalid".into());
+    }
     let tun_stack = p.tun_stack.trim().to_ascii_lowercase();
     if !matches!(tun_stack.as_str(), "mixed" | "system" | "gvisor") {
         return Err("tun_stack must be 'mixed', 'system', or 'gvisor'".into());
@@ -1814,6 +1875,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
     let (connected, tun, tun_name, sidecar_bins, need_enable, restarted) = {
         let mut inner = lock_or_recover(&sh.inner);
         let prev = inner.store.settings().clone();
+        let rollback = prev.clone();
         let next = store::Settings {
             kill_switch: p.kill_switch,
             allow_lan: p.allow_lan,
@@ -1827,14 +1889,16 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             last_mode: p.last_mode.or(prev.last_mode),
             tun_stack,
         };
+        inner.store.set_settings(next.clone()).map_err(io_err)?;
         if !next.kill_switch && KillSwitch::is_enabled() {
             // Also when disconnected: clears filters left behind by a crash.
-            KillSwitch::disable().map_err(|e| {
+            if let Err(e) = KillSwitch::disable() {
                 log_error!("kill switch disable failed: {e}");
-                "could not remove the kill switch (administrator rights needed)".to_string()
-            })?;
+                // Roll the save back so the stored setting matches the kill switch that is still on.
+                let _ = inner.store.set_settings(rollback);
+                return Err("could not remove the kill switch (administrator rights needed)".into());
+            }
         }
-        inner.store.set_settings(next.clone()).map_err(io_err)?;
         log_info!(
             "settings saved (kill_switch={}, allow_lan={}, proxy_port={:?})",
             next.kill_switch,
@@ -1928,6 +1992,17 @@ fn validate_routing(r: &ipc::RoutingSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_watchdog_decision() {
+        let now = Instant::now();
+        let limit = Duration::from_secs(15);
+        // No write in progress: never stalled.
+        assert!(!write_stalled(None, now, limit));
+        assert!(!write_stalled(Some(now - Duration::from_secs(14)), now, limit));
+        assert!(!write_stalled(Some(now - limit), now, limit));
+        assert!(write_stalled(Some(now - Duration::from_secs(16)), now, limit));
+    }
 
     #[test]
     fn monitor_update_skipped_after_connect_or_disconnect() {

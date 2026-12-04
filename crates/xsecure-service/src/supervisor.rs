@@ -153,8 +153,21 @@ pub struct Supervisor {
     active_geoip: Vec<String>,
     active_geosite: Vec<String>,
     user_rule_paths: (PathBuf, PathBuf),
+    /// Per session: set by `stop()` under the `child` lock, checked by the watcher before each respawn.
+    stopped: Arc<AtomicBool>,
     _exe_lock: Arc<File>,
     _job: Arc<Job>,
+}
+
+/// Spawns into `slot` only while `stopped` is clear. Runs under the `slot` lock, which `stop()`
+/// also takes before setting `stopped`, so a respawn cannot interleave with a stop.
+fn spawn_unless_stopped<T>(stopped: &AtomicBool, slot: &Mutex<T>, spawn: impl FnOnce() -> Result<T, String>) -> Result<bool, String> {
+    let mut guard = lock_or_recover(slot);
+    if stopped.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    *guard = spawn()?;
+    Ok(true)
 }
 
 /// Live-update gate: `split` can reuse the running engine's config when its mode and geoip/geosite
@@ -719,6 +732,7 @@ impl Supervisor {
         let pid = Arc::new(AtomicU32::new(child.id()));
         let child = Arc::new(Mutex::new(child));
         let cell = Arc::new(StateCell { state: Mutex::new(EngineState::Starting), cv: Condvar::new() });
+        let stopped = Arc::new(AtomicBool::new(false));
         let w = Watcher {
             child: child.clone(),
             sidecar: sidecar.clone(),
@@ -731,6 +745,7 @@ impl Supervisor {
             run_dir: run_dir.to_path_buf(),
             port: clash_port,
             secret: secret.clone(),
+            stopped: stopped.clone(),
         };
         std::thread::spawn(move || w.run());
 
@@ -748,6 +763,7 @@ impl Supervisor {
             active_geoip: split.geoip.clone(),
             active_geosite: split.geosite.clone(),
             user_rule_paths: (user_direct, user_proxy),
+            stopped,
             _exe_lock: exe_lock,
             _job: job,
         };
@@ -925,6 +941,7 @@ impl Supervisor {
     /// Kill and wait; cancels a pending restart. Idempotent.
     pub fn stop(&self) {
         let mut child = lock_or_recover(&self.child);
+        self.stopped.store(true, Ordering::SeqCst); // before the kill: a watcher respawn now sees it
         *lock_or_recover(&self.cell.state) = EngineState::Stopped;
         self.cell.cv.notify_all();
         let _ = child.kill();
@@ -954,6 +971,7 @@ struct Watcher {
     run_dir: std::path::PathBuf,
     port: u16,
     secret: String,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Watcher {
@@ -1036,12 +1054,14 @@ impl Watcher {
                 return;
             }
             drop(g);
-            match spawn_engine(&self.exe, &self.run_dir, &self.job, &self.lines) {
-                Ok(c) => {
-                    self.pid.store(c.id(), Ordering::SeqCst);
-                    *lock_or_recover(&self.child) = c;
-                    self.set(EngineState::Starting);
-                }
+            let respawn = spawn_unless_stopped(&self.stopped, &self.child, || {
+                let c = spawn_engine(&self.exe, &self.run_dir, &self.job, &self.lines)?;
+                self.pid.store(c.id(), Ordering::SeqCst);
+                Ok(c)
+            });
+            match respawn {
+                Ok(true) => self.set(EngineState::Starting),
+                Ok(false) => return, // stop() ran during the backoff: never start sing-box again
                 Err(e) => {
                     self.set(EngineState::Failed(e));
                     return;
@@ -1093,6 +1113,33 @@ mod tests {
         assert_eq!(*lock_or_recover(&m), 41);
         *lock_or_recover(&m) += 1;
         assert_eq!(*lock_or_recover(&m), 42);
+    }
+
+    #[test]
+    fn spawn_unless_stopped_respects_flag() {
+        use std::cell::Cell;
+        let slot = Mutex::new(0u32);
+        let calls = Cell::new(0);
+        let fake = || {
+            calls.set(calls.get() + 1);
+            Ok(7u32)
+        };
+
+        // Stopped: the spawner must not run and the slot must stay untouched.
+        let stopped = AtomicBool::new(true);
+        assert_eq!(spawn_unless_stopped(&stopped, &slot, fake), Ok(false));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(*slot.lock().unwrap(), 0);
+
+        // Not stopped: spawns once and stores the new value.
+        stopped.store(false, Ordering::SeqCst);
+        assert_eq!(spawn_unless_stopped(&stopped, &slot, fake), Ok(true));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(*slot.lock().unwrap(), 7);
+
+        // Spawn failure: error propagates and the slot keeps its old value.
+        assert_eq!(spawn_unless_stopped(&stopped, &slot, || Err::<u32, _>("boom".into())), Err("boom".to_string()));
+        assert_eq!(*slot.lock().unwrap(), 7);
     }
 
     #[test]

@@ -12,7 +12,8 @@ import { createBackgroundController } from "../src/background.js";
 function createMockEnv({ initialRoutingProfiles, initialActiveRoutingId = null, initialStatus = { state: "running", mode: "tun", delay_ms: 42 } }) {
   const localStore = {};
   const sessionStore = {};
-  const grantedPerms = new Set(["nativeMessaging", "storage", "activeTab", "contextMenus", "webRequest"]);
+  // Chrome manifest: proxy is install-time, so it is granted by default.
+  const grantedPerms = new Set(["nativeMessaging", "storage", "activeTab", "contextMenus", "webRequest", "proxy"]);
 
   const listeners = {
     webRequestBefore: [],

@@ -66,6 +66,10 @@ func validateConfig(cfg *Config) error {
 	if _, err := validateLoopbackAddr(cfg.Listen); err != nil {
 		return fmt.Errorf("invalid listen address: %w", err)
 	}
+	// Without credentials the SOCKS5 listener would accept any local process.
+	if cfg.Username == "" || cfg.Password == "" {
+		return errors.New("username and password are required for the SOCKS5 listener")
+	}
 	if _, err := base64KeyToHex(cfg.PrivateKey); err != nil {
 		return fmt.Errorf("invalid private_key: %w", err)
 	}
