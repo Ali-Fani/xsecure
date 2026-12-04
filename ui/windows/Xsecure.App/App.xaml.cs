@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+using System.Threading;
 using Microsoft.UI.Xaml;
 using Xsecure.App.Ipc;
 
@@ -8,6 +9,24 @@ namespace Xsecure.App;
 public partial class App : Application
 {
     private MainWindow? _window;
+
+    // Held for the process lifetime; releasing it would let a second copy start.
+    private static Mutex? _singleInstanceMutex;
+
+    // Per-session name, so one copy runs per logged-on user. Returns false when another copy owns it.
+    private static bool AcquireSingleInstance()
+    {
+        _singleInstanceMutex = new Mutex(initiallyOwned: false, name: @"Local\xsecure-ui-single-instance");
+        try
+        {
+            return _singleInstanceMutex.WaitOne(0);
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous owner died without releasing it; we now own it.
+            return true;
+        }
+    }
 
     public App()
     {
@@ -19,6 +38,19 @@ public partial class App : Application
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         var cmdArgs = Environment.GetCommandLineArgs();
+        // Runs before the proxy restore and tray icon, so a second copy cannot undo the first one's proxy.
+#if DEBUG
+        // Debug harnesses never take the guard, so they still run next to a live copy.
+        var harness = cmdArgs.Contains("--selftest") || cmdArgs.Contains("--smoke-pages");
+#else
+        const bool harness = false;
+#endif
+        if (!harness && !AcquireSingleInstance())
+        {
+            Log.Info("another instance is already running; exiting");
+            Environment.Exit(0);
+        }
+
 #if DEBUG
         // Headless check: hello + status, result on stdout and next to the exe, exit code 0/1.
         if (cmdArgs.Contains("--selftest"))

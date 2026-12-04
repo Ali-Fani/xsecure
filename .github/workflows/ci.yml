@@ -25,6 +25,7 @@ jobs:
     env:
       XSECURE_SINGBOX: ${{ github.workspace }}\engines\bin\sing-box.exe
       XSECURE_E2E: "1"
+      XSECURE_REQUIRE_E2E: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -99,3 +100,106 @@ jobs:
 
       - name: Build WinUI 3 app
         run: dotnet build ui/windows/Xsecure.App/Xsecure.App.csproj -p:Platform=x64 -c Release
+
+  extension:
+    name: browser extension (build, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The build and tests use only Node built-in modules, so no npm install.
+      - name: Setup Node 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+
+      - name: Build extension
+        run: node extensions/browser/build.mjs
+
+      - name: Run extension tests
+        shell: bash
+        run: |
+          set -e
+          for test_file in extensions/browser/tests/*.test.mjs; do
+            echo "::group::$test_file"
+            node "$test_file"
+            echo "::endgroup::"
+          done
+
+  go-helper:
+    name: xsecure-awg helper (go vet, go test)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: helpers/xsecure-awg
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Go (version from go.mod)
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: helpers/xsecure-awg/go.mod
+          cache-dependency-path: helpers/xsecure-awg/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  fetch-engines-script:
+    name: fetch-engines.ps1 offline tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Uses a loopback HttpListener and local fixtures only: no network secrets, no large downloads.
+      - name: Run test-fetch-engines.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-fetch-engines.ps1
+
+  coverage:
+    name: coverage summary (informational, Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # Informational only: never gates merges and nothing is uploaded.
+    continue-on-error: true
+    env:
+      XSECURE_SINGBOX: ${{ github.workspace }}\engines\bin\sing-box.exe
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable, llvm-tools)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (no version tags)
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch pinned engines
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-engines.ps1
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-llvm-cov@0.9.2
+
+      # XSECURE_E2E is deliberately not set here; the rust job covers the E2E tests.
+      - name: Coverage summary
+        run: cargo llvm-cov --workspace --locked --summary-only

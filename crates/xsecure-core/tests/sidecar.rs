@@ -201,6 +201,7 @@ fn awg_config_generation_and_validation() {
                 h2: Some(200),
                 h3: Some(300),
                 h4: Some(400),
+                dns: vec![],
             },
         },
     };
@@ -226,6 +227,7 @@ fn awg_config_generation_and_validation() {
     assert_eq!(cfg["h2"], 200);
     assert_eq!(cfg["h3"], 300);
     assert_eq!(cfg["h4"], 400);
+    assert!(cfg.get("dns").is_none(), "dns must be omitted when the profile has none");
 
     let bad_j = Profile {
         name: "Bad".into(),
@@ -244,6 +246,32 @@ fn awg_config_generation_and_validation() {
         build_awg_config(&bad_j, 11820, "u", "p"),
         Err(SidecarConfigError::InvalidValue("jmin > jmax"))
     );
+}
+
+#[test]
+fn awg_sidecar_config_emits_profile_dns() {
+    let awg = |dns: Vec<String>| Profile {
+        name: "AWG".into(),
+        server: "1.2.3.4".into(),
+        port: 51820,
+        protocol: Protocol::AmneziaWg {
+            private_key: "PRIV=".into(),
+            peer_public_key: "PUB=".into(),
+            pre_shared_key: None,
+            local_addresses: vec!["10.8.1.2/32".into()],
+            mtu: None,
+            awg: AmneziaWgParams { dns, ..Default::default() },
+        },
+    };
+
+    let files = build_awg_config(&awg(vec!["1.1.1.1".into(), "2606:4700:4700::1111".into()]), 11820, "u", "p")
+        .unwrap();
+    let cfg: Value = serde_json::from_slice(&files.files[0].1).unwrap();
+    assert_eq!(cfg["dns"], serde_json::json!(["1.1.1.1", "2606:4700:4700::1111"]));
+
+    let files = build_awg_config(&awg(vec![]), 11820, "u", "p").unwrap();
+    let cfg: Value = serde_json::from_slice(&files.files[0].1).unwrap();
+    assert!(cfg.get("dns").is_none(), "dns must be omitted when the profile has none");
 }
 
 #[test]

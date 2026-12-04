@@ -25,6 +25,50 @@ pub enum ConnectMode {
     SystemProxy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TunStack {
+    /// System TCP stack + gVisor UDP stack (recommended default).
+    #[default]
+    Mixed,
+    /// System TCP/IP network stack.
+    System,
+    /// Userspace gVisor network stack.
+    Gvisor,
+}
+
+impl TunStack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::System => "system",
+            Self::Gvisor => "gvisor",
+        }
+    }
+}
+
+impl fmt::Display for TunStack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TunStack {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mixed" => Ok(Self::Mixed),
+            "system" => Ok(Self::System),
+            "gvisor" => Ok(Self::Gvisor),
+            _ => Err("invalid tun stack (expected 'mixed', 'system', or 'gvisor')"),
+        }
+    }
+}
+
+pub fn validate_tun_stack(s: &str) -> Result<TunStack, &'static str> {
+    s.parse()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarEndpoint {
     pub port: u16,
@@ -71,6 +115,8 @@ pub struct BuildOptions {
     pub tun_ipv6: bool,
     /// TUN interface name; `None` uses [`TUN_NAME`].
     pub tun_name: Option<String>,
+    /// Network stack for TUN inbound: Mixed (default), System, or Gvisor.
+    pub tun_stack: TunStack,
     /// Optional cache_file DB path (`experimental.cache_file`); set by the service, never by clients.
     pub cache_path: Option<String>,
     /// Optional `(user_direct_path, user_proxy_path)` local source rule-sets for live split updates.
@@ -87,6 +133,8 @@ pub enum BuildError {
     BadGeoName(String),
     BadDnsUrl(String),
     BadRuleSetUrl(String),
+    /// OpenVPN directive not on the allowlist; holds the name only, never its value.
+    DisallowedDirective(String),
 }
 
 impl fmt::Display for BuildError {
@@ -98,6 +146,7 @@ impl fmt::Display for BuildError {
             Self::Empty(w) => write!(f, "empty {w}"),
             Self::BadIp(s) => write!(f, "invalid IP or CIDR: {s:?}"),
             Self::BadGeoName(s) => write!(f, "invalid geo name: {s:?}"),
+            Self::DisallowedDirective(s) => write!(f, "openvpn directive not allowed: {s:?}"),
             Self::BadDnsUrl(s) => write!(f, "invalid DNS server: {s:?}"),
             Self::BadRuleSetUrl(s) => {
                 write!(f, "invalid rule-set URL template (must be https:// and contain {{name}}): {s:?}")
@@ -124,7 +173,7 @@ fn valid_geo(s: &str) -> bool {
 }
 
 fn non_empty<'a>(s: &'a str, what: &'static str) -> Result<&'a str, BuildError> {
-    if s.trim().is_empty() || s.contains('\0') { Err(BuildError::Empty(what)) } else { Ok(s) }
+    if s.trim().is_empty() || s.chars().any(char::is_control) { Err(BuildError::Empty(what)) } else { Ok(s) }
 }
 
 /// Parses `https://host[:port]/path`, `tls://host[:port]`, `quic://host[:port]`, `udp://host[:port]` or a bare host.
@@ -304,7 +353,7 @@ fn build_with_proxies(
             json!({
                 "type": "tun", "tag": "tun-in", "interface_name": opts.tun_name.as_deref().unwrap_or(TUN_NAME),
                 "address": address,
-                "auto_route": true, "strict_route": true, "stack": "mixed",
+                "auto_route": true, "strict_route": true, "stack": opts.tun_stack.as_str(),
             })
         }
         ConnectMode::SystemProxy => {
@@ -321,6 +370,11 @@ fn build_with_proxies(
 
     // Route rules, in ADR 0005 order.
     let mut rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
+    if split.mode != SplitMode::Off {
+        // Reject QUIC (UDP/443) so browsers fall back to TCP/443 (HTTP/2), where SNI sniffing
+        // reliably sees the domain instead of falling through on multi-packet post-quantum Initials.
+        rules.push(json!({"network": "udp", "port": 443, "action": "reject"}));
+    }
     if !opts.sidecar_binaries.is_empty() {
         for b in &opts.sidecar_binaries {
             non_empty(b, "sidecar binary path")?;
@@ -466,6 +520,7 @@ fn build_with_proxies(
     let mut dns = json!({
         "servers": [dns_server(&opts.remote_dns, "remote", Some("proxy"))?, local],
         "final": dns_final,
+        "independent_cache": true,
     });
     if !dns_rules.is_empty() {
         dns["rules"] = json!(dns_rules);

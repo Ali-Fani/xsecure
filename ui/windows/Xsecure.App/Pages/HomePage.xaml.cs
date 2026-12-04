@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+using System.Collections.ObjectModel;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -11,31 +12,56 @@ public sealed partial class HomePage : Page
 {
     private readonly ServiceClient _client = ServiceClient.Instance;
     private readonly DispatcherQueueTimer _connTimer;
+    private readonly DispatcherQueueTimer _uptimeTimer;
+    private readonly ObservableCollection<ConnectionInfo> _connections = [];
+    private DateTime? _connectedAt;
     private bool _ready;
     private bool _hooked;
     private bool _connecting;
     private bool _cancelling;
     private bool _loadingRouting;
     private bool _serviceDown;
+    private bool _refreshing;
+    private bool _windowVisible = true;
+    private bool _initialized;
+    private string? _lastProfileId;
+    private int _pollBusy;
 
     public HomePage()
     {
         InitializeComponent();
         _ready = true;
+        ConnectionsList.ItemsSource = _connections;
+
         _connTimer = DispatcherQueue.CreateTimer();
         _connTimer.Interval = TimeSpan.FromSeconds(2);
-        _connTimer.Tick += async (_, _) => await RefreshConnectionsAsync();
+        _connTimer.Tick += async (_, _) => await PollConnectionsAsync();
+
+        _uptimeTimer = DispatcherQueue.CreateTimer();
+        _uptimeTimer.Interval = TimeSpan.FromSeconds(1);
+        _uptimeTimer.Tick += (_, _) =>
+        {
+            if (_connectedAt.HasValue && _client.LastStatus?.State == "running")
+            {
+                UptimeText.Text = FormatUptime(DateTime.UtcNow - _connectedAt.Value);
+            }
+            else
+            {
+                UptimeText.Text = "—";
+            }
+        };
 
         Loaded += async (_, _) =>
         {
             ApplyLanguage();
             Hook();
             await RefreshAsync();
-            _connTimer.Start();
+            if (_windowVisible) _connTimer.Start();
         };
         Unloaded += (_, _) =>
         {
             _connTimer.Stop();
+            _uptimeTimer.Stop();
             Unhook();
         };
     }
@@ -47,7 +73,9 @@ public sealed partial class HomePage : Page
         _client.StatusChanged += OnStatus;
         _client.TrafficChanged += OnTraffic;
         _client.ConnectionChanged += OnConnection;
+        _client.RoutingChanged += OnRoutingChanged;
         Strings.LanguageChanged += ApplyLanguage;
+        MainWindow.WindowVisibilityToggled += OnWindowVisibilityChanged;
     }
 
     private void Unhook()
@@ -57,7 +85,25 @@ public sealed partial class HomePage : Page
         _client.StatusChanged -= OnStatus;
         _client.TrafficChanged -= OnTraffic;
         _client.ConnectionChanged -= OnConnection;
+        _client.RoutingChanged -= OnRoutingChanged;
         Strings.LanguageChanged -= ApplyLanguage;
+        MainWindow.WindowVisibilityToggled -= OnWindowVisibilityChanged;
+    }
+
+    private void OnRoutingChanged() => _ = RefreshAsync();
+
+    private void OnWindowVisibilityChanged(bool visible)
+    {
+        _windowVisible = visible;
+        if (visible)
+        {
+            _connTimer.Start();
+            _ = RefreshConnectionsAsync();
+        }
+        else
+        {
+            _connTimer.Stop();
+        }
     }
 
     private void ApplyLanguage()
@@ -67,21 +113,27 @@ public sealed partial class HomePage : Page
         ModeBox.Header = Strings.T("home_mode");
         ModeTunItem.Content = Strings.T("home_mode_tun");
         ModeProxyItem.Content = Strings.T("home_mode_proxy");
-        TrafficHeader.Text = Strings.T("home_traffic");
-        UploadLabel.Text = Strings.T("home_upload");
-        DownloadLabel.Text = Strings.T("home_download");
-        DelayLabel.Text = Strings.T("home_delay");
+        ProxyChipLabel.Text = Strings.T("home_proxy");
+
+        LatencyTitle.Text = Strings.T("home_kpi_latency");
         DelaySubLabel.Text = Strings.T("home_delay_sub");
+        SpeedTitle.Text = Strings.T("home_kpi_speed");
+        TrafficTitle.Text = Strings.T("home_traffic");
+        UptimeTitle.Text = Strings.T("home_kpi_uptime");
+        UptimeSubLabel.Text = Strings.T("home_kpi_uptime_sub");
+
+        RoutingSectionTitle.Text = Strings.T("home_section_routing");
         ConnectionsHeader.Text = Strings.T("home_connections");
         NoConnectionsText.Text = Strings.T("home_no_connections");
-        UpdateServiceBanner();
+
+        _ = UpdateServiceBannerAsync();
         if (_client.LastStatus is { } st) Apply(st);
         else UpdateProfileBadges(null);
     }
 
-    private void UpdateServiceBanner()
+    private async Task UpdateServiceBannerAsync()
     {
-        var state = ServiceControl.QueryState();
+        var state = await Task.Run(ServiceControl.QueryState);
         ServiceBar.Title = Strings.T("service_not_running");
         if (state == WinServiceState.NotInstalled)
         {
@@ -117,42 +169,70 @@ public sealed partial class HomePage : Page
         }
 
         _serviceDown = true;
-        UpdateServiceBanner();
+        _ = UpdateServiceBannerAsync();
         Apply(new Status());
-        UpRate.Text = DownRate.Text = DelayText.Text = "—";
-        ConnectionsList.ItemsSource = null;
+        UpRate.Text = DownRate.Text = DelayText.Text = UptimeText.Text = "—";
+        UpTotal.Text = DownTotal.Text = "0 B";
+        _connectedAt = null;
+        if (_uptimeTimer.IsRunning) _uptimeTimer.Stop();
+        _connections.Clear();
+        ConnectionsCountText.Text = "0";
         NoConnectionsText.Visibility = Visibility.Visible;
     }
 
     private async Task RefreshAsync()
     {
-        if (!_client.IsConnected)
-        {
-            _serviceDown = true;
-            UpdateServiceBanner();
-            ServiceBar.IsOpen = true;
-            Apply(new Status());
-            return;
-        }
-
-        ServiceBar.IsOpen = false;
+        if (_refreshing) return;
+        _refreshing = true;
         try
         {
-            Apply(await _client.StatusAsync());
-            await LoadProfilesAsync();
-            await LoadRoutingAsync();
-            await RefreshConnectionsAsync();
+            if (!_client.IsConnected)
+            {
+                _serviceDown = true;
+                await UpdateServiceBannerAsync();
+                ServiceBar.IsOpen = true;
+                Apply(new Status());
+                return;
+            }
+
+            ServiceBar.IsOpen = false;
+            try
+            {
+                var statusTask = _client.StatusAsync();
+                var profilesTask = _client.CallAsync<List<ProfileSummary>>("profiles.list");
+                var routingTask = _client.CallAsync<RoutingSet>("routing.list");
+                var settingsTask = _client.CallAsync<Settings>("settings.get");
+
+                await Task.WhenAll(statusTask, profilesTask, routingTask, settingsTask);
+
+                Apply(await statusTask);
+                var settings = await settingsTask;
+                if (!_initialized)
+                {
+                    // First load only: start from the last server and mode. Later refreshes keep the user's picks.
+                    _initialized = true;
+                    _lastProfileId = settings.LastProfileId;
+                    ModeBox.SelectedItem = ModeBox.Items.OfType<ComboBoxItem>()
+                        .FirstOrDefault(i => (string?)i.Tag == settings.LastMode) ?? ModeTunItem;
+                }
+                PopulateProfiles(await profilesTask);
+                PopulateRouting(await routingTask);
+                await RefreshConnectionsAsync();
+            }
+            catch (Exception ex)
+            {
+                Error(ex.Message);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            Error(ex.Message);
+            _refreshing = false;
         }
     }
 
-    private async Task LoadProfilesAsync()
+    private void PopulateProfiles(List<ProfileSummary> profiles)
     {
-        var profiles = await _client.CallAsync<List<ProfileSummary>>("profiles.list");
-        var keep = (ServerBox.SelectedItem as ProfileSummary)?.Id ?? _client.LastStatus?.ActiveProfileId;
+        var keep = (ServerBox.SelectedItem as ProfileSummary)?.Id ?? _client.LastStatus?.ActiveProfileId ?? _lastProfileId;
         var items = new List<ProfileSummary>(profiles.Count + 1);
         if (profiles.Count >= 2)
         {
@@ -161,7 +241,7 @@ public sealed partial class HomePage : Page
         items.AddRange(profiles);
         ServerBox.ItemsSource = items;
         ServerBox.SelectedItem = items.FirstOrDefault(p => p.Id == keep) ?? items.FirstOrDefault();
-        ServerBox.PlaceholderText = items.Count == 0 ? "No servers yet — import one on the Servers page" : "Pick a server";
+        ServerBox.PlaceholderText = Strings.T(items.Count == 0 ? "home_no_servers" : "home_pick_server");
         UpdateProfileBadges(_client.LastStatus);
     }
 
@@ -192,14 +272,40 @@ public sealed partial class HomePage : Page
         {
             EngineChip.Visibility = Visibility.Collapsed;
         }
+
+        UpdateHeroCardHeader(status);
     }
 
-    private async Task LoadRoutingAsync()
+    private void UpdateHeroCardHeader(Status? status)
+    {
+        var selected = ServerBox.SelectedItem as ProfileSummary;
+        if (status?.IsActive == true)
+        {
+            HeroServerName.Text = !string.IsNullOrEmpty(selected?.Name)
+                ? selected.Name
+                : (!string.IsNullOrEmpty(status.ActiveProfileId) ? status.ActiveProfileId : Strings.T("state_running"));
+
+            HeroSubtitle.Text = !string.IsNullOrEmpty(status.Detail)
+                ? status.Detail
+                : (!string.IsNullOrEmpty(selected?.Endpoint) ? selected.Endpoint : Strings.T("state_running"));
+        }
+        else
+        {
+            HeroServerName.Text = !string.IsNullOrEmpty(selected?.Name)
+                ? selected.Name
+                : Strings.T("home_ready_to_connect");
+
+            HeroSubtitle.Text = !string.IsNullOrEmpty(selected?.Endpoint)
+                ? selected.Endpoint
+                : Strings.T("home_select_server");
+        }
+    }
+
+    private void PopulateRouting(RoutingSet set)
     {
         _loadingRouting = true;
         try
         {
-            var set = await _client.CallAsync<RoutingSet>("routing.list");
             var items = new List<RoutingProfile>
             {
                 new() { Id = "", Name = Strings.T("home_no_routing") },
@@ -230,11 +336,26 @@ public sealed partial class HomePage : Page
         }
     }
 
+    // Skips a tick while the previous connections.list call is still running.
+    private async Task PollConnectionsAsync()
+    {
+        if (Interlocked.Exchange(ref _pollBusy, 1) == 1) return;
+        try
+        {
+            await RefreshConnectionsAsync();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pollBusy, 0);
+        }
+    }
+
     private async Task RefreshConnectionsAsync()
     {
         if (!_client.IsConnected || _client.LastStatus?.State != "running")
         {
-            ConnectionsList.ItemsSource = null;
+            _connections.Clear();
+            ConnectionsCountText.Text = "0";
             NoConnectionsText.Visibility = Visibility.Visible;
             return;
         }
@@ -242,8 +363,9 @@ public sealed partial class HomePage : Page
         try
         {
             var list = await _client.CallAsync<List<ConnectionInfo>>("connections.list");
-            ConnectionsList.ItemsSource = list;
-            NoConnectionsText.Visibility = list.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateConnectionsIncremental(list);
+            ConnectionsCountText.Text = _connections.Count.ToString();
+            NoConnectionsText.Visibility = _connections.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (Exception)
         {
@@ -251,16 +373,74 @@ public sealed partial class HomePage : Page
         }
     }
 
+    private void UpdateConnectionsIncremental(List<ConnectionInfo> incoming)
+    {
+        var incomingById = incoming.ToDictionary(c => c.Id);
+
+        // 1. Remove connections no longer present
+        for (var i = _connections.Count - 1; i >= 0; i--)
+        {
+            if (!incomingById.ContainsKey(_connections[i].Id))
+            {
+                _connections.RemoveAt(i);
+            }
+        }
+
+        // 2. Add new or update existing
+        var existingIds = _connections.Select(c => c.Id).ToHashSet();
+        for (var i = 0; i < incoming.Count; i++)
+        {
+            var item = incoming[i];
+            if (!existingIds.Contains(item.Id))
+            {
+                _connections.Insert(Math.Min(i, _connections.Count), item);
+                existingIds.Add(item.Id);
+            }
+            else
+            {
+                var existingIdx = -1;
+                for (var j = 0; j < _connections.Count; j++)
+                {
+                    if (_connections[j].Id == item.Id)
+                    {
+                        existingIdx = j;
+                        break;
+                    }
+                }
+
+                if (existingIdx >= 0)
+                {
+                    var current = _connections[existingIdx];
+                    if (current.Upload != item.Upload || current.Download != item.Download ||
+                        current.Rule != item.Rule || current.DstIp != item.DstIp || current.Host != item.Host)
+                    {
+                        _connections[existingIdx] = item;
+                    }
+                }
+            }
+        }
+    }
+
     private void Apply(Status status)
     {
         StateText.Text = status.Label;
-        StateDot.Fill = Theme.Brush(status.State switch
+        var stateBrush = status.State switch
         {
             "running" => "SystemFillColorSuccessBrush",
             "failed" => "SystemFillColorCriticalBrush",
             "starting" or "reconnecting" => "SystemFillColorCautionBrush",
             _ => "TextFillColorTertiaryBrush",
-        });
+        };
+
+        StateDot.Fill = Theme.Brush(stateBrush);
+        StatusHalo.Fill = Theme.Brush(stateBrush);
+        StatusHalo.Opacity = status.State switch
+        {
+            "running" => 0.25,
+            "starting" or "reconnecting" => 0.35,
+            "failed" => 0.25,
+            _ => 0.08,
+        };
 
         DetailText.Text = status.Detail;
         DetailText.Visibility = status.Detail.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -286,7 +466,11 @@ public sealed partial class HomePage : Page
         }
         UpdateProfileBadges(status);
 
-        if (status.State == "starting")
+        var isStartingOrReconnecting = status.State is "starting" or "reconnecting";
+        ConnectingRing.IsActive = isStartingOrReconnecting;
+        ConnectingRing.Visibility = isStartingOrReconnecting ? Visibility.Visible : Visibility.Collapsed;
+
+        if (status.State == "starting" || isStartingOrReconnecting)
         {
             ConnectButton.Content = Strings.T("btn_cancel");
             ConnectButton.IsEnabled = _client.IsConnected && !_cancelling;
@@ -298,13 +482,35 @@ public sealed partial class HomePage : Page
         }
 
         DelayText.Text = status.DelayMs is { } d ? $"{d} ms" : "—";
+
+        if (status.State == "running")
+        {
+            _connectedAt ??= DateTime.UtcNow;
+            UptimeText.Text = FormatUptime(DateTime.UtcNow - _connectedAt.Value);
+            if (!_uptimeTimer.IsRunning) _uptimeTimer.Start();
+        }
+        else
+        {
+            _connectedAt = null;
+            if (_uptimeTimer.IsRunning) _uptimeTimer.Stop();
+            UptimeText.Text = "—";
+        }
+
         if (!status.IsActive)
         {
             UpRate.Text = DownRate.Text = "—";
             UpTotal.Text = DownTotal.Text = "0 B";
-            ConnectionsList.ItemsSource = null;
+            _connections.Clear();
+            ConnectionsCountText.Text = "0";
             NoConnectionsText.Visibility = Visibility.Visible;
         }
+    }
+
+    private static string FormatUptime(TimeSpan elapsed)
+    {
+        if (elapsed.TotalHours >= 1)
+            return $"{(int)elapsed.TotalHours:D2}:{elapsed.Minutes:D2}:{elapsed.Seconds:D2}";
+        return $"{elapsed.Minutes:D2}:{elapsed.Seconds:D2}";
     }
 
     private async void OnConnectClick(object sender, RoutedEventArgs e)
@@ -312,8 +518,8 @@ public sealed partial class HomePage : Page
         if (!_client.IsConnected) return;
         ErrorBar.IsOpen = false;
 
-        // If a connect attempt is currently starting, allow immediate Cancel via disconnect.
-        if (_connecting || _client.LastStatus?.State == "starting")
+        // If a connect attempt is currently starting or reconnecting, allow immediate Cancel via disconnect.
+        if (_connecting || _client.LastStatus?.State is "starting" or "reconnecting")
         {
             if (_cancelling) return;
             _cancelling = true;
@@ -352,7 +558,7 @@ public sealed partial class HomePage : Page
             {
                 if (ServerBox.SelectedItem is not ProfileSummary profile)
                 {
-                    Error("Add a server first (Servers page), then connect.");
+                    Error(Strings.T("home_add_server_first"));
                     return;
                 }
 

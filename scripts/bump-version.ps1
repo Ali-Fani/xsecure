@@ -4,7 +4,9 @@ param(
     [switch]$Check,
     [ValidateSet('service', 'ui', 'extension', 'all')]
     [string]$Component,
-    [string]$Version
+    [string]$Version,
+    [ValidateSet('patch', 'minor', 'major')]
+    [string]$Bump
 )
 
 $ErrorActionPreference = 'Stop'
@@ -119,52 +121,87 @@ if ($Check) {
     exit 0
 }
 
-if (-not $Component -or -not $Version) {
-    Write-Error "Specify -Show, -Check, or both -Component <service|ui|extension|all> and -Version <X.Y.Z>."
+if (-not $Component -or (-not $Version -and -not $Bump)) {
+    Write-Error "Specify -Show, -Check, or -Component <service|ui|extension|all> with -Version <X.Y.Z> or -Bump <patch|minor|major>."
     exit 1
 }
 
-if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+if ($Version -and $Bump) {
+    Write-Error "Pass either -Version or -Bump, not both."
+    exit 1
+}
+
+if ($Version -and $Version -notmatch '^\d+\.\d+\.\d+$') {
     Write-Error "Invalid version '$Version'. Expected semantic version X.Y.Z (e.g. 0.2.0)."
     exit 1
 }
 
+function Step-SemVer([string]$Current, [string]$Part) {
+    if ($Current -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+        throw "Cannot bump non-semver '$Current'"
+    }
+    $maj = [int]$Matches[1]
+    $min = [int]$Matches[2]
+    $pat = [int]$Matches[3]
+    switch ($Part) {
+        'major' { return "{0}.0.0" -f ($maj + 1) }
+        'minor' { return "{0}.{1}.0" -f $maj, ($min + 1) }
+        'patch' { return "{0}.{1}.{2}" -f $maj, $min, ($pat + 1) }
+    }
+}
+
 $targets = if ($Component -eq 'all') { @('service', 'ui', 'extension') } else { @($Component) }
+$currentVersions = Read-VersionsToml
+$nextVersions = @{}
+foreach ($t in $targets) {
+    $nextVersions[$t] = if ($Version) { $Version } else { Step-SemVer $currentVersions[$t] $Bump }
+}
 
 $versionsText = [System.IO.File]::ReadAllText($VersionsFile, $Utf8NoBom)
 foreach ($t in $targets) {
+    $nv = $nextVersions[$t]
     $pattern = "(?ms)(\[$t\]\r?\n\s*version\s*=\s*`"?)[^`"\r\n]+(`")"
-    $versionsText = [regex]::Replace($versionsText, $pattern, "`${1}$Version`${2}")
+    $versionsText = [regex]::Replace($versionsText, $pattern, "`${1}$nv`${2}")
 }
 Write-Utf8NoBom $VersionsFile $versionsText
 
 if ($targets -contains 'service') {
+    $sv = $nextVersions['service']
     foreach ($rel in $ServiceCargoFiles) {
         $full = Join-Path $RepoRoot $rel
         $text = [System.IO.File]::ReadAllText($full, $Utf8NoBom)
-        $updated = [regex]::Replace($text, '(?m)^(\s*version\s*=\s*")[^"]+(")', "`${1}$Version`${2}", 1)
+        $updated = [regex]::Replace($text, '(?m)^(\s*version\s*=\s*")[^"]+(")', "`${1}$sv`${2}", 1)
         Write-Utf8NoBom $full $updated
+    }
+    Push-Location $RepoRoot
+    try {
+        & cargo metadata --offline --format-version 1 | Out-Null
+    } finally {
+        Pop-Location
     }
 }
 
 if ($targets -contains 'ui') {
+    $uv = $nextVersions['ui']
     $csprojFull = Join-Path $RepoRoot $UiCsproj
     $text = [System.IO.File]::ReadAllText($csprojFull, $Utf8NoBom)
-    $v4 = "$Version.0"
-    $text = [regex]::Replace($text, '(<Version>)[^<]+(</Version>)', "`${1}$Version`${2}")
-    $text = [regex]::Replace($text, '(<InformationalVersion>)[^<]+(</InformationalVersion>)', "`${1}$Version`${2}")
+    $v4 = "$uv.0"
+    $text = [regex]::Replace($text, '(<Version>)[^<]+(</Version>)', "`${1}$uv`${2}")
+    $text = [regex]::Replace($text, '(<InformationalVersion>)[^<]+(</InformationalVersion>)', "`${1}$uv`${2}")
     $text = [regex]::Replace($text, '(<AssemblyVersion>)[^<]+(</AssemblyVersion>)', "`${1}$v4`${2}")
     $text = [regex]::Replace($text, '(<FileVersion>)[^<]+(</FileVersion>)', "`${1}$v4`${2}")
     Write-Utf8NoBom $csprojFull $text
 }
 
 if ($targets -contains 'extension') {
+    $ev = $nextVersions['extension']
     foreach ($rel in $ExtManifests) {
         $full = Join-Path $RepoRoot $rel
         $text = [System.IO.File]::ReadAllText($full, $Utf8NoBom)
-        $updated = [regex]::Replace($text, '(?m)^(\s*"version"\s*:\s*")[^"]+(")', "`${1}$Version`${2}", 1)
+        $updated = [regex]::Replace($text, '(?m)^(\s*"version"\s*:\s*")[^"]+(")', "`${1}$ev`${2}", 1)
         Write-Utf8NoBom $full $updated
     }
 }
 
-Write-Output "Updated $($targets -join ', ') to $Version."
+$summary = ($targets | ForEach-Object { "$_ -> $($nextVersions[$_])" }) -join ', '
+Write-Output "Updated: $summary"

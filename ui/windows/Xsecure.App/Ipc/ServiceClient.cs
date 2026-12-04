@@ -21,6 +21,10 @@ public sealed class ServiceClient
     private const string PipePath = @"\\.\pipe\xsecure";
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan SlowCallTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan HelloTimeout = TimeSpan.FromSeconds(10);
+    private static readonly HashSet<string> SlowMethods = new() { "connect", "subscriptions.refresh", "profiles.import" };
+    private const string ServiceExeName = "xsecure-service.exe";
 
     public static ServiceClient Instance { get; } = new();
 
@@ -47,6 +51,9 @@ public sealed class ServiceClient
 
     /// <summary>Raised on the UI thread when the service or engine emits a log line.</summary>
     public event Action<LogEntry>? LogReceived;
+
+    /// <summary>Raised on the UI thread when routing rules or the active routing profile change.</summary>
+    public event Action? RoutingChanged;
 
     /// <summary>Latest <c>state</c> seen, or the last <c>status</c> result.</summary>
     public Status? LastStatus { get; private set; }
@@ -79,7 +86,18 @@ public sealed class ServiceClient
                 var pipe = await OpenAsync(ct).ConfigureAwait(false);
                 var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 64 * 1024, true);
                 lock (_gate) _pipe = pipe;
-                await ExchangeOnceAsync(pipe, reader, "hello", new { protocol_version = 1 }, ct).ConfigureAwait(false);
+                using (var helloCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    helloCts.CancelAfter(HelloTimeout);
+                    try
+                    {
+                        await ExchangeOnceAsync(pipe, reader, "hello", new { protocol_version = 1 }, helloCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        throw new TimeoutException("service did not answer hello within 10 s");
+                    }
+                }
                 _lastConnectError = null;
                 Log.Info("connected to the service (hello accepted)");
                 SetConnected(true);
@@ -129,7 +147,16 @@ public sealed class ServiceClient
         {
             var line = await reader.ReadLineAsync(ct).ConfigureAwait(false)
                        ?? throw new IOException("service closed the connection");
-            if (line.Length != 0) Dispatch(line);
+            if (line.Length == 0) continue;
+            try
+            {
+                Dispatch(line);
+            }
+            catch (Exception ex)
+            {
+                // One bad message must not tear down the connection; log the type only, never the line.
+                Log.Warn($"dropped a malformed service message ({ex.GetType().Name})");
+            }
         }
     }
 
@@ -163,6 +190,10 @@ public sealed class ServiceClient
                 else if (evt == "log")
                 {
                     if (data.Deserialize<LogEntry>(Wire.Options) is { } log) Post(() => LogReceived?.Invoke(log));
+                }
+                else if (evt == "routing")
+                {
+                    Post(() => RoutingChanged?.Invoke());
                 }
                 return;
             }
@@ -212,11 +243,23 @@ public sealed class ServiceClient
         var id = Interlocked.Increment(ref _nextId);
         var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
-        var limit = timeout ?? CallTimeout;
+        var limit = timeout ?? (SlowMethods.Contains(method) ? SlowCallTimeout : CallTimeout);
         var started = Stopwatch.StartNew();
         try
         {
-            await WriteLineAsync(pipe, id, method, parameters, CancellationToken.None).ConfigureAwait(false);
+            using (var writeCts = new CancellationTokenSource(limit))
+            {
+                try
+                {
+                    await WriteLineAsync(pipe, id, method, parameters, writeCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (writeCts.IsCancellationRequested)
+                {
+                    // A wedged pipe keeps the write lock held; drop the connection so the loop reconnects.
+                    ClosePipe();
+                    throw new TimeoutException($"{method} could not be written to the service within {limit.TotalSeconds:0}s");
+                }
+            }
             var result = await tcs.Task.WaitAsync(limit).ConfigureAwait(false);
             // Only slow calls are worth a line; every call would bury the interesting ones.
             if (started.ElapsedMilliseconds >= 250)
@@ -248,9 +291,9 @@ public sealed class ServiceClient
         return status;
     }
 
-    public async Task<T> CallAsync<T>(string method, object? parameters = null)
+    public async Task<T> CallAsync<T>(string method, object? parameters = null, TimeSpan? timeout = null)
     {
-        var element = await CallAsync(method, parameters).ConfigureAwait(false);
+        var element = await CallAsync(method, parameters, timeout).ConfigureAwait(false);
         if (element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
             throw new IOException("service returned an empty result");
         return element.Deserialize<T>(Wire.Options) ?? throw new IOException("service returned an empty result");
@@ -399,7 +442,17 @@ public sealed class ServiceClient
             // CreateFile and exactly FILE_READ_DATA | FILE_WRITE_DATA: the pipe ACL denies
             // FILE_APPEND_DATA, which GENERIC_WRITE includes.
             var handle = CreateFileW(PipePath, 0x3, 0, 0, 3, 0x40000000 /* FILE_FLAG_OVERLAPPED */, 0);
-            if (!handle.IsInvalid) return new NamedPipeClientStream(PipeDirection.InOut, true, true, handle);
+            if (!handle.IsInvalid)
+            {
+                var pipe = new NamedPipeClientStream(PipeDirection.InOut, true, true, handle);
+                // Refuse a same-named pipe created by another process (e.g. while the service is stopped).
+                if (!IsServicePipeServer(pipe.SafePipeHandle))
+                {
+                    pipe.Dispose();
+                    throw new IOException("pipe server is not " + ServiceExeName);
+                }
+                return pipe;
+            }
 
             handle.Dispose();
             var error = Marshal.GetLastWin32Error();
@@ -410,6 +463,51 @@ public sealed class ServiceClient
         }
     }
 
+    /// <summary>
+    /// True only when the pipe's server process image is xsecure-service.exe. Fails closed: any error
+    /// (access denied, unknown pid, missing API) rejects the server. The SYSTEM-owner alternative is
+    /// not implemented: reading a SYSTEM process token needs elevation the UI does not have.
+    /// </summary>
+    private static bool IsServicePipeServer(SafePipeHandle pipe)
+    {
+        try
+        {
+            if (!GetNamedPipeServerProcessId(pipe, out var pid)) return false;
+
+            const uint ProcessQueryLimitedInformation = 0x1000;
+            var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+            if (process == 0) return false;
+            try
+            {
+                var path = new StringBuilder(1024);
+                var size = (uint)path.Capacity;
+                if (!QueryFullProcessImageNameW(process, 0, path, ref size)) return false;
+                var fileName = Path.GetFileName(path.ToString(0, (int)size));
+                return string.Equals(fileName, ServiceExeName, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                CloseHandle(process);
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern SafePipeHandle CreateFileW(string name, uint access, uint share, nint sa, uint disposition, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint OpenProcess(uint access, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint handle);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageNameW(nint process, uint flags, StringBuilder exeName, ref uint size);
 }

@@ -88,6 +88,7 @@ public static class ServiceControl
         var besideUi = Path.Combine(baseDir, "xsecure-service.exe");
         if (File.Exists(besideUi)) return besideUi;
 
+#if DEBUG
         var dir = new DirectoryInfo(baseDir);
         while (dir is not null)
         {
@@ -105,6 +106,7 @@ public static class ServiceControl
             if (hasDebug) return debug;
             dir = dir.Parent;
         }
+#endif
 
         var progFiles = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),

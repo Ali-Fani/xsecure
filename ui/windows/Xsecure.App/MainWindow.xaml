@@ -6,13 +6,54 @@
     <MicaBackdrop />
   </Window.SystemBackdrop>
   <Grid x:Name="RootGrid">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="36" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <!-- Custom Mica Title Bar -->
+    <Grid x:Name="AppTitleBar" Grid.Row="0" Height="36" Background="Transparent" Padding="14,0,140,0">
+      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <Border Width="16" Height="16" CornerRadius="4"
+                Background="{ThemeResource AccentFillColorDefaultBrush}">
+          <FontIcon Glyph="&#xE72E;" FontSize="9" Foreground="White"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" />
+        </Border>
+        <TextBlock Text="xsecure" Style="{ThemeResource CaptionTextBlockStyle}"
+                   FontWeight="SemiBold" VerticalAlignment="Center"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+      </StackPanel>
+    </Grid>
+
     <NavigationView x:Name="Nav"
+                    Grid.Row="1"
                     IsBackButtonVisible="Collapsed"
                     IsSettingsVisible="False"
+                    AlwaysShowHeader="False"
                     PaneDisplayMode="Left"
-                    OpenPaneLength="208"
+                    OpenPaneLength="216"
                     AutomationProperties.Name="Navigation"
                     SelectionChanged="OnNavSelectionChanged">
+      <NavigationView.PaneHeader>
+        <Grid Padding="16,14,16,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+          </Grid.ColumnDefinitions>
+          <Border Width="32" Height="32" CornerRadius="7"
+                  Background="{ThemeResource AccentFillColorDefaultBrush}"
+                  VerticalAlignment="Center">
+            <SymbolIcon Symbol="World" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <StackPanel x:Name="SidebarTitleStack" Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center" Spacing="1">
+            <TextBlock Text="xsecure" Style="{ThemeResource BodyStrongTextBlockStyle}"
+                       FontSize="15" FontWeight="Bold" />
+            <TextBlock x:Name="SidebarSubtitle" Text="Fast &amp; Secure Proxy"
+                       Style="{ThemeResource CaptionTextBlockStyle}" FontSize="10.5"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          </StackPanel>
+        </Grid>
+      </NavigationView.PaneHeader>
       <NavigationView.MenuItems>
         <NavigationViewItem x:Name="NavHome" Content="Home" Tag="home" IsSelected="True">
           <NavigationViewItem.Icon>
@@ -46,13 +87,108 @@
         </NavigationViewItem>
       </NavigationView.MenuItems>
       <NavigationView.PaneFooter>
-        <StackPanel Padding="12,8" Spacing="2">
-          <TextBlock x:Name="FooterState" Text="Service not running" Style="{ThemeResource CaptionTextBlockStyle}" />
-          <TextBlock x:Name="FooterSpeed" Text="—" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-        </StackPanel>
+        <Border Margin="10,0,10,12" Padding="12,10"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1" CornerRadius="8">
+          <StackPanel Spacing="6">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Ellipse x:Name="FooterStatusDot" Width="8" Height="8"
+                         Fill="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="FooterState" Text="Service not running"
+                           Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" MaxWidth="110" />
+              </StackPanel>
+              <Border Grid.Column="1" Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                      CornerRadius="4" Padding="5,1" VerticalAlignment="Center">
+                <TextBlock x:Name="FooterVersionText" Text="v0.1.0" Style="{ThemeResource CaptionTextBlockStyle}"
+                           FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              </Border>
+            </Grid>
+            <TextBlock x:Name="FooterSpeed" Text="—"
+                       Style="{ThemeResource CaptionTextBlockStyle}"
+                       FontSize="11"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          </StackPanel>
+        </Border>
       </NavigationView.PaneFooter>
-      <Frame x:Name="ContentFrame" />
+
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Header Bar -->
+        <Grid Grid.Row="0" Padding="24,10,24,10"
+              Background="Transparent"
+              BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+              BorderThickness="0,0,0,1">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+
+          <!-- Current Page Title -->
+          <TextBlock x:Name="PageTitleText" Text="Home"
+                     Style="{ThemeResource TitleTextBlockStyle}"
+                     FontSize="20" FontWeight="SemiBold"
+                     VerticalAlignment="Center" />
+
+          <!-- Top Actions Strip -->
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <!-- Live Status Pill -->
+            <Border x:Name="TopStatusPill"
+                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="14" Padding="10,5">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Ellipse x:Name="TopStatusDot" Width="8" Height="8"
+                         Fill="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="TopStatusPillText" Text="Stopped"
+                           Style="{ThemeResource CaptionTextBlockStyle}"
+                           FontWeight="SemiBold" VerticalAlignment="Center" />
+              </StackPanel>
+            </Border>
+
+            <!-- Light/Dark Theme Quick Toggle -->
+            <Button x:Name="ThemeToggleButton"
+                    ToolTipService.ToolTip="Toggle theme"
+                    AutomationProperties.Name="Toggle theme"
+                    Padding="8" CornerRadius="6"
+                    Click="OnThemeToggleClick">
+              <FontIcon x:Name="ThemeToggleIcon" Glyph="&#xE708;" FontSize="13" />
+            </Button>
+
+            <!-- Quick Connect / Disconnect CTA Button -->
+            <Button x:Name="TopQuickConnectButton"
+                    Style="{StaticResource AccentButtonStyle}"
+                    CornerRadius="6" Padding="12,6"
+                    AutomationProperties.Name="Quick connect or disconnect"
+                    Click="OnTopQuickConnectClick">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <FontIcon x:Name="TopQuickConnectIcon" Glyph="&#xE768;" FontSize="11" VerticalAlignment="Center" />
+                <TextBlock x:Name="TopQuickConnectText" Text="Connect"
+                           Style="{ThemeResource CaptionTextBlockStyle}"
+                           FontWeight="SemiBold" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </Grid>
+
+        <!-- Page Content -->
+        <Frame x:Name="ContentFrame" Grid.Row="1" CacheSize="6">
+          <Frame.ContentTransitions>
+            <TransitionCollection />
+          </Frame.ContentTransitions>
+        </Frame>
+      </Grid>
     </NavigationView>
   </Grid>
 </Window>

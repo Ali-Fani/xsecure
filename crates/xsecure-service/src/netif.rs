@@ -118,3 +118,61 @@ pub fn detect_conflicting_vpns() -> Vec<String> {
     });
     found.into_iter().collect()
 }
+
+/// Returns `true` if `Tcpip6\Parameters\DisabledComponents` disables non-loopback IPv6 globally
+/// (e.g. `0xFF` or bit `0x10`).
+pub const fn is_ipv6_disabled_mask(mask: u32) -> bool {
+    mask == 0xFF || (mask & 0x10) != 0
+}
+
+/// Checks `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\DisabledComponents` to detect
+/// whether Windows IPv6 is disabled globally before creating a dual-stack TUN adapter.
+pub fn windows_ipv6_disabled() -> bool {
+    const HKEY_LOCAL_MACHINE: *mut core::ffi::c_void = 0x8000_0002_usize as *mut core::ffi::c_void;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut core::ffi::c_void,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut core::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey: Vec<u16> = r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters".encode_utf16().chain(Some(0)).collect();
+    let val_name: Vec<u16> = "DisabledComponents".encode_utf16().chain(Some(0)).collect();
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: subkey and val_name are NUL-terminated UTF-16; val is a valid u32 out-buffer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            val_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut val as *mut u32).cast::<core::ffi::c_void>(),
+            &mut size,
+        )
+    };
+    rc == ERROR_SUCCESS && is_ipv6_disabled_mask(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ipv6_disabled_mask;
+
+    #[test]
+    fn disabled_components_mask_detection() {
+        assert!(!is_ipv6_disabled_mask(0));
+        assert!(!is_ipv6_disabled_mask(0x20)); // prefer IPv4 over IPv6, IPv6 still enabled
+        assert!(is_ipv6_disabled_mask(0x10)); // disable IPv6 on all nontunnel interfaces
+        assert!(is_ipv6_disabled_mask(0xFF)); // disable IPv6 on all interfaces
+    }
+}

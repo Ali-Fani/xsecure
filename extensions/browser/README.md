@@ -17,7 +17,7 @@ This generates valid PNG icons in `src/icons/` and writes unpacked extension pac
 ## Test
 
 ```powershell
-node --test extensions/browser/tests/shared.test.mjs
+node --test extensions/browser/tests/*.test.mjs
 ```
 
 ## Load Unpacked
@@ -41,3 +41,7 @@ Ensure `xsecure-native-host.exe` is built (`cargo build -p xsecure-native-host`)
   `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.xsecure.native` (or `Microsoft\Edge\...`) default string value pointing to a JSON manifest with `"allowed_origins": ["chrome-extension://<YOUR_EXTENSION_ID>/"]`.
 - **Firefox (Windows Registry):**
   `HKCU\Software\Mozilla\NativeMessagingHosts\com.xsecure.native` default string value pointing to a JSON manifest with `"allowed_extensions": ["xsecure@xsecure.local"]`.
+
+## Credits & Inspirations
+
+The failed/timed-out resource detector, per-tab resource status workflow, and quick tab-reload UX in `extensions/browser/` were inspired by **Proxy SwitchyOmega** (`https://github.com/FelisCatus/SwitchyOmega`) and **SwitchyOmega-V3** (`https://github.com/mrfanii/SwitchyOmega-V3`). All code in `extensions/browser/` is a clean-room `MIT` implementation written from scratch with no `GPL-3.0` code copied.

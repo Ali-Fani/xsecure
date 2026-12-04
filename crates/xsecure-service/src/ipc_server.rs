@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -38,7 +38,7 @@ use crate::log;
 use crate::netif;
 use crate::store::{self, Store};
 use crate::subscriptions::{self, FetchOptions};
-use crate::supervisor::{Clash, EngineState, StartOptions, Supervisor, Target};
+use crate::supervisor::{Clash, EngineState, StartOptions, Supervisor, Target, lock_or_recover};
 use crate::winsec::Sd;
 use crate::{log_debug, log_error, log_info, log_warn};
 
@@ -49,6 +49,7 @@ pub const DEFAULT_PIPE: &str = r"\\.\pipe\xsecure";
 /// Clients must therefore open with exactly FILE_READ_DATA | FILE_WRITE_DATA, not GENERIC_*.
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)";
 const MAX_CONNECTIONS: usize = 32;
+const MAX_INFLIGHT_PER_CONN: usize = 16;
 const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Chosen by the code that builds the server (tests), never by a client.
@@ -63,6 +64,8 @@ pub struct Config {
 struct Inner {
     store: Store,
     sup: Option<Supervisor>,
+    kernel_ovpn: Option<crate::kernel_tunnel::OpenVpnSession>,
+    kernel_ikev2: Option<crate::kernel_tunnel::IkeV2Session>,
     /// Mode of the running engine (the kill switch needs the TUN adapter only in TUN mode).
     mode: Option<ipc::Mode>,
     mixed_port: Option<u16>,
@@ -175,6 +178,8 @@ impl Server {
         log_info!("pipe {} starting", cfg.pipe_name);
         log_info!("engine dir: {}", cfg.engine_dir.display());
         log_info!("run dir: {}", run_dir.display());
+        // Drop secrets a crashed earlier run left behind; nothing is running yet.
+        crate::supervisor::remove_run_secrets(&run_dir);
         let auto = {
             let s = store.settings();
             if s.auto_connect {
@@ -187,6 +192,8 @@ impl Server {
             inner: Mutex::new(Inner {
                 store,
                 sup: None,
+                kernel_ovpn: None,
+                kernel_ikev2: None,
                 mode: None,
                 mixed_port: None,
                 active_profile_id: None,
@@ -279,14 +286,16 @@ impl Server {
         };
         log_info!("accept loop ended");
         self.shared.stop.store(true, Ordering::SeqCst);
-        let sup = {
-            let mut inner = self.shared.inner.lock().unwrap();
+        let (sup, ovpn, ikev2) = {
+            let mut inner = lock_or_recover(&self.shared.inner);
             if let Some(c) = inner.cancel.take() {
                 c.store(true, Ordering::SeqCst);
             }
-            inner.sup.take()
+            (inner.sup.take(), inner.kernel_ovpn.take(), inner.kernel_ikev2.take())
         };
         drop(sup);
+        drop(ovpn);
+        drop(ikev2);
         result
     }
 }
@@ -315,7 +324,7 @@ impl Shared {
             tcp_only,
             engine,
         };
-        *self.status.lock().unwrap() = st.clone();
+        *lock_or_recover(&self.status) = st.clone();
         self.push("state", serde_json::to_value(st).unwrap());
     }
 
@@ -323,7 +332,7 @@ impl Shared {
         let ev = ipc::Event { event: event.into(), data };
         let line = serde_json::to_string(&ev).unwrap();
         let critical = event == "state";
-        let mut clients = self.clients.lock().unwrap();
+        let mut clients = lock_or_recover(&self.clients);
         clients.retain(|tx| match tx.try_send(line.clone()) {
             Ok(()) => true,
             Err(TrySendError::Disconnected(_)) => false,
@@ -346,6 +355,11 @@ impl Shared {
 }
 
 const NO_V6: &str = "IPv6 unavailable on the tunnel adapter (another VPN client may disable it); IPv6 traffic is blocked instead";
+const NO_V6_WINDOWS: &str = "IPv6 is disabled in Windows (Tcpip6 DisabledComponents); running IPv4-only tunnel";
+
+fn ipv6_unavailable_warning() -> &'static str {
+    if netif::windows_ipv6_disabled() { NO_V6_WINDOWS } else { NO_V6 }
+}
 
 const KS_BLOCKING: &str = "kill switch is on: traffic stays blocked until you disconnect";
 
@@ -354,6 +368,10 @@ fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathB
         Target::Single(p) => {
             let bins = match p.engine() {
                 EngineKind::Sidecar(kind) => crate::sidecar::sidecar_binary_paths(kind, p, &sh.engine_dir),
+                EngineKind::KernelTunnel => match &p.protocol {
+                    Protocol::OpenVpn { .. } => vec![sh.engine_dir.join("openvpn.exe")],
+                    _ => Vec::new(),
+                },
                 _ => Vec::new(),
             };
             (!p.supports_udp(), Some(p.engine_name().to_string()), bins)
@@ -396,19 +414,75 @@ fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: boo
     })
 }
 
+/// Every session kind that a connect or in-place restart must tear down first. Dropping them stops them.
+type OldSessions = (Option<Supervisor>, Option<crate::kernel_tunnel::OpenVpnSession>, Option<crate::kernel_tunnel::IkeV2Session>);
+
+fn take_sessions(inner: &mut Inner) -> OldSessions {
+    (inner.sup.take(), inner.kernel_ovpn.take(), inner.kernel_ikev2.take())
+}
+
+/// True when a kernel session is no longer up: `openvpn.exe` exited, or the IKEv2 RAS link is gone.
+fn kernel_session_died(inner: &mut Inner) -> bool {
+    let ovpn = inner.kernel_ovpn.as_mut().is_some_and(|s| s.has_exited());
+    let ikev2 = inner
+        .kernel_ikev2
+        .as_ref()
+        .is_some_and(|s| matches!(s.query_status(), Ok(crate::kernel_tunnel::KernelTunnelState::Disconnected)));
+    ovpn || ikev2
+}
+
+/// A monitor status/kill-switch change applies only if no connect/disconnect bumped the generation since its snapshot.
+fn monitor_update_is_current(snapshot_gen: u64, current_gen: u64) -> bool {
+    snapshot_gen == current_gen
+}
+
 /// Turns an unexpected engine exit into `reconnecting` / `failed` states, and re-applies the
 /// TUN kill-switch rule after an automatic restart (the adapter is recreated).
 fn monitor(sh: &Shared) {
     let (mut attempt_seen, mut reconnecting) = (0u32, false);
     while !sh.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(500));
-        let action = {
-            let mut inner = sh.inner.lock().unwrap();
+        // Lock order: connect_op, then inner. Serializes with connect/disconnect so this tick cannot
+        // interleave with a lifecycle transition.
+        let _op = lock_or_recover(&sh.connect_op);
+
+        // Kernel (OpenVPN/IKEv2) death: report and stop cleanly; the kill switch stays fail-closed.
+        let dead = {
+            let mut inner = lock_or_recover(&sh.inner);
+            if kernel_session_died(&mut inner) {
+                let sessions = (inner.kernel_ovpn.take(), inner.kernel_ikev2.take());
+                inner.mode = None;
+                inner.mixed_port = None;
+                inner.active_profile_id = None;
+                inner.connected_target = None;
+                inner.warning = None;
+                inner.tcp_only = false;
+                inner.engine = None;
+                inner.sidecar_bins.clear();
+                Some((inner.store.settings().kill_switch, sessions))
+            } else {
+                None
+            }
+        };
+        if let Some((ks, sessions)) = dead {
+            drop(sessions); // stops the kernel tunnel outside `inner`
+            let mut detail = sh.scrub("kernel tunnel exited");
+            if ks {
+                detail = format!("{detail} | {KS_BLOCKING}");
+            }
+            log_error!("kernel tunnel exited unexpectedly");
+            sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None, false, None);
+            continue;
+        }
+
+        let (action, snap_gen) = {
+            let mut inner = lock_or_recover(&sh.inner);
+            let snap_gen = sh.connect_gen.load(Ordering::SeqCst);
             let Some(state) = inner.sup.as_ref().map(Supervisor::state) else {
                 (attempt_seen, reconnecting) = (0, false);
                 continue;
             };
-            match state {
+            let action = match state {
                 EngineState::Failed(m) => {
                     let ks = inner.store.settings().kill_switch;
                     inner.sup = None;
@@ -450,7 +524,7 @@ fn monitor(sh: &Shared) {
                     let active_profile_id = inner.active_profile_id.clone();
                     let tun_ipv6 = inner.sup.as_ref().is_some_and(Supervisor::tun_ipv6);
                     let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
-                    let warn = if !tun_ipv6 { Some(NO_V6.to_string()) } else { inner.warning.clone() };
+                    let warn = if !tun_ipv6 { Some(ipv6_unavailable_warning().to_string()) } else { inner.warning.clone() };
                     inner.warning = warn.clone();
                     Some((
                         2u8,
@@ -468,11 +542,15 @@ fn monitor(sh: &Shared) {
                     ))
                 }
                 _ => None,
-            }
+            };
+            (action, snap_gen)
         };
         let Some((kind, msg, ks, allow_lan, mode, mixed_port, active_profile_id, warn, tun_name, tcp_only, engine, sidecar_bins)) = action else {
             continue;
         };
+        if !monitor_update_is_current(snap_gen, sh.connect_gen.load(Ordering::SeqCst)) {
+            continue;
+        }
         match kind {
             0 => {
                 let mut detail = sh.scrub(&msg);
@@ -509,10 +587,10 @@ fn traffic_loop(sh: &Shared) {
     while !sh.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_secs(1));
         let clash = {
-            let inner = sh.inner.lock().unwrap();
+            let inner = lock_or_recover(&sh.inner);
             inner.sup.as_ref().filter(|s| s.state() == EngineState::Running).map(Supervisor::clash)
         };
-        let nobody = sh.clients.lock().unwrap().is_empty();
+        let nobody = lock_or_recover(&sh.clients).is_empty();
         let Some(c) = clash.filter(|_| !nobody) else {
             prev = None;
             continue;
@@ -563,9 +641,9 @@ fn refresh(sh: &Shared, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, Strin
         url: String,
         user_agent: Option<String>,
     }
-    let _one_at_a_time = sh.refresh_lock.lock().unwrap();
+    let _one_at_a_time = lock_or_recover(&sh.refresh_lock);
     let (targets, proxy) = {
-        let inner = sh.inner.lock().unwrap();
+        let inner = lock_or_recover(&sh.inner);
         let proxy = inner.mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
         let targets = match id {
             Some(i) => {
@@ -593,7 +671,7 @@ fn refresh(sh: &Shared, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, Strin
             if ok.is_empty() { Err(format!("no profiles found ({} entries rejected)", bad.len())) } else { Ok(ok) }
         });
         let error = res.as_ref().err().cloned();
-        let n = sh.inner.lock().unwrap().store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
+        let n = lock_or_recover(&sh.inner).store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
         match &error {
             // The URL is a credential: never let it reach the log.
             Some(e) => log_warn!("subscription {id}: refresh failed: {}", e.replace(&url, "<subscription-url>")),
@@ -610,7 +688,7 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
         return Err("invalid ids".into());
     }
     let targets: Vec<(String, Option<(String, u16)>)> = {
-        let inner = sh.inner.lock().unwrap();
+        let inner = lock_or_recover(&sh.inner);
         ids.into_iter()
             .map(|i| {
                 let t = inner.store.get(&i).map(|p| (p.profile.server.clone(), p.profile.port));
@@ -633,12 +711,12 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
                             Err(e) => (None, Some(e)),
                         },
                     };
-                    results.lock().unwrap()[i] = Some(ipc::PingEntry { id: id.clone(), ms, error });
+                    lock_or_recover(&results)[i] = Some(ipc::PingEntry { id: id.clone(), ms, error });
                 }
             });
         }
     });
-    Ok(results.into_inner().unwrap().into_iter().flatten().collect())
+    Ok(results.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().flatten().collect())
 }
 
 /// Real URL latency test via a temporary inbound-less `sing-box` instance, batched by 50.
@@ -651,7 +729,7 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     let mut seen_compat = BTreeSet::new();
 
     {
-        let inner = sh.inner.lock().unwrap();
+        let inner = lock_or_recover(&sh.inner);
         for (i, id) in ids.iter().enumerate() {
             match inner.store.get(id) {
                 None => {
@@ -786,6 +864,7 @@ fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
     // SAFETY: we own h; File closes it.
     let mut f = unsafe { File::from_raw_handle(h as RawHandle) };
     let (tx, rx): (SyncSender<String>, Receiver<String>) = sync_channel(256);
+    let inflight = Arc::new(AtomicUsize::new(0));
     let (mut greeted, mut buf, mut chunk, start) = (false, Vec::<u8>::new(), vec![0u8; 64 * 1024], Instant::now());
     while !sh.stop.load(Ordering::SeqCst) {
         while let Ok(line) = rx.try_recv() {
@@ -811,18 +890,51 @@ fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
         }
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
-            let (out, close, now_greeted) = if line.len() > MAX_LINE + 1 {
-                (reply(0, Err("request too large".into())), true, greeted)
-            } else {
-                handle_line(sh, &line[..line.len() - 1], greeted)
-            };
-            if write_line(&mut f, &out).is_err() || close {
+            if line.len() > MAX_LINE + 1 {
+                let _ = write_line(&mut f, &reply(0, Err("request too large".into())));
                 return;
             }
-            if now_greeted && !greeted {
-                greeted = true;
-                sh.clients.lock().unwrap().push(tx.clone());
+            let raw = &line[..line.len() - 1];
+            if !greeted {
+                let (out, close, now_greeted) = handle_hello(raw);
+                if write_line(&mut f, &out).is_err() || close {
+                    return;
+                }
+                if now_greeted {
+                    greeted = true;
+                    lock_or_recover(&sh.clients).push(tx.clone());
+                }
+                continue;
             }
+
+            let Ok(req) = serde_json::from_slice::<Request>(raw) else {
+                log_warn!("malformed request ({} bytes) from a client", raw.len());
+                let _ = write_line(&mut f, &reply(0, Err("malformed request".into())));
+                return;
+            };
+
+            let prev = inflight.fetch_add(1, Ordering::SeqCst);
+            if prev >= MAX_INFLIGHT_PER_CONN {
+                inflight.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(reply(req.id, Err("too many concurrent requests".into())));
+                continue;
+            }
+
+            let sh_w = Arc::clone(sh);
+            let tx_w = tx.clone();
+            let inflight_w = Arc::clone(&inflight);
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let r = dispatch(&sh_w, &req.method, req.params);
+                let ms = t.elapsed().as_millis();
+                match &r {
+                    Err(e) => log_warn!("{} failed in {} ms: {}", req.method, ms, e),
+                    Ok(_) if ms >= 500 => log_info!("{} took {} ms", req.method, ms),
+                    Ok(_) => log_debug!("{} ok in {} ms", req.method, ms),
+                }
+                let _ = tx_w.send(reply(req.id, r));
+                inflight_w.fetch_sub(1, Ordering::SeqCst);
+            });
         }
         if buf.len() > MAX_LINE {
             let _ = write_line(&mut f, &reply(0, Err("request too large".into())));
@@ -839,38 +951,27 @@ fn json<T: Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|_| "internal error".to_string())
 }
 
-/// Returns (response line, close connection, greeted).
-fn handle_line(sh: &Arc<Shared>, line: &[u8], greeted: bool) -> (String, bool, bool) {
+/// Handles the initial `hello` handshake. Returns `(response line, close connection, greeted)`.
+fn handle_hello(line: &[u8]) -> (String, bool, bool) {
     let Ok(req) = serde_json::from_slice::<Request>(line) else {
         log_warn!("malformed request ({} bytes) from a client", line.len());
-        return (reply(0, Err("malformed request".into())), true, greeted);
+        return (reply(0, Err("malformed request".into())), true, false);
     };
-    if !greeted {
-        if req.method != "hello" {
-            return (reply(req.id, Err("hello must be the first request".into())), true, false);
+    if req.method != "hello" {
+        return (reply(req.id, Err("hello must be the first request".into())), true, false);
+    }
+    match params::<ipc::HelloParams>(req.params) {
+        Ok(p) if p.protocol_version == PROTOCOL_VERSION => {
+            let r = ipc::HelloResult {
+                protocol_version: PROTOCOL_VERSION,
+                service_version: env!("CARGO_PKG_VERSION").into(),
+            };
+            log_debug!("client greeted (protocol {PROTOCOL_VERSION})");
+            (reply(req.id, json(r)), false, true)
         }
-        return match params::<ipc::HelloParams>(req.params) {
-            Ok(p) if p.protocol_version == PROTOCOL_VERSION => {
-                let r = ipc::HelloResult {
-                    protocol_version: PROTOCOL_VERSION,
-                    service_version: env!("CARGO_PKG_VERSION").into(),
-                };
-                log_debug!("client greeted (protocol {PROTOCOL_VERSION})");
-                (reply(req.id, json(r)), false, true)
-            }
-            Ok(_) => (reply(req.id, Err("unsupported protocol version".into())), true, false),
-            Err(e) => (reply(req.id, Err(e)), true, false),
-        };
+        Ok(_) => (reply(req.id, Err("unsupported protocol version".into())), true, false),
+        Err(e) => (reply(req.id, Err(e)), true, false),
     }
-    let t = Instant::now();
-    let r = dispatch(sh, &req.method, req.params);
-    let ms = t.elapsed().as_millis();
-    match &r {
-        Err(e) => log_warn!("{} failed in {} ms: {}", req.method, ms, e),
-        Ok(_) if ms >= 500 => log_info!("{} took {} ms", req.method, ms),
-        Ok(_) => log_debug!("{} ok in {} ms", req.method, ms),
-    }
-    (reply(req.id, r), false, true)
 }
 
 fn io_err(e: io::Error) -> String {
@@ -889,7 +990,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
     match method {
         "hello" => Err("already greeted".into()),
         "status" => {
-            let mut st = sh.status.lock().unwrap().clone();
+            let mut st = lock_or_recover(&sh.status).clone();
             if st.state == ipc::State::Running {
                 // try_lock: never stall `status` behind any long lock.
                 let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
@@ -898,7 +999,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             json(st)
         }
         "profiles.list" => {
-            let inner = sh.inner.lock().unwrap();
+            let inner = lock_or_recover(&sh.inner);
             json(
                 inner
                     .store
@@ -910,7 +1011,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         }
         "profiles.import" => {
             let p: ipc::ImportParams = params(p)?;
-            let (added, errors, duplicates) = sh.inner.lock().unwrap().store.import_links(&p.text).map_err(io_err)?;
+            let (added, errors, duplicates) = lock_or_recover(&sh.inner).store.import_links(&p.text).map_err(io_err)?;
             json(ipc::ImportResult { added, errors, duplicates })
         }
         "profiles.remove" => {
@@ -918,7 +1019,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             if !valid_id(&p.id) {
                 return Err("invalid id".into());
             }
-            if sh.inner.lock().unwrap().store.remove(&p.id).map_err(io_err)? {
+            if lock_or_recover(&sh.inner).store.remove(&p.id).map_err(io_err)? {
                 Ok(Value::Null)
             } else {
                 Err("unknown profile".into())
@@ -929,12 +1030,12 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             if !valid_id(&p.id) {
                 return Err("invalid id".into());
             }
-            let inner = sh.inner.lock().unwrap();
+            let inner = lock_or_recover(&sh.inner);
             let sp = inner.store.get(&p.id).ok_or("unknown profile")?;
             json(ipc::ExportResult { link: xsecure_core::to_link(&sp.profile) })
         }
         "routing.list" => {
-            let inner = sh.inner.lock().unwrap();
+            let inner = lock_or_recover(&sh.inner);
             let (r, active) = inner.store.routing();
             json(ipc::RoutingSet {
                 routing: r
@@ -952,27 +1053,25 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                 .into_iter()
                 .map(|r| store::RoutingProfile { id: r.id, name: r.name, split: r.split })
                 .collect();
-            sh.inner.lock().unwrap().store.set_routing(routing, p.active).map_err(io_err)?;
-            json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+            lock_or_recover(&sh.inner).store.set_routing(routing, p.active).map_err(io_err)?;
+            json(ipc::ApplyResult { applied: apply_routing_change(sh, &[])? })
         }
         "routing.upsert" => {
             let p: ipc::RoutingProfile = params(p)?;
             validate_routing_profile(&p)?;
-            sh.inner
-                .lock()
-                .unwrap()
+            lock_or_recover(&sh.inner)
                 .store
                 .upsert_routing(store::RoutingProfile { id: p.id, name: p.name, split: p.split })
                 .map_err(io_err)?;
-            json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+            json(ipc::ApplyResult { applied: apply_routing_change(sh, &[])? })
         }
         "routing.remove" => {
             let p: ipc::IdParams = params(p)?;
             if !valid_id(&p.id) {
                 return Err("invalid id".into());
             }
-            if sh.inner.lock().unwrap().store.remove_routing(&p.id).map_err(io_err)? {
-                json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+            if lock_or_recover(&sh.inner).store.remove_routing(&p.id).map_err(io_err)? {
+                json(ipc::ApplyResult { applied: apply_routing_change(sh, &[])? })
             } else {
                 Err("unknown routing profile".into())
             }
@@ -984,14 +1083,14 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             {
                 return Err("invalid id".into());
             }
-            sh.inner.lock().unwrap().store.activate_routing(p.id).map_err(io_err)?;
-            json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+            lock_or_recover(&sh.inner).store.activate_routing(p.id).map_err(io_err)?;
+            json(ipc::ApplyResult { applied: apply_routing_change(sh, &[])? })
         }
         "routing.add_domains" => edit_domains(sh, params(p)?, true),
         "routing.remove_domains" => edit_domains(sh, params(p)?, false),
         "routing.match" => {
             let p: ipc::RouteMatchParams = params(p)?;
-            let split = active_split(&sh.inner.lock().unwrap().store);
+            let split = active_split(&lock_or_recover(&sh.inner).store);
             let m = xsecure_core::match_host(&split, &p.host);
             json(ipc::RouteMatchResult { outbound: m.outbound, rule: m.rule })
         }
@@ -1018,7 +1117,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                 return Err("invalid user-agent".into());
             }
             subscriptions::validate_url(&p.url, false).map_err(|e| e.to_string())?;
-            let mut inner = sh.inner.lock().unwrap();
+            let mut inner = lock_or_recover(&sh.inner);
             if inner.store.subscriptions().len() >= MAX_SUBSCRIPTIONS {
                 return Err("too many subscriptions".into());
             }
@@ -1026,7 +1125,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             json(ipc::IdParams { id })
         }
         "subscriptions.list" => {
-            let inner = sh.inner.lock().unwrap();
+            let inner = lock_or_recover(&sh.inner);
             json(
                 inner
                     .store
@@ -1050,7 +1149,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             if !valid_id(&p.id) {
                 return Err("invalid id".into());
             }
-            if sh.inner.lock().unwrap().store.remove_subscription(&p.id).map_err(io_err)? {
+            if lock_or_recover(&sh.inner).store.remove_subscription(&p.id).map_err(io_err)? {
                 Ok(Value::Null)
             } else {
                 Err("unknown subscription".into())
@@ -1064,7 +1163,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             json(refresh(sh, p.id.as_deref())?)
         }
         "settings.get" => {
-            let inner = sh.inner.lock().unwrap();
+            let inner = lock_or_recover(&sh.inner);
             json(ipc::Settings::from(inner.store.settings()))
         }
         "settings.set" => {
@@ -1171,8 +1270,16 @@ fn edit_domains(sh: &Arc<Shared>, p: ipc::DomainEditParams, add: bool) -> Result
     {
         return Err("invalid id".into());
     }
-    {
-        let mut inner = sh.inner.lock().unwrap();
+    let changed_hosts: Vec<String> = p
+        .domains
+        .iter()
+        .filter_map(|d| match d {
+            xsecure_core::DomainMatch::Exact(v) | xsecure_core::DomainMatch::Suffix(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    let (profile_id, mode, before_len, after_len) = {
+        let mut inner = lock_or_recover(&sh.inner);
         let target_id = p
             .id
             .or_else(|| inner.store.routing().1.map(str::to_string))
@@ -1185,6 +1292,7 @@ fn edit_domains(sh: &Arc<Shared>, p: ipc::DomainEditParams, add: bool) -> Result
             .find(|r| r.id == target_id)
             .cloned()
             .ok_or_else(|| "unknown routing profile".to_string())?;
+        let before_len = prof.split.domains.len();
         if add {
             for d in p.domains {
                 if !prof.split.domains.contains(&d) {
@@ -1199,27 +1307,44 @@ fn edit_domains(sh: &Arc<Shared>, p: ipc::DomainEditParams, add: bool) -> Result
             name: prof.name.clone(),
             split: prof.split.clone(),
         })?;
+        let meta = (prof.id.clone(), prof.split.mode, before_len, prof.split.domains.len());
         inner.store.upsert_routing(prof).map_err(io_err)?;
-    }
-    json(ipc::ApplyResult { applied: apply_routing_change(sh)? })
+        meta
+    };
+    log_info!(
+        "routing.{} profile={} mode={:?} changed={:?} before={} after={}",
+        if add { "add_domains" } else { "remove_domains" },
+        profile_id,
+        mode,
+        changed_hosts,
+        before_len,
+        after_len
+    );
+    let applied = apply_routing_change(sh, &changed_hosts)?;
+    log_info!("routing.{} result={:?}", if add { "add_domains" } else { "remove_domains" }, applied);
+    json(ipc::ApplyResult { applied })
 }
 
-fn apply_routing_change(sh: &Arc<Shared>) -> Result<ipc::AppliedKind, String> {
-    let mut inner = sh.inner.lock().unwrap();
+fn apply_routing_change(sh: &Arc<Shared>, changed_domains: &[String]) -> Result<ipc::AppliedKind, String> {
+    sh.push("routing", serde_json::json!({}));
+    let mut inner = lock_or_recover(&sh.inner);
     if inner.sup.is_none() {
+        log_info!("routing change deferred (engine not running): next_connect");
         return Ok(ipc::AppliedKind::NextConnect);
     }
     let split = active_split(&inner.store);
     if let Some(sup) = inner.sup.as_ref()
         && sup.can_live_update(&split)
     {
-        sup.update_user_rules(&split)?;
-        log_info!("applied routing update live");
+        sup.update_user_rules(&split, changed_domains)?;
+        log_info!("applied routing update live (domains={})", split.domains.len());
         return Ok(ipc::AppliedKind::Live);
     }
     let Some(target_params) = inner.connected_target.clone() else {
+        log_info!("routing change deferred (no connected target): next_connect");
         return Ok(ipc::AppliedKind::NextConnect);
     };
+    log_info!("routing change requires engine restart (mode/geoip/geosite changed)");
     let settings = inner.store.settings().clone();
     trigger_restart_in_place(sh, &mut inner, settings, target_params, false)
 }
@@ -1239,7 +1364,7 @@ fn trigger_restart_in_place(
     let my_gen = sh.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let my_cancel = Arc::new(AtomicBool::new(false));
     inner.cancel = Some(my_cancel.clone());
-    let old_sup = inner.sup.take();
+    let old = take_sessions(inner);
     inner.mode = None;
     inner.mixed_port = None;
     inner.warning = None;
@@ -1253,7 +1378,7 @@ fn trigger_restart_in_place(
     std::thread::spawn(move || {
         log_info!("restarting engine in place for settings/routing change");
         if let Err(e) =
-            start_engine_lifecycle(&sh_bg, p, target, split, settings, my_gen, my_cancel, old_sup, enable_ks_before)
+            start_engine_lifecycle(&sh_bg, p, target, split, settings, my_gen, my_cancel, old, enable_ks_before)
         {
             log_warn!("in-place restart failed: {e}");
         }
@@ -1262,8 +1387,8 @@ fn trigger_restart_in_place(
 }
 
 fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
-    let (target, split, settings, my_gen, my_cancel, old_sup) = {
-        let mut inner = sh.inner.lock().unwrap();
+    let (target, split, settings, my_gen, my_cancel, old) = {
+        let mut inner = lock_or_recover(&sh.inner);
         let target = build_target(&inner.store, &p)?;
         let split = active_split(&inner.store);
         let settings = inner.store.settings().clone();
@@ -1273,7 +1398,7 @@ fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
         let my_gen = sh.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let my_cancel = Arc::new(AtomicBool::new(false));
         inner.cancel = Some(my_cancel.clone());
-        let old_sup = inner.sup.take();
+        let old = take_sessions(&mut inner);
         inner.mode = None;
         inner.mixed_port = None;
         inner.warning = None;
@@ -1282,9 +1407,9 @@ fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
         inner.sidecar_bins.clear();
         inner.active_profile_id = Some(p.profile_id.clone());
         inner.connected_target = Some(p.clone());
-        (target, split, settings, my_gen, my_cancel, old_sup)
+        (target, split, settings, my_gen, my_cancel, old)
     };
-    start_engine_lifecycle(sh, p, target, split, settings, my_gen, my_cancel, old_sup, true)?;
+    start_engine_lifecycle(sh, p, target, split, settings, my_gen, my_cancel, old, true)?;
     Ok(Value::Null)
 }
 
@@ -1297,12 +1422,12 @@ fn start_engine_lifecycle(
     settings: store::Settings,
     my_gen: u64,
     my_cancel: Arc<AtomicBool>,
-    old_sup: Option<Supervisor>,
+    old: OldSessions,
     enable_ks_before: bool,
 ) -> Result<(), String> {
-    drop(old_sup);
+    drop(old);
 
-    let _op = sh.connect_op.lock().unwrap();
+    let _op = lock_or_recover(&sh.connect_op);
     if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
         return Err("connection cancelled".into());
     }
@@ -1314,7 +1439,7 @@ fn start_engine_lifecycle(
         if let Err(e) = KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
             log_error!("kill switch enable failed: {e}");
             let detail = "kill switch could not be enabled; not connecting".to_string();
-            let mut inner = sh.inner.lock().unwrap();
+            let mut inner = lock_or_recover(&sh.inner);
             if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
                 inner.active_profile_id = None;
                 inner.connected_target = None;
@@ -1363,8 +1488,170 @@ fn start_engine_lifecycle(
         local_dns: settings.local_dns.clone(),
         rule_set_urls,
         cancel: my_cancel.clone(),
-        prefer_ipv4_tun: sh.ipv6_tun_failed.load(Ordering::SeqCst),
+        prefer_ipv4_tun: sh.ipv6_tun_failed.load(Ordering::SeqCst) || netif::windows_ipv6_disabled(),
+        tun_stack: settings.tun_stack.parse().unwrap_or_default(),
     };
+
+    if let Target::Single(ref prof) = target
+        && prof.engine() == EngineKind::KernelTunnel
+    {
+        if p.mode == ipc::Mode::SystemProxy {
+            let detail = "kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".to_string();
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None);
+            return Err(detail);
+        }
+
+        let mut warnings = Vec::new();
+        if !split.apps.is_empty() {
+            let driver_st = crate::split_driver::detect_driver_status(&sh.engine_dir);
+            match driver_st {
+                crate::split_driver::SplitDriverStatus::Unavailable { reason } => {
+                    warnings.push(format!("App split tunneling: {reason}"));
+                }
+                crate::split_driver::SplitDriverStatus::Installed(k)
+                | crate::split_driver::SplitDriverStatus::Running(k) => {
+                    log_info!("kernel split driver {} detected", k.name());
+                }
+            }
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join(" | "));
+        let mut detail = warning.clone().unwrap_or_default();
+
+        match &prof.protocol {
+            Protocol::OpenVpn { .. } => {
+                let res = crate::kernel_tunnel::OpenVpnSession::start(
+                    prof,
+                    &split,
+                    &sh.engine_dir,
+                    &sh.run_dir,
+                    my_cancel.clone(),
+                );
+                match res {
+                    Ok(sess) => {
+                        if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                            drop(sess);
+                            return Err("connection cancelled".into());
+                        }
+                        let tun_name = "OpenVPN";
+                        {
+                            let mut inner = lock_or_recover(&sh.inner);
+                            if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                                drop(inner);
+                                drop(sess);
+                                return Err("connection cancelled".into());
+                            }
+                            inner.kernel_ovpn = Some(sess);
+                            inner.mode = Some(p.mode);
+                            inner.mixed_port = None;
+                            inner.active_profile_id = Some(p.profile_id.clone());
+                            inner.connected_target = Some(p.clone());
+                            inner.warning = warning.clone();
+                            inner.tcp_only = tcp_only;
+                            inner.engine = engine.clone();
+                            inner.sidecar_bins = sidecar_bins.clone();
+                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
+                        }
+                        if ks
+                            && p.mode == ipc::Mode::Tun
+                            && let Err(e) = ks_enable_tun(sh, tun_name, &sidecar_bins, settings.allow_lan)
+                        {
+                            detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
+                        }
+                        sh.set_status_ex(
+                            ipc::State::Running,
+                            detail,
+                            Some(p.mode),
+                            None,
+                            Some(p.profile_id),
+                            warning,
+                            tcp_only,
+                            engine,
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let cancelled = my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
+                        if cancelled {
+                            return Err("connection cancelled".into());
+                        }
+                        log_error!("OpenVPN connect failed after {:?}: {e}", t.elapsed());
+                        let mut det = sh.scrub(&e);
+                        if ks {
+                            det = format!("{det} | {KS_BLOCKING}");
+                        }
+                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None);
+                        return Err(det);
+                    }
+                }
+            }
+            Protocol::IkeV2 { .. } => {
+                let res = crate::kernel_tunnel::IkeV2Session::start(
+                    prof,
+                    &split,
+                    &sh.run_dir,
+                    my_cancel.clone(),
+                );
+                match res {
+                    Ok(sess) => {
+                        if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                            drop(sess);
+                            return Err("connection cancelled".into());
+                        }
+                        let tun_name = "WAN Miniport (IKEv2)";
+                        {
+                            let mut inner = lock_or_recover(&sh.inner);
+                            if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                                drop(inner);
+                                drop(sess);
+                                return Err("connection cancelled".into());
+                            }
+                            inner.kernel_ikev2 = Some(sess);
+                            inner.mode = Some(p.mode);
+                            inner.mixed_port = None;
+                            inner.active_profile_id = Some(p.profile_id.clone());
+                            inner.connected_target = Some(p.clone());
+                            inner.warning = warning.clone();
+                            inner.tcp_only = tcp_only;
+                            inner.engine = engine.clone();
+                            inner.sidecar_bins = sidecar_bins.clone();
+                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
+                        }
+                        if ks
+                            && p.mode == ipc::Mode::Tun
+                            && let Err(e) = ks_enable_tun(sh, tun_name, &sidecar_bins, settings.allow_lan)
+                        {
+                            detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
+                        }
+                        sh.set_status_ex(
+                            ipc::State::Running,
+                            detail,
+                            Some(p.mode),
+                            None,
+                            Some(p.profile_id),
+                            warning,
+                            tcp_only,
+                            engine,
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let cancelled = my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
+                        if cancelled {
+                            return Err("connection cancelled".into());
+                        }
+                        log_error!("IKEv2 connect failed after {:?}: {e}", t.elapsed());
+                        let mut det = sh.scrub(&e);
+                        if ks {
+                            det = format!("{det} | {KS_BLOCKING}");
+                        }
+                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None);
+                        return Err(det);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
 
     // Start the supervisor outside `sh.inner` so status, profiles, routing, settings, and disconnect never stall.
     let res = Supervisor::start_with(&target, &split, &start_opts, &sh.engine_dir, &sh.run_dir);
@@ -1382,7 +1669,7 @@ fn start_engine_lifecycle(
             let mixed_port = s.mixed_port();
             let mut warnings = Vec::new();
             if !tun_ipv6 {
-                warnings.push(NO_V6.to_string());
+                warnings.push(ipv6_unavailable_warning().to_string());
             }
             if p.mode == ipc::Mode::Tun && !split.apps.is_empty() {
                 let conflicts = netif::detect_conflicting_vpns();
@@ -1403,7 +1690,7 @@ fn start_engine_lifecycle(
             );
 
             {
-                let mut inner = sh.inner.lock().unwrap();
+                let mut inner = lock_or_recover(&sh.inner);
                 if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
                     drop(inner);
                     drop(s);
@@ -1445,7 +1732,7 @@ fn start_engine_lifecycle(
                 return Err("connection cancelled".into());
             }
             {
-                let mut inner = sh.inner.lock().unwrap();
+                let mut inner = lock_or_recover(&sh.inner);
                 if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
                     inner.active_profile_id = None;
                     inner.connected_target = None;
@@ -1471,8 +1758,8 @@ fn start_engine_lifecycle(
 
 fn disconnect(sh: &Shared) -> Result<Value, String> {
     log_info!("disconnect requested");
-    let old_sup = {
-        let mut inner = sh.inner.lock().unwrap();
+    let old = {
+        let mut inner = lock_or_recover(&sh.inner);
         if let Some(c) = inner.cancel.take() {
             c.store(true, Ordering::SeqCst);
         }
@@ -1485,11 +1772,11 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
         inner.tcp_only = false;
         inner.engine = None;
         inner.sidecar_bins.clear();
-        inner.sup.take()
+        take_sessions(&mut inner)
     };
-    drop(old_sup);
-    let _op = sh.connect_op.lock().unwrap();
-    let ks = sh.inner.lock().unwrap().store.settings().kill_switch;
+    drop(old);
+    let _op = lock_or_recover(&sh.connect_op);
+    let ks = lock_or_recover(&sh.inner).store.settings().kill_switch;
     if ks && let Err(e) = KillSwitch::disable() {
         log_error!("kill switch disable failed: {e}");
     }
@@ -1519,9 +1806,13 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
     if p.proxy_port.is_some_and(|port| port < 1024) {
         return Err("proxy port must be between 1024 and 65535 (or empty for automatic)".into());
     }
+    let tun_stack = p.tun_stack.trim().to_ascii_lowercase();
+    if !matches!(tun_stack.as_str(), "mixed" | "system" | "gvisor") {
+        return Err("tun_stack must be 'mixed', 'system', or 'gvisor'".into());
+    }
 
     let (connected, tun, tun_name, sidecar_bins, need_enable, restarted) = {
-        let mut inner = sh.inner.lock().unwrap();
+        let mut inner = lock_or_recover(&sh.inner);
         let prev = inner.store.settings().clone();
         let next = store::Settings {
             kill_switch: p.kill_switch,
@@ -1534,6 +1825,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             proxy_port: p.proxy_port,
             last_profile_id: p.last_profile_id.or(prev.last_profile_id),
             last_mode: p.last_mode.or(prev.last_mode),
+            tun_stack,
         };
         if !next.kill_switch && KillSwitch::is_enabled() {
             // Also when disconnected: clears filters left behind by a crash.
@@ -1549,7 +1841,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             next.allow_lan,
             next.proxy_port
         );
-        let connected = inner.sup.is_some();
+        let connected = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
         let tun = inner.mode == Some(ipc::Mode::Tun);
         let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
         let sidecar_bins = inner.sidecar_bins.clone();
@@ -1638,11 +1930,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn monitor_update_skipped_after_connect_or_disconnect() {
+        assert!(monitor_update_is_current(5, 5));
+        // A connect or disconnect bumped the generation after the snapshot: do nothing.
+        assert!(!monitor_update_is_current(5, 6));
+        assert!(!monitor_update_is_current(5, 7));
+    }
+
+    #[test]
     fn app_paths() {
         assert!(valid_app_path(r"C:\Program Files\App\app.exe"));
         assert!(!valid_app_path(r"\\server\share\a.exe"));
         assert!(!valid_app_path(r"app.exe"));
         assert!(!valid_app_path(r"C:\a\..\b.exe"));
+    }
+
+    #[test]
+    fn app_path_edge_cases() {
+        assert!(valid_app_path("C:/Program Files/app.exe"));
+        assert!(!valid_app_path("C:"));
+        assert!(!valid_app_path(r"C:\"));
+        assert!(!valid_app_path("C:\\a\\b\0.exe"));
+        assert!(!valid_app_path("C:\\a\\b\n.exe"));
+        assert!(!valid_app_path("C:\\a/../b.exe"));
+        assert!(!valid_app_path("1:\\a.exe"));
+    }
+
+    fn routing_profile(id: &str, name: &str) -> ipc::RoutingProfile {
+        ipc::RoutingProfile {
+            id: id.into(),
+            name: name.into(),
+            split: SplitTunnel {
+                mode: SplitMode::Include,
+                apps: vec![],
+                ips: vec![],
+                domains: vec![],
+                geoip: vec![],
+                geosite: vec![],
+            },
+        }
+    }
+
+    fn routing_set(profiles: Vec<ipc::RoutingProfile>) -> ipc::RoutingSet {
+        ipc::RoutingSet { routing: profiles, active: None }
+    }
+
+    #[test]
+    fn routing_profile_cap_is_100() {
+        let ok: Vec<_> = (0..100).map(|i| routing_profile(&format!("p{i}"), "n")).collect();
+        assert!(validate_routing(&routing_set(ok)).is_ok());
+        let too_many: Vec<_> = (0..101).map(|i| routing_profile(&format!("p{i}"), "n")).collect();
+        assert!(validate_routing(&routing_set(too_many)).is_err());
+    }
+
+    #[test]
+    fn routing_duplicate_ids_rejected() {
+        let set = routing_set(vec![routing_profile("same", "a"), routing_profile("same", "b")]);
+        assert_eq!(validate_routing(&set).unwrap_err(), "duplicate routing profile id");
+    }
+
+    #[test]
+    fn routing_profile_name_rules() {
+        assert!(validate_routing_profile(&routing_profile("ok", &"x".repeat(128))).is_ok());
+        assert!(validate_routing_profile(&routing_profile("ok", &"x".repeat(129))).is_err());
+        assert!(validate_routing_profile(&routing_profile("ok", "")).is_err());
+        assert!(validate_routing_profile(&routing_profile("ok", "bad\tname")).is_err());
+        assert!(validate_routing_profile(&routing_profile("ok", "bad\u{7}name")).is_err());
+        assert!(validate_routing_profile(&routing_profile("bad id", "n")).is_err());
+        assert!(validate_routing_profile(&routing_profile("", "n")).is_err());
+    }
+
+    #[test]
+    fn routing_app_path_must_be_absolute_local() {
+        let with_app = |path: &str| {
+            let mut p = routing_profile("ok", "n");
+            p.split.apps = vec![AppMatch::Path(path.into())];
+            p
+        };
+        assert!(validate_routing_profile(&with_app(r"C:\Program Files\App\app.exe")).is_ok());
+        assert!(validate_routing_profile(&with_app(r"\\server\share\a.exe")).is_err());
+        assert!(validate_routing_profile(&with_app("app.exe")).is_err());
+        assert!(validate_routing_profile(&with_app(r"C:\a\..\b.exe")).is_err());
+    }
+
+    #[test]
+    fn routing_bad_ip_or_cidr_propagates_error() {
+        for bad in ["not-an-ip", "10.0.0.0/33", "10.0.0.1/"] {
+            let mut p = routing_profile("ok", "n");
+            p.split.ips = vec![bad.into()];
+            assert!(validate_routing(&routing_set(vec![p])).is_err(), "{bad} should be rejected");
+        }
+        let mut p = routing_profile("ok", "n");
+        p.split.ips = vec!["10.0.0.0/8".into(), "2001:db8::/32".into(), "1.2.3.4".into()];
+        assert!(validate_routing(&routing_set(vec![p])).is_ok());
     }
 
     #[test]

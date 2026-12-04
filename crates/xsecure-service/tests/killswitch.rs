@@ -11,6 +11,19 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_Q
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use xsecure_service::killswitch::{Allow, KillSwitch};
 
+/// Prints `SKIP: <reason>` and returns. Panics instead (`required prerequisite missing in CI`)
+/// when `XSECURE_REQUIRE_E2E=1`, or when `ci_required` and `CI=true` with `XSECURE_E2E=1`.
+/// Rules are documented in docs/testing.md ("Skipped tests"). Duplicated per test file on purpose.
+fn skip_or_fail(reason: &str, ci_required: bool) {
+    let env = |k: &str| std::env::var(k).ok();
+    let strict = env("XSECURE_REQUIRE_E2E").as_deref() == Some("1")
+        || (ci_required && env("CI").as_deref() == Some("true") && env("XSECURE_E2E").as_deref() == Some("1"));
+    if strict {
+        panic!("required prerequisite missing in CI: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+}
+
 fn elevated() -> bool {
     let mut tok: HANDLE = std::ptr::null_mut();
     let mut el = TOKEN_ELEVATION { TokenIsElevated: 0 };
@@ -55,11 +68,11 @@ fn dump(tag: &str) {
 #[test]
 fn killswitch_blocks_and_restores() {
     if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
-        println!("SKIPPED (XSECURE_E2E!=1)");
+        skip_or_fail("XSECURE_E2E!=1 (killswitch_blocks_and_restores)", false);
         return;
     }
     if !elevated() {
-        println!("SKIPPED-NOT-ELEVATED");
+        eprintln!("SKIP: not elevated (killswitch needs an Administrator shell)");
         return;
     }
     let _g = Guard;

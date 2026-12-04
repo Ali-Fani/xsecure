@@ -1,7 +1,8 @@
 <Page x:Class="Xsecure.App.Pages.SubscriptionsPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      xmlns:ipc="using:Xsecure.App.Ipc">
+      xmlns:ipc="using:Xsecure.App.Ipc"
+      NavigationCacheMode="Required">
   <Grid Padding="24" RowSpacing="16">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
@@ -12,10 +13,9 @@
             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
             BorderThickness="1" CornerRadius="8" Padding="20">
       <StackPanel Spacing="10">
-        <TextBlock Text="Add a subscription" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-        <TextBlock TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                   Text="An https URL that returns a base64 list of share links. The service refreshes it in the background; the URL is never shown again, only its host." />
+        <TextBlock x:Name="AddTitle" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+        <TextBlock x:Name="AddDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         <Grid ColumnSpacing="12">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="160" />
@@ -23,13 +23,10 @@
             <ColumnDefinition Width="180" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
-          <TextBox x:Name="NameBox" Header="Name" PlaceholderText="My provider"
-                   AutomationProperties.Name="Subscription name" />
-          <TextBox x:Name="UrlBox" Grid.Column="1" Header="URL" PlaceholderText="https://example.com/sub"
-                   AutomationProperties.Name="Subscription URL" />
-          <TextBox x:Name="UserAgentBox" Grid.Column="2" Header="User-Agent (optional)" PlaceholderText="xsecure/0.1"
-                   AutomationProperties.Name="Subscription User-Agent" />
-          <Button x:Name="AddButton" Grid.Column="3" Content="Add" VerticalAlignment="Bottom"
+          <TextBox x:Name="NameBox" PlaceholderText="My provider" />
+          <TextBox x:Name="UrlBox" Grid.Column="1" PlaceholderText="https://example.com/sub" />
+          <TextBox x:Name="UserAgentBox" Grid.Column="2" PlaceholderText="xsecure/0.1" />
+          <Button x:Name="AddButton" Grid.Column="3" VerticalAlignment="Bottom"
                   Style="{StaticResource AccentButtonStyle}" Click="OnAdd" />
         </Grid>
         <InfoBar x:Name="StatusBar" IsOpen="False" IsClosable="True" />
@@ -47,9 +44,9 @@
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
-        <TextBlock x:Name="CountText" Text="Subscriptions" VerticalAlignment="Center"
+        <TextBlock x:Name="CountText" VerticalAlignment="Center"
                    Style="{ThemeResource BodyStrongTextBlockStyle}" />
-        <Button x:Name="RefreshAllButton" Grid.Column="1" Content="Refresh all" Click="OnRefreshAll" />
+        <Button x:Name="RefreshAllButton" Grid.Column="1" Click="OnRefreshAll" />
       </Grid>
 
       <ListView x:Name="SubList" Grid.Row="1" SelectionMode="None">
@@ -68,14 +65,14 @@
                 <TextBlock Text="{x:Bind LastError}" Style="{ThemeResource CaptionTextBlockStyle}"
                            Foreground="{ThemeResource SystemFillColorCriticalBrush}" TextWrapping="Wrap" />
               </StackPanel>
-              <Button Grid.Column="1" Content="Refresh" Click="OnRefreshOne" />
-              <Button Grid.Column="2" Content="Remove" Click="OnRemove" />
+              <Button Grid.Column="1" Tag="refresh" Loaded="OnRowButtonLoaded" Click="OnRefreshOne" />
+              <Button Grid.Column="2" Tag="remove" Loaded="OnRowButtonLoaded" Click="OnRemove" />
             </Grid>
           </DataTemplate>
         </ListView.ItemTemplate>
       </ListView>
 
-      <TextBlock x:Name="EmptyText" Grid.Row="1" Text="No subscriptions yet."
+      <TextBlock x:Name="EmptyText" Grid.Row="1"
                  VerticalAlignment="Center" HorizontalAlignment="Center"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
     </Grid>

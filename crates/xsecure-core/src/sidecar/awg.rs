@@ -18,6 +18,8 @@ struct AwgConfig<'a> {
     pre_shared_key: Option<&'a str>,
     endpoint: String,
     local_addresses: &'a [String],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dns: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mtu: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +80,8 @@ pub fn build_awg_config(
     let peer_public_key = require_non_empty(peer_public_key, "peer_public_key")?.trim();
     let username = require_non_empty(username, "username")?;
     let password = require_non_empty(password, "password")?;
+    let dns: Vec<String> =
+        awg.dns.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
     if let (Some(jmin), Some(jmax)) = (awg.jmin, awg.jmax)
         && jmin > jmax
@@ -94,6 +98,7 @@ pub fn build_awg_config(
         pre_shared_key: pre_shared_key.as_deref().filter(|s| !s.trim().is_empty()),
         endpoint: format_endpoint(server, profile.port),
         local_addresses,
+        dns,
         mtu: *mtu,
         jc: awg.jc,
         jmin: awg.jmin,

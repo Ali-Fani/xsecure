@@ -1,6 +1,7 @@
 {
   "dns": {
     "final": "remote",
+    "independent_cache": true,
     "rules": [
       {
         "action": "route",
@@ -107,6 +108,11 @@
       {
         "action": "hijack-dns",
         "protocol": "dns"
+      },
+      {
+        "action": "reject",
+        "network": "udp",
+        "port": 443
       },
       {
         "ip_is_private": true,

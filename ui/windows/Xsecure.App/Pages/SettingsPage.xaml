@@ -1,6 +1,7 @@
 <Page x:Class="Xsecure.App.Pages.SettingsPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      NavigationCacheMode="Required">
   <ScrollViewer>
     <StackPanel Padding="24" Spacing="16" MaxWidth="760" HorizontalAlignment="Left">
 
@@ -8,29 +9,25 @@
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="12">
-          <TextBlock x:Name="TrayHeader" Text="Tray, startup &amp; notifications"
-                     Style="{ThemeResource BodyStrongTextBlockStyle}" />
+          <TextBlock x:Name="TrayHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
 
-          <ToggleSwitch x:Name="MinimizeToTraySwitch" Header="Minimize to tray when closing window"
+          <ToggleSwitch x:Name="MinimizeToTraySwitch"
                         AutomationProperties.Name="Minimize to tray"
                         OnContent="On" OffContent="Off" Toggled="OnUiSettingToggled" />
           <TextBlock x:Name="MinimizeToTrayDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Closing the window keeps xsecure running in the system tray; use Quit in the tray menu to exit completely." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <ToggleSwitch x:Name="StartWithWindowsSwitch" Header="Start with Windows (minimized to tray)"
+          <ToggleSwitch x:Name="StartWithWindowsSwitch"
                         AutomationProperties.Name="Start with Windows"
                         OnContent="On" OffContent="Off" Toggled="OnStartWithWindowsToggled" />
           <TextBlock x:Name="StartWithWindowsDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Launches xsecure minimized in the system tray when you sign in to Windows." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <ToggleSwitch x:Name="NotificationsSwitch" Header="Show desktop notifications"
+          <ToggleSwitch x:Name="NotificationsSwitch"
                         AutomationProperties.Name="Desktop notifications"
                         OnContent="On" OffContent="Off" Toggled="OnUiSettingToggled" />
           <TextBlock x:Name="NotificationsDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Displays tray notifications when connecting, disconnecting, or when an error occurs." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
       </Border>
 
@@ -38,29 +35,26 @@
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="10">
-          <TextBlock x:Name="ProxyHeader" Text="System proxy" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+          <TextBlock x:Name="ProxyHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
           <TextBlock x:Name="ProxyStatusText" TextWrapping="Wrap"
                      Style="{ThemeResource CaptionTextBlockStyle}"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <ToggleSwitch x:Name="AutoSystemProxySwitch" Header="Automatically configure Windows system proxy"
+          <ToggleSwitch x:Name="AutoSystemProxySwitch"
                         AutomationProperties.Name="Auto system proxy"
                         OnContent="On" OffContent="Off" Toggled="OnUiSettingToggled" />
           <TextBlock x:Name="AutoSystemProxyDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Updates Windows Internet Settings when connected in System proxy mode and restores previous settings on disconnect." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <TextBox x:Name="ProxyPortBox" Header="Listen port (HTTP/SOCKS5, 1024–65535; blank = auto)"
-                   PlaceholderText="Auto (e.g. 10808)" Width="260" HorizontalAlignment="Left"
+          <TextBox x:Name="ProxyPortBox" Width="260" HorizontalAlignment="Left"
                    AutomationProperties.Name="System proxy listen port" />
           <TextBlock x:Name="ProxyPortDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Fixed loopback port (127.0.0.1) used in System proxy mode. Leave empty to pick a free port automatically. Takes effect on next connect." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <TextBox x:Name="ProxyBypassBox" Header="Bypass addresses (semicolon-separated)"
+          <TextBox x:Name="ProxyBypassBox"
                    AutomationProperties.Name="System proxy bypass list"
                    FontFamily="Consolas" TextWrapping="Wrap" />
-          <Button x:Name="SaveProxyButton" Content="Save proxy settings" Click="OnSaveProxy" />
+          <Button x:Name="SaveProxyButton" Click="OnSaveProxy" />
         </StackPanel>
       </Border>
 
@@ -68,26 +62,23 @@
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="12">
-          <ToggleSwitch x:Name="KillSwitch" Header="Kill switch"
+          <ToggleSwitch x:Name="KillSwitch"
                         AutomationProperties.Name="Kill switch"
                         OnContent="On" OffContent="Off" Toggled="OnSettingToggled" />
           <TextBlock x:Name="KillSwitchDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Blocks all traffic except the tunnel while connected or connecting, and keeps blocking if the engine dies. Requires administrator rights." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <ToggleSwitch x:Name="AllowLanSwitch" Header="Allow LAN when kill switch is on"
+          <ToggleSwitch x:Name="AllowLanSwitch"
                         AutomationProperties.Name="Allow LAN"
                         OnContent="On" OffContent="Off" Toggled="OnSettingToggled" />
           <TextBlock x:Name="AllowLanDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Permits local network and RFC1918 subnets while the kill switch is active." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
-          <ToggleSwitch x:Name="AutoConnectSwitch" Header="Auto-connect when service starts"
+          <ToggleSwitch x:Name="AutoConnectSwitch"
                         AutomationProperties.Name="Auto-connect"
                         OnContent="On" OffContent="Off" Toggled="OnSettingToggled" />
           <TextBlock x:Name="AutoConnectDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
-                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Text="Automatically reconnects the last used server and mode on service startup." />
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
       </Border>
 
@@ -95,16 +86,15 @@
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="10">
-          <TextBlock x:Name="DnsHeader" Text="DNS &amp; rule-sets" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-          <TextBox x:Name="RemoteDnsBox" Header="Remote DNS (proxied queries)"
+          <TextBlock x:Name="DnsHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+          <TextBox x:Name="RemoteDnsBox"
                    PlaceholderText="https://1.1.1.1/dns-query" />
-          <TextBox x:Name="LocalDnsBox" Header="Local DNS (direct queries, optional)"
-                   PlaceholderText="udp://1.1.1.1 or empty for system DNS" />
-          <TextBox x:Name="GeoIpUrlBox" Header="GeoIP rule-set URL template (optional)"
+          <TextBox x:Name="LocalDnsBox" />
+          <TextBox x:Name="GeoIpUrlBox"
                    PlaceholderText="https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{name}.srs" />
-          <TextBox x:Name="GeositeUrlBox" Header="GeoSite rule-set URL template (optional)"
+          <TextBox x:Name="GeositeUrlBox"
                    PlaceholderText="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{name}.srs" />
-          <Button x:Name="SaveDnsButton" Content="Save DNS &amp; rule-sets"
+          <Button x:Name="SaveDnsButton"
                   Style="{StaticResource AccentButtonStyle}" Click="OnSaveDns" />
         </StackPanel>
       </Border>
@@ -112,8 +102,25 @@
       <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
+        <StackPanel Spacing="10">
+          <TextBlock x:Name="TunHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+          <ComboBox x:Name="TunStackBox" Width="320"
+                    AutomationProperties.Name="TUN network stack"
+                    SelectionChanged="OnTunStackChanged">
+            <ComboBoxItem x:Name="TunStackMixedItem" Tag="mixed" />
+            <ComboBoxItem x:Name="TunStackSystemItem" Tag="system" />
+            <ComboBoxItem x:Name="TunStackGvisorItem" Tag="gvisor" />
+          </ComboBox>
+          <TextBlock x:Name="TunStackDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+      </Border>
+
+      <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+              BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+              BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="8">
-          <ComboBox x:Name="LanguageBox" Header="Language" Width="220"
+          <ComboBox x:Name="LanguageBox" Width="220"
                     AutomationProperties.Name="Language"
                     SelectionChanged="OnLanguageChanged">
             <ComboBoxItem Content="English" Tag="en" />
@@ -126,8 +133,8 @@
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="8">
-          <TextBlock x:Name="ServiceHeader" Text="Service" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-          <TextBlock x:Name="ServiceText" Text="Checking…" TextWrapping="Wrap"
+          <TextBlock x:Name="ServiceHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+          <TextBlock x:Name="ServiceText" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                      Style="{ThemeResource CaptionTextBlockStyle}" />
           <TextBlock x:Name="ServiceStateText" TextWrapping="Wrap"
@@ -137,12 +144,12 @@
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                      Style="{ThemeResource CaptionTextBlockStyle}" />
           <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
-            <Button x:Name="SvcStartButton" Content="Start service"
+            <Button x:Name="SvcStartButton"
                     Style="{StaticResource AccentButtonStyle}" Click="OnSvcStartClick" />
-            <Button x:Name="SvcStopButton" Content="Stop" Click="OnSvcStopClick" />
-            <Button x:Name="SvcUninstallButton" Content="Uninstall" Click="OnSvcUninstallClick" />
+            <Button x:Name="SvcStopButton" Click="OnSvcStopClick" />
+            <Button x:Name="SvcUninstallButton" Click="OnSvcUninstallClick" />
           </StackPanel>
-          <TextBlock Text="Pipe: \\.\pipe\xsecure — named-pipe IPC, no TCP listener."
+          <TextBlock x:Name="PipeNoteText"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                      Style="{ThemeResource CaptionTextBlockStyle}" />
         </StackPanel>
@@ -152,15 +159,14 @@
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
         <StackPanel Spacing="6">
-          <TextBlock Text="Logs" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+          <TextBlock x:Name="LogsHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
           <TextBlock x:Name="LogPathText" IsTextSelectionEnabled="True" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                      Style="{ThemeResource CaptionTextBlockStyle}" />
-          <TextBlock TextWrapping="Wrap"
+          <TextBlock x:Name="LogsNoteText" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                     Style="{ThemeResource CaptionTextBlockStyle}"
-                     Text="The service keeps its own log in %ProgramData%\xsecure\logs (open it from an elevated Explorer window), or runs with --console to print the same lines in the terminal. Set XSECURE_LOG=debug before starting the service for per-request detail." />
-          <Button x:Name="OpenLogsButton" Content="Open log folder" Click="OnOpenLogs" />
+                     Style="{ThemeResource CaptionTextBlockStyle}" />
+          <Button x:Name="OpenLogsButton" Click="OnOpenLogs" />
         </StackPanel>
       </Border>
 

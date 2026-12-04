@@ -42,6 +42,7 @@ pub(super) fn parse_awg_link(s: &str) -> Res<Profile> {
         h2: parse_q_u32(&p, "h2", "h2")?,
         h3: parse_q_u32(&p, "h3", "h3")?,
         h4: parse_q_u32(&p, "h4", "h4")?,
+        dns: list(p.q("dns")),
     };
     if let (Some(jmin), Some(jmax)) = (awg.jmin, awg.jmax)
         && jmin > jmax

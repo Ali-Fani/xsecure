@@ -12,7 +12,7 @@ pub struct TlsFragment {
     pub interval: String,
 }
 
-/// AmneziaWG obfuscation parameters (`[Interface]` `Jc`/`Jmin`/`Jmax`/`S1`/`S2`/`H1`..`H4`).
+/// AmneziaWG interface/obfuscation parameters (`[Interface]` `DNS` and `Jc`/`Jmin`/`Jmax`/`S1`/`S2`/`H1`..`H4`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AmneziaWgParams {
     #[serde(default)]
@@ -33,6 +33,9 @@ pub struct AmneziaWgParams {
     pub h3: Option<u32>,
     #[serde(default)]
     pub h4: Option<u32>,
+    /// DNS servers from the `.conf` `DNS` line, as IP address strings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<String>,
 }
 
 impl AmneziaWgParams {
@@ -77,6 +80,76 @@ impl OpenConnectProto {
             Self::Array => "array",
         }
     }
+}
+
+/// OpenVPN transport protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenVpnProto {
+    #[default]
+    Udp,
+    Tcp,
+}
+
+impl OpenVpnProto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
+impl std::fmt::Display for OpenVpnProto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// IKEv2 / IPsec authentication method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IkeV2AuthMethod {
+    #[default]
+    EapMschapv2,
+    Mschapv2,
+    Psk,
+    Certificate,
+}
+
+impl IkeV2AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EapMschapv2 => "eap-mschapv2",
+            Self::Mschapv2 => "mschapv2",
+            Self::Psk => "psk",
+            Self::Certificate => "certificate",
+        }
+    }
+}
+
+impl std::fmt::Display for IkeV2AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for IkeV2AuthMethod {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "eap" | "eap-mschapv2" | "eap_mschapv2" => Ok(Self::EapMschapv2),
+            "mschapv2" | "mschap" => Ok(Self::Mschapv2),
+            "psk" | "presharedkey" | "pre-shared-key" => Ok(Self::Psk),
+            "cert" | "certificate" => Ok(Self::Certificate),
+            _ => Err("unknown ikev2 auth method"),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,6 +292,29 @@ pub enum Protocol {
         authgroup: Option<String>,
         servercert: Option<String>,
     },
+    OpenVpn {
+        #[serde(default)]
+        proto: OpenVpnProto,
+        ovpn_config: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default = "default_true")]
+        prefer_dco: bool,
+    },
+    IkeV2 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_cert_pem: Option<String>,
+        #[serde(default)]
+        auth_method: IkeV2AuthMethod,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,6 +360,7 @@ impl Profile {
             Protocol::Psiphon { .. } => EngineKind::Sidecar(SidecarKind::Psiphon),
             Protocol::AmneziaWg { .. } => EngineKind::Sidecar(SidecarKind::AmneziaWg),
             Protocol::OpenConnect { .. } => EngineKind::Sidecar(SidecarKind::OpenConnect),
+            Protocol::OpenVpn { .. } | Protocol::IkeV2 { .. } => EngineKind::KernelTunnel,
             _ => EngineKind::SingBox,
         }
     }
@@ -275,10 +372,11 @@ impl Profile {
 
     /// Whether this profile's underlying transport/sidecar supports UDP forwarding.
     pub fn supports_udp(&self) -> bool {
-        !matches!(
-            self.protocol,
-            Protocol::Tor { .. } | Protocol::Psiphon { .. } | Protocol::OpenConnect { .. }
-        )
+        match &self.protocol {
+            Protocol::Tor { .. } | Protocol::Psiphon { .. } | Protocol::OpenConnect { .. } => false,
+            Protocol::OpenVpn { proto, .. } => *proto == OpenVpnProto::Udp,
+            _ => true,
+        }
     }
 
     /// Lowercase engine identifier used by logs and supervisor.
@@ -315,6 +413,8 @@ impl Profile {
             Protocol::Psiphon { .. } => "psiphon",
             Protocol::AmneziaWg { .. } => "amneziawg",
             Protocol::OpenConnect { .. } => "openconnect",
+            Protocol::OpenVpn { .. } => "openvpn",
+            Protocol::IkeV2 { .. } => "ikev2",
         }
     }
 }
@@ -426,6 +526,56 @@ mod tests {
         assert_eq!(oc.engine_name(), "openconnect");
         assert_eq!(oc.protocol_name(), "openconnect");
         assert!(!oc.supports_udp());
+
+        let ovpn = Profile {
+            name: "ovpn".into(),
+            server: "ovpn.example.com".into(),
+            port: 1194,
+            protocol: Protocol::OpenVpn {
+                proto: OpenVpnProto::Udp,
+                ovpn_config: "client\ndev tun".into(),
+                username: Some("user".into()),
+                password: Some("pass".into()),
+                prefer_dco: true,
+            },
+        };
+        assert_eq!(ovpn.engine(), EngineKind::KernelTunnel);
+        assert_eq!(ovpn.kind(), ProtocolKind::KernelTunnel);
+        assert_eq!(ovpn.engine_name(), "kernel-tunnel");
+        assert_eq!(ovpn.protocol_name(), "openvpn");
+        assert!(ovpn.supports_udp());
+
+        let ovpn_tcp = Profile {
+            name: "ovpn-tcp".into(),
+            server: "ovpn.example.com".into(),
+            port: 443,
+            protocol: Protocol::OpenVpn {
+                proto: OpenVpnProto::Tcp,
+                ovpn_config: "client\ndev tun".into(),
+                username: None,
+                password: None,
+                prefer_dco: false,
+            },
+        };
+        assert!(!ovpn_tcp.supports_udp());
+
+        let ike = Profile {
+            name: "ike".into(),
+            server: "ike.example.com".into(),
+            port: 500,
+            protocol: Protocol::IkeV2 {
+                username: Some("user".into()),
+                password: Some("pass".into()),
+                remote_id: Some("server.id".into()),
+                ca_cert_pem: None,
+                auth_method: IkeV2AuthMethod::EapMschapv2,
+            },
+        };
+        assert_eq!(ike.engine(), EngineKind::KernelTunnel);
+        assert_eq!(ike.kind(), ProtocolKind::KernelTunnel);
+        assert_eq!(ike.engine_name(), "kernel-tunnel");
+        assert_eq!(ike.protocol_name(), "ikev2");
+        assert!(ike.supports_udp());
     }
 
     #[test]

@@ -40,6 +40,9 @@ See also:
    - Named pipe `\\.\pipe\xsecure` is the only local IPC channel — never add TCP IPC listeners.
    - Never expose secrets (passwords, UUIDs, private keys, subscription URLs, clash API secret) over `profiles.list`, `subscriptions.list`, `status`, logs, or error strings.
    - User/profile strings never reach engine command lines or file paths.
+3. **Component Versioning ([versions.toml](versions.toml), [scripts/bump-version.ps1](scripts/bump-version.ps1)):**
+   - `service`, `ui`, and `extension` carry independent semantic versions in `versions.toml`.
+   - Whenever shipping user-facing or runtime changes to `crates/`, `ui/windows/`, or `extensions/browser/`, bump the changed component's patch version with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bump-version.ps1 -Component <service|ui|extension> -Bump patch` and verify `scripts\bump-version.ps1 -Check` passes.
 
 ## Build, Test & Verification Commands (Windows PowerShell)
 

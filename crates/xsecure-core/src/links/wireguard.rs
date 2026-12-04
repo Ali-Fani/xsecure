@@ -68,6 +68,7 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
                 "mtu" => {
                     mtu = Some(parse_u16(val, "mtu")?);
                 }
+                "dns" => awg.dns.extend(list(Some(val))),
                 "jc" => awg.jc = Some(parse_u16(val, "jc")?),
                 "jmin" => awg.jmin = Some(parse_u16(val, "jmin")?),
                 "jmax" => awg.jmax = Some(parse_u16(val, "jmax")?),

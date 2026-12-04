@@ -13,6 +13,11 @@ pub const MAX_INBOUND_BYTES: usize = 64 * 1024;
 /// Maximum message size sent to the browser extension (1 MiB, Chrome's limit).
 pub const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 
+/// Sentinel request id used when a request cannot be parsed, so the original id is
+/// unknown. It is JavaScript's `Number.MAX_SAFE_INTEGER`, which the extension can
+/// represent exactly, and is reserved for this purpose (never emitted by clients).
+pub const PARSE_ERROR_ID: u64 = 9_007_199_254_740_991;
+
 /// Minimum interval between forwarded `traffic` events.
 pub const TRAFFIC_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -20,7 +25,9 @@ pub const TRAFFIC_MIN_INTERVAL: Duration = Duration::from_secs(1);
 pub const FIREFOX_EXT_ID: &str = "xsecure@xsecure.local";
 
 /// Published Chromium extension origins (`chrome-extension://<32-char-id>/`).
-pub const PINNED_CHROMIUM_ORIGINS: &[&str] = &[];
+pub const PINNED_CHROMIUM_ORIGINS: &[&str] = &[
+    "chrome-extension://oinemcpmkkflojighiaoanmgghbfnkma/",
+];
 
 const ALLOWED_METHODS: &[&str] = &[
     "status",
@@ -88,6 +95,41 @@ pub fn write_frame<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+fn error_reply(id: u64, msg: &str) -> Vec<u8> {
+    let mut payload = Map::new();
+    payload.insert("id".to_string(), Value::from(id));
+    payload.insert("result".to_string(), Value::Null);
+    payload.insert("error".to_string(), Value::String(msg.to_string()));
+    serde_json::to_vec(&Value::Object(payload)).unwrap_or_default()
+}
+
+/// Build the small error reply for an oversized outbound frame, preserving the
+/// original request id. Returns `None` when the frame has no numeric `id`
+/// (for example an event), where there is nothing to reply to.
+pub fn oversized_frame_error(frame: &[u8]) -> Option<Vec<u8>> {
+    let id = serde_json::from_slice::<Value>(frame)
+        .ok()?
+        .get("id")?
+        .as_u64()?;
+    Some(error_reply(id, "response exceeds maximum frame size"))
+}
+
+/// Write one outbound frame. An oversized frame is replaced by a small error
+/// reply that keeps the request id and writing continues; any other I/O error
+/// is fatal and returned to the caller.
+pub fn write_outbound_frame<W: Write>(w: &mut W, frame: &[u8]) -> io::Result<()> {
+    match write_frame(w, frame) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            if let Some(reply) = oversized_frame_error(frame) {
+                write_frame(w, &reply)?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn is_valid_chromium_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("chrome-extension://") else {
         return false;
@@ -98,14 +140,20 @@ fn is_valid_chromium_origin(origin: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
 }
 
-/// Verify the browser caller argument (`args[1]`) against the pinned extension IDs
-/// (or any valid unpacked Chromium origin in debug builds / when `allow_dev` is true).
+/// Verify the browser caller. Firefox launches the host as `[exe, <manifest path>, <add-on id>]`,
+/// Chromium as `[exe, chrome-extension://<id>/]`. `allow_dev` is ignored in release builds.
 pub fn is_allowed_caller(args: &[String], allow_dev: bool) -> bool {
+    let allow_dev = cfg!(debug_assertions) && allow_dev;
+
+    if args.get(2).map(String::as_str) == Some(FIREFOX_EXT_ID) {
+        return true;
+    }
+
     let Some(caller) = args.get(1) else {
         return allow_dev;
     };
 
-    if caller == FIREFOX_EXT_ID || PINNED_CHROMIUM_ORIGINS.contains(&caller.as_str()) {
+    if PINNED_CHROMIUM_ORIGINS.contains(&caller.as_str()) {
         return true;
     }
 

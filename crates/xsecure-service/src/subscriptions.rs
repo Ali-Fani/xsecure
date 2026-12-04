@@ -98,6 +98,9 @@ fn v4_blocked(a: Ipv4Addr) -> bool {
         || a.is_multicast()
         || o[0] == 0
         || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 198 && (o[1] & 0xFE) == 18) // 198.18.0.0/15
+        || o[0] >= 240 // 240.0.0.0/4
 }
 
 fn v6_blocked(a: Ipv6Addr) -> bool {
@@ -105,6 +108,18 @@ fn v6_blocked(a: Ipv6Addr) -> bool {
         return v4_blocked(v4);
     }
     let s = a.segments();
+    if s[..6].iter().all(|&x| x == 0) {
+        // IPv4-compatible ::/96
+        return v4_blocked(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
+    }
+    if s[0] == 0x0064 && s[1] == 0xFF9B && s[2..6].iter().all(|&x| x == 0) {
+        // NAT64 64:ff9b::/96
+        return true;
+    }
+    if s[0] == 0x2002 {
+        // 6to4
+        return v4_blocked(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
+    }
     a.is_loopback()
         || a.is_unspecified()
         || a.is_multicast()
@@ -133,8 +148,8 @@ pub fn validate_resolved_ips(ips: &[IpAddr]) -> Result<(), FetchError> {
 /// Resolve a non-literal hostname with a bounded timeout and reject private targets before connecting.
 fn verify_resolved_host(host: &str, port: u16) -> Result<(), FetchError> {
     let bare = host.trim_matches(['[', ']']);
-    if bare.parse::<IpAddr>().is_ok() {
-        return Ok(());
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return if ip_blocked(ip) { bad("private address") } else { Ok(()) };
     }
     let h = bare.to_string();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -277,9 +292,8 @@ pub fn fetch(url: &str, opts: &FetchOptions) -> Result<String, FetchError> {
     let mut target = validate_url(url, opts.allow_http)?;
     let session = open_session(&opts.user_agent, opts.timeout, opts.proxy.as_deref())?;
     for _ in 0..=MAX_REDIRECTS {
-        if opts.proxy.is_none() {
-            verify_resolved_host(&target.host, target.port)?;
-        }
+        // shortcut: DNS is checked here, then WinHTTP resolves again at connect, so a rebinding window remains; pinning the validated IP breaks SNI/cert validation under WinHTTP, upgrade when WinHTTP can connect to a pinned IP with the original host name.
+        verify_resolved_host(&target.host, target.port)?;
         match fetch_once(&session, &target, opts, deadline)? {
             Hop::Body(b) => return String::from_utf8(b).map_err(|_| FetchError::NotUtf8),
             Hop::Redirect(loc) => {
@@ -387,5 +401,71 @@ mod tests {
         assert!(validate_resolved_ips(&["::1".parse().unwrap()]).is_err());
         assert!(validate_resolved_ips(&["::ffff:192.168.1.1".parse().unwrap()]).is_err());
         assert!(validate_resolved_ips(&["1.1.1.1".parse().unwrap(), "2606:4700::1111".parse().unwrap()]).is_ok());
+    }
+
+    fn blocked(s: &str) -> bool {
+        ip_blocked(s.parse().unwrap())
+    }
+
+    #[test]
+    fn range_192_0_0_slash_24() {
+        assert!(blocked("192.0.0.1"));
+        assert!(blocked("192.0.0.255"));
+        assert!(!blocked("192.0.1.1"));
+        assert!(!blocked("192.0.2.1"));
+    }
+
+    #[test]
+    fn range_198_18_slash_15() {
+        assert!(blocked("198.18.0.1"));
+        assert!(blocked("198.19.255.255"));
+        assert!(!blocked("198.17.255.255"));
+        assert!(!blocked("198.20.0.1"));
+    }
+
+    #[test]
+    fn range_240_slash_4() {
+        assert!(blocked("240.0.0.1"));
+        assert!(blocked("255.255.255.254"));
+    }
+
+    #[test]
+    fn range_cgnat_100_64_slash_10() {
+        assert!(blocked("100.64.0.1"));
+        assert!(blocked("100.127.255.254"));
+        assert!(!blocked("100.63.255.255"));
+        assert!(!blocked("100.128.0.1"));
+    }
+
+    #[test]
+    fn range_nat64() {
+        assert!(blocked("64:ff9b::1.2.3.4"));
+        assert!(blocked("64:ff9b::808:808"));
+    }
+
+    #[test]
+    fn range_6to4() {
+        assert!(blocked("2002:c0a8:101::1"));
+        assert!(!blocked("2002:808:808::1"));
+    }
+
+    #[test]
+    fn range_ipv4_mapped_and_compatible() {
+        assert!(blocked("::ffff:10.0.0.1"));
+        assert!(!blocked("::ffff:8.8.8.8"));
+        assert!(blocked("::10.0.0.1"));
+    }
+
+    #[test]
+    fn public_addresses_allowed() {
+        assert!(!blocked("8.8.8.8"));
+        assert!(!blocked("2606:4700::1111"));
+    }
+
+    #[test]
+    fn verify_host_ip_literal() {
+        assert!(verify_resolved_host("100.64.0.1", 443).is_err());
+        assert!(verify_resolved_host("8.8.8.8", 443).is_ok());
+        assert!(verify_resolved_host("localhost", 443).is_err());
     }
 }

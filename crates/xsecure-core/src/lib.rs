@@ -12,16 +12,22 @@ pub mod sidecar;
 pub mod singbox;
 pub mod split_tunnel;
 
-pub use links::{LinkError, parse_link, parse_many, parse_wireguard_conf, to_link};
-pub use profile::{AmneziaWgParams, OpenConnectProto, Profile, Protocol, Security, TlsFragment, Transport};
+pub use links::{
+    LinkError, OpenVpnBuildOptions, build_openvpn_config, parse_link, parse_many, parse_openvpn_conf,
+    parse_wireguard_conf, to_link,
+};
+pub use profile::{
+    AmneziaWgParams, IkeV2AuthMethod, OpenConnectProto, OpenVpnProto, Profile, Protocol, Security, TlsFragment,
+    Transport,
+};
 pub use protocol::{EngineKind, ProtocolKind, SidecarKind};
 pub use sidecar::{
     SidecarConfigError, SidecarFiles, build_awg_config, build_openconnect_config, build_psiphon_config,
     build_tor_config, build_xray_config, openconnect_stdin_secret,
 };
 pub use singbox::{
-    BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, build_config,
+    BuildError, BuildOptions, ConnectMode, RuleSetUrls, SidecarEndpoint, TUN_NAME, TunStack, build_config,
     build_group_config, build_urltest_config, build_user_rule_sets, validate_dns_url,
-    validate_rule_set_template, validate_split,
+    validate_rule_set_template, validate_split, validate_tun_stack,
 };
 pub use split_tunnel::{AppMatch, DomainMatch, RouteMatch, SplitMode, SplitTunnel, match_host};

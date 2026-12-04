@@ -61,6 +61,8 @@ fn rejects() {
     }
 }
 
+/// Live-network tests. A missing XSECURE_NET=1 prints `SKIP:` and never panics, even under
+/// XSECURE_REQUIRE_E2E=1 (network is flaky). See docs/testing.md ("Skipped tests").
 fn net() -> bool {
     std::env::var("XSECURE_NET").as_deref() == Ok("1")
 }
@@ -68,6 +70,7 @@ fn net() -> bool {
 #[test]
 fn net_fetch_ok_and_size_cap() {
     if !net() {
+        eprintln!("SKIP: XSECURE_NET!=1 (live network test)");
         return;
     }
     let body = fetch("https://example.com/", &FetchOptions::default()).unwrap();
@@ -79,12 +82,13 @@ fn net_fetch_ok_and_size_cap() {
 #[test]
 fn net_status_error() {
     if !net() {
+        eprintln!("SKIP: XSECURE_NET!=1 (live network test)");
         return;
     }
     match fetch("https://httpbin.org/status/404", &FetchOptions::default()) {
         Err(FetchError::Status(404)) => {}
         Err(FetchError::Http(_) | FetchError::Timeout) | Err(FetchError::Status(500..)) => {
-            eprintln!("httpbin unreachable, skipping")
+            eprintln!("SKIP: httpbin unreachable, skipping")
         }
         other => panic!("{other:?}"),
     }

@@ -1129,6 +1129,10 @@
           "remote_dns": {
             "default": "https://1.1.1.1/dns-query",
             "type": "string"
+          },
+          "tun_stack": {
+            "default": "mixed",
+            "type": "string"
           }
         },
         "required": [
@@ -1208,6 +1212,10 @@
           },
           "remote_dns": {
             "default": "https://1.1.1.1/dns-query",
+            "type": "string"
+          },
+          "tun_stack": {
+            "default": "mixed",
             "type": "string"
           }
         },

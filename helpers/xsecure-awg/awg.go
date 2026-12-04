@@ -33,6 +33,7 @@ type Config struct {
 	PreSharedKey   string   `json:"pre_shared_key,omitempty"`
 	Endpoint       string   `json:"endpoint"`
 	LocalAddresses []string `json:"local_addresses"`
+	DNS            []string `json:"dns,omitempty"`
 	MTU            int      `json:"mtu,omitempty"`
 	Jc             *uint16  `json:"jc,omitempty"`
 	Jmin           *uint16  `json:"jmin,omitempty"`
@@ -83,6 +84,9 @@ func validateConfig(cfg *Config) error {
 		return fmt.Errorf("invalid endpoint %q: %w", cfg.Endpoint, err)
 	}
 	if _, err := parseLocalAddresses(cfg.LocalAddresses); err != nil {
+		return err
+	}
+	if _, err := parseDNSServers(cfg.DNS); err != nil {
 		return err
 	}
 	return nil
@@ -144,6 +148,19 @@ func parseLocalAddresses(cidrs []string) ([]netip.Addr, error) {
 	if len(addrs) == 0 {
 		p := netip.MustParsePrefix(defaultLocalCIDR)
 		return []netip.Addr{p.Addr()}, nil
+	}
+	return addrs, nil
+}
+
+func parseDNSServers(entries []string) ([]netip.Addr, error) {
+	addrs := make([]netip.Addr, 0, len(entries))
+	for _, entry := range entries {
+		s := strings.TrimSpace(entry)
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dns %q: expected IP address", entry)
+		}
+		addrs = append(addrs, a)
 	}
 	return addrs, nil
 }
@@ -231,7 +248,15 @@ func StartTunnel(cfg *Config) (*device.Device, *netstack.Net, error) {
 		mtu = defaultMTU
 	}
 
-	tunDev, tnet, err := netstack.CreateNetTUN(localAddrs, nil, mtu)
+	dns, err := parseDNSServers(cfg.DNS)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(dns) == 0 {
+		fmt.Fprintln(os.Stderr, "warning: no dns configured; domain targets will not resolve through the tunnel")
+	}
+
+	tunDev, tnet, err := netstack.CreateNetTUN(localAddrs, dns, mtu)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create netstack TUN: %w", err)
 	}

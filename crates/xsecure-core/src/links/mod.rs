@@ -13,15 +13,17 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
+use crate::profile::{IkeV2AuthMethod, OpenVpnProto, Profile, Protocol, Security, TlsFragment, Transport};
 
 mod amnezia;
 mod export;
+mod openvpn;
 mod tor;
 mod vmess;
 mod wireguard;
 
 pub use export::to_link;
+pub use openvpn::{OpenVpnBuildOptions, build_openvpn_config, parse_openvpn_conf};
 pub use wireguard::parse_wireguard_conf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub enum LinkError {
     BadBase64,
     BadJson(String),
     BadValue(&'static str),
+    /// OpenVPN directive (or inline tag) not on the allowlist; holds the name only, never its value.
+    DisallowedDirective(String),
 }
 
 impl fmt::Display for LinkError {
@@ -47,6 +51,7 @@ impl fmt::Display for LinkError {
             Self::BadBase64 => write!(f, "invalid base64"),
             Self::BadJson(e) => write!(f, "invalid JSON: {e}"),
             Self::BadValue(what) => write!(f, "invalid {what}"),
+            Self::DisallowedDirective(name) => write!(f, "openvpn directive not allowed: {name:?}"),
         }
     }
 }
@@ -139,18 +144,30 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
         "awg" => amnezia::parse_awg_link(s),
         "vpn" => amnezia::parse_vpn_link(rest),
         "openconnect" => amnezia::parse_openconnect_link(s),
+        "openvpn" => openvpn_link(s),
+        "ikev2" => ikev2_link(s),
         other => Err(LinkError::UnknownScheme(other.chars().take(16).collect())),
     }
 }
 
 /// Parse newline-separated links, a base64 subscription body of them, a WireGuard `.conf`,
-/// or multi-line Tor bridge lines.
+/// an OpenVPN `.ovpn`, or multi-line Tor bridge lines.
 pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
     let trimmed = text.trim();
     if !trimmed.contains("://") {
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("[interface]") && lower.contains("[peer]") {
             return match parse_wireguard_conf(trimmed, "WireGuard") {
+                Ok(p) => (vec![p], vec![]),
+                Err(e) => (vec![], vec![e]),
+            };
+        }
+        let is_ovpn = lower.contains("dev tun")
+            || lower.contains("dev tap")
+            || (lower.contains("client") && (lower.contains("remote ") || lower.contains("<ca>")))
+            || (lower.contains("<ca>") && lower.contains("</ca>"));
+        if is_ovpn {
+            return match parse_openvpn_conf(trimmed, "OpenVPN") {
                 Ok(p) => (vec![p], vec![]),
                 Err(e) => (vec![], vec![e]),
             };
@@ -456,6 +473,47 @@ fn http_proxy(s: &str, https: bool) -> Res<Profile> {
     let password = non_empty(p.pass.clone());
     let tls = query_security(&p, if https { "tls" } else { "none" })?;
     Ok(p.profile(Protocol::Http { username, password, tls }))
+}
+
+fn openvpn_link(s: &str) -> Res<Profile> {
+    let p = Parts::parse(s, Some(1194))?;
+    let username = non_empty(Some(p.user.clone()));
+    let password = non_empty(p.pass.clone());
+    let proto = match p.q("proto").unwrap_or("udp").to_ascii_lowercase().as_str() {
+        "tcp" | "tcp4" | "tcp6" => OpenVpnProto::Tcp,
+        _ => OpenVpnProto::Udp,
+    };
+    let prefer_dco = !matches!(p.q("dco"), Some("0" | "false"));
+    let minimal_config = format!(
+        "client\ndev tun\nproto {}\nremote {} {}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+        proto.as_str(),
+        p.host,
+        p.port,
+    );
+    Ok(p.profile(Protocol::OpenVpn {
+        proto,
+        ovpn_config: minimal_config,
+        username,
+        password,
+        prefer_dco,
+    }))
+}
+
+fn ikev2_link(s: &str) -> Res<Profile> {
+    let p = Parts::parse(s, Some(500))?;
+    let username = non_empty(Some(p.user.clone()));
+    let password = non_empty(p.pass.clone());
+    let remote_id = p.qs("remote_id").or_else(|| p.qs("remoteid")).or_else(|| p.qs("id"));
+    let ca_cert_pem = p.qs("ca_cert_pem").or_else(|| p.qs("ca_cert")).or_else(|| p.qs("ca"));
+    let auth_str = p.q("auth").unwrap_or("eap-mschapv2");
+    let auth_method = auth_str.parse::<IkeV2AuthMethod>().map_err(|_| LinkError::BadValue("auth method"))?;
+    Ok(p.profile(Protocol::IkeV2 {
+        username,
+        password,
+        remote_id,
+        ca_cert_pem,
+        auth_method,
+    }))
 }
 
 fn validate_clean_field(s: &str, what: &'static str) -> Res<String> {

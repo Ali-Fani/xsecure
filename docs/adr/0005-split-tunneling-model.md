@@ -69,7 +69,9 @@ three tiers, and tell the client which one happened:
    (`user-direct` → `direct` / local DNS, `user-proxy` → `proxy` / remote DNS). Apps get their own
    headless rule inside the set, so the AND-with-`process_*` caveat above still holds. sing-box
    reloads a local rule-set when its file changes, so an edit is a rewrite of one file (tmp +
-   rename). Switching to another routing profile **with the same mode** and the same geo lists is
+   rename). On Windows the rename can fail while sing-box holds the file open, so it is retried
+   up to 10 times, 20 ms apart; if all attempts fail, the file is rewritten in place (not atomic)
+   and a WARN is logged. Switching to another routing profile **with the same mode** and the same geo lists is
    also just a rewrite.
 2. **Live through the clash API: server switch.** Optionally, the config lists every compatible
    server in a `selector` outbound (the current `urltest` group becomes one member), and a server

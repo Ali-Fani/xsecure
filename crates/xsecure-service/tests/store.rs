@@ -234,7 +234,7 @@ fn secure_dir_refuses_junction_and_locks_real_dir() {
 
     // Setting owner = Administrators needs an elevated token (the service is SYSTEM).
     if !win::is_elevated() {
-        eprintln!("SKIPPED-NOT-ELEVATED: lock part of secure_dir test");
+        eprintln!("SKIP: not elevated (lock part of secure_dir test)");
         return;
     }
     let fresh = base.join("fresh");
@@ -247,7 +247,7 @@ fn secure_dir_refuses_junction_and_locks_real_dir() {
 fn secure_dir_wipes_planted_contents() {
     use xsecure_service::store::dpapi::secure_dir;
     if !win::is_elevated() {
-        eprintln!("SKIPPED-NOT-ELEVATED: secure_dir_wipes_planted_contents");
+        eprintln!("SKIP: not elevated (secure_dir_wipes_planted_contents)");
         return;
     }
     let dir = tmp("wipe");

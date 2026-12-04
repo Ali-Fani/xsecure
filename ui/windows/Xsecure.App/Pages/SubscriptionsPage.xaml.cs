@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Xsecure.App.Ipc;
 
@@ -12,10 +13,12 @@ public sealed partial class SubscriptionsPage : Page
     private bool _hooked;
     private bool _busy;
     private bool _showingOfflineNotice;
+    private int _count;
 
     public SubscriptionsPage()
     {
         InitializeComponent();
+        ApplyLanguage();
         Loaded += async (_, _) =>
         {
             ApplyLanguage();
@@ -40,8 +43,33 @@ public sealed partial class SubscriptionsPage : Page
 
     private void ApplyLanguage()
     {
+        AddTitle.Text = Strings.T("subs_add_title");
+        AddDesc.Text = Strings.T("subs_add_desc");
+        NameBox.Header = Strings.T("subs_name_label");
+        UrlBox.Header = Strings.T("subs_url_label");
+        UserAgentBox.Header = Strings.T("subs_ua_label");
+        AutomationProperties.SetName(NameBox, Strings.T("subs_aut_name"));
+        AutomationProperties.SetName(UrlBox, Strings.T("subs_aut_url"));
+        AutomationProperties.SetName(UserAgentBox, Strings.T("subs_aut_ua"));
         AddButton.Content = Strings.T("btn_add");
         RefreshAllButton.Content = Strings.T("btn_refresh_all");
+        EmptyText.Text = Strings.T("subs_empty");
+        ShowCount();
+
+        // Re-creating the rows runs OnRowButtonLoaded again, which picks up the new language.
+        var rows = SubList.ItemsSource;
+        SubList.ItemsSource = null;
+        SubList.ItemsSource = rows;
+    }
+
+    private void ShowCount() => CountText.Text = $"{Strings.T("nav_subscriptions")} ({_count})";
+
+    private void OnRowButtonLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button button)
+        {
+            button.Content = Strings.T((button.Tag as string) == "remove" ? "btn_remove" : "btn_refresh");
+        }
     }
 
     private async Task LoadAsync()
@@ -49,7 +77,8 @@ public sealed partial class SubscriptionsPage : Page
         if (!_client.IsConnected)
         {
             SubList.ItemsSource = null;
-            CountText.Text = $"{Strings.T("nav_subscriptions")} (0)";
+            _count = 0;
+            ShowCount();
             EmptyText.Visibility = Visibility.Visible;
             RefreshAllButton.IsEnabled = false;
             StatusBar.Severity = InfoBarSeverity.Informational;
@@ -69,13 +98,14 @@ public sealed partial class SubscriptionsPage : Page
         {
             var subs = await _client.CallAsync<List<SubscriptionSummary>>("subscriptions.list");
             SubList.ItemsSource = subs;
-            CountText.Text = $"{Strings.T("nav_subscriptions")} ({subs.Count})";
+            _count = subs.Count;
+            ShowCount();
             EmptyText.Visibility = subs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             RefreshAllButton.IsEnabled = subs.Count > 0;
         }
         catch (Exception ex)
         {
-            Status(false, "Could not load subscriptions: " + ex.Message);
+            Status(false, Strings.T("subs_err_load") + ex.Message);
         }
     }
 
@@ -92,7 +122,7 @@ public sealed partial class SubscriptionsPage : Page
         var ua = UserAgentBox.Text.Trim();
         if (name.Length == 0 || url.Length == 0)
         {
-            Status(false, "A subscription needs a name and an https URL.");
+            Status(false, Strings.T("subs_err_fields"));
             return;
         }
 
@@ -116,12 +146,12 @@ public sealed partial class SubscriptionsPage : Page
                 var item = items.FirstOrDefault();
                 await LoadAsync();
                 Status(item?.Error is null, item?.Error is null
-                    ? $"Added and fetched {item?.Profiles ?? 0} profile(s)."
-                    : "Added, but the first fetch failed: " + item.Error);
+                    ? string.Format(Strings.T("subs_added_fetched"), item?.Profiles ?? 0)
+                    : Strings.T("subs_added_failed") + item.Error);
             }
             catch (Exception ex)
             {
-                Status(false, "Added, but refresh failed: " + ex.Message);
+                Status(false, Strings.T("subs_added_refresh_failed") + ex.Message);
             }
         }
         catch (Exception ex)
@@ -153,8 +183,9 @@ public sealed partial class SubscriptionsPage : Page
             Log.Info($"refresh all: {items.Count - failed.Count} ok, {failed.Count} failed");
             await LoadAsync();
             Status(failed.Count == 0, failed.Count == 0
-                ? $"Refreshed {items.Count} subscription(s)."
-                : $"{failed.Count} of {items.Count} failed: " + string.Join("; ", failed.Select(f => f.Error)));
+                ? string.Format(Strings.T("subs_refreshed"), items.Count)
+                : string.Format(Strings.T("subs_some_failed"), failed.Count, items.Count)
+                    + string.Join("; ", failed.Select(f => f.Error)));
         }
         catch (Exception ex)
         {
@@ -183,7 +214,7 @@ public sealed partial class SubscriptionsPage : Page
             var items = await _client.CallAsync<List<RefreshItem>>("subscriptions.refresh", new { id = sub.Id });
             var item = items.FirstOrDefault();
             await LoadAsync();
-            Status(item?.Error is null, item?.Error ?? $"Fetched {item?.Profiles ?? 0} profile(s).");
+            Status(item?.Error is null, item?.Error ?? string.Format(Strings.T("subs_fetched"), item?.Profiles ?? 0));
         }
         catch (Exception ex)
         {
@@ -207,14 +238,14 @@ public sealed partial class SubscriptionsPage : Page
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = "Remove subscription?",
-            Content = $"{sub.Name} and its {sub.ProfileCount} profile(s)",
-            PrimaryButtonText = "Remove",
-            CloseButtonText = "Cancel",
+            Title = Strings.T("subs_remove_title"),
+            Content = string.Format(Strings.T("subs_remove_content"), sub.Name, sub.ProfileCount),
+            PrimaryButtonText = Strings.T("btn_remove"),
+            CloseButtonText = Strings.T("btn_cancel"),
             DefaultButton = ContentDialogButton.Close,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (await DialogGuard.ShowAsync(dialog) != ContentDialogResult.Primary) return;
 
         try
         {

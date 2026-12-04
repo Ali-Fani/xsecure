@@ -31,8 +31,8 @@ mod win {
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use xsecure_ipc as ipc;
     use xsecure_native_host::{
-        TRAFFIC_MIN_INTERVAL, forward_event_filter, is_allowed_caller, is_allowed_method,
-        read_frame, scrub_connections_result, write_frame,
+        PARSE_ERROR_ID, TRAFFIC_MIN_INTERVAL, forward_event_filter, is_allowed_caller,
+        is_allowed_method, read_frame, scrub_connections_result, write_outbound_frame,
     };
 
     const PIPE_PATH: &str = r"\\.\pipe\xsecure";
@@ -99,7 +99,7 @@ mod win {
                         }
                     }
                     Err(_) => {
-                        send_error(out_tx, 0, "invalid request");
+                        send_error(out_tx, PARSE_ERROR_ID, "invalid request");
                     }
                 },
                 Err(_) => {
@@ -113,7 +113,7 @@ mod win {
     fn stdout_writer_loop(out_rx: Receiver<Vec<u8>>) {
         let mut stdout = io::stdout().lock();
         while let Ok(frame) = out_rx.recv() {
-            if write_frame(&mut stdout, &frame).is_err() {
+            if write_outbound_frame(&mut stdout, &frame).is_err() {
                 break;
             }
         }

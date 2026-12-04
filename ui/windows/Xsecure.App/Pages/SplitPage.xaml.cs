@@ -2,6 +2,7 @@
 
 using System.Diagnostics;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Win32;
 using Windows.Storage.Pickers;
@@ -19,12 +20,15 @@ public sealed partial class SplitPage : Page
     private bool _hooked;
     private bool _loading = true;
     private bool _busy;
+    private bool _dirty;
+    private bool _populating;
     private bool _showingOfflineNotice;
 
     public SplitPage()
     {
         InitializeComponent();
         _ready = true;
+        ApplyLanguage();
         Loaded += async (_, _) =>
         {
             ApplyLanguage();
@@ -33,6 +37,7 @@ public sealed partial class SplitPage : Page
                 _hooked = true;
                 Strings.LanguageChanged += ApplyLanguage;
                 _client.ConnectionChanged += OnConnection;
+                _client.RoutingChanged += OnRoutingChanged;
             }
             await LoadAsync();
         };
@@ -42,21 +47,64 @@ public sealed partial class SplitPage : Page
             _hooked = false;
             Strings.LanguageChanged -= ApplyLanguage;
             _client.ConnectionChanged -= OnConnection;
+            _client.RoutingChanged -= OnRoutingChanged;
         };
     }
 
-    private void OnConnection(bool connected) => _ = LoadAsync();
+    private void OnConnection(bool connected) => ReloadIfClean();
+
+    private void OnRoutingChanged() => ReloadIfClean();
+
+    // A routing event (e.g. a tray switch) must not wipe edits the user has not saved yet.
+    private void ReloadIfClean()
+    {
+        if (!_busy && !_dirty) _ = LoadAsync();
+    }
+
+    private void OnTextEdited(object sender, TextChangedEventArgs e) => MarkDirty();
+
+    private void OnModeEdited(object sender, SelectionChangedEventArgs e) => MarkDirty();
+
+    private void MarkDirty()
+    {
+        if (_ready && !_populating) _dirty = true;
+    }
 
     private void ApplyLanguage()
     {
+        ProfilesTitle.Text = Strings.T("split_profiles");
+        AutomationProperties.SetName(RoutingList, Strings.T("split_profiles"));
         NewButton.Content = Strings.T("btn_new");
         DeleteButton.Content = Strings.T("btn_delete");
         PresetsButton.Content = Strings.T("btn_presets");
+        PresetBypassLanItem.Text = Strings.T("split_preset_bypass_lan");
+        PresetIranItem.Text = Strings.T("split_preset_iran");
+        PresetBrowsersItem.Text = Strings.T("split_preset_browsers");
         PickAppButton.Content = Strings.T("btn_pick_app");
         BrowseExeButton.Content = Strings.T("btn_browse_exe");
         SaveButton.Content = Strings.T("btn_save");
         ActivateButton.Content = Strings.T("btn_save_activate");
         ReloadButton.Content = Strings.T("btn_reload");
+
+        ModeBox.Header = Strings.T("split_mode_label");
+        AutomationProperties.SetName(ModeBox, Strings.T("split_aut_mode"));
+        ModeOffItem.Content = Strings.T("split_mode_off");
+        ModeIncludeItem.Content = Strings.T("split_mode_include");
+        ModeExcludeItem.Content = Strings.T("split_mode_exclude");
+
+        NameBox.Header = Strings.T("split_name_label");
+        AppsLabel.Text = Strings.T("split_apps_label");
+        AppsHint.Text = Strings.T("split_apps_hint");
+        AutomationProperties.SetName(AppsBox, Strings.T("split_aut_apps"));
+        IpsBox.Header = Strings.T("split_ips_label");
+        AutomationProperties.SetName(IpsBox, Strings.T("split_aut_ips"));
+        DomainsBox.Header = Strings.T("split_domains_label");
+        DomainsHint.Text = Strings.T("split_domains_hint");
+        AutomationProperties.SetName(DomainsBox, Strings.T("split_aut_domains"));
+        GeoIpBox.Header = Strings.T("split_geoip_label");
+        AutomationProperties.SetName(GeoIpBox, Strings.T("split_aut_geoip"));
+        GeoSiteBox.Header = Strings.T("split_geosite_label");
+        AutomationProperties.SetName(GeoSiteBox, Strings.T("split_aut_geosite"));
     }
 
     private async Task LoadAsync()
@@ -94,7 +142,7 @@ public sealed partial class SplitPage : Page
         }
         catch (Exception ex)
         {
-            Status(false, "Could not load routing profiles: " + ex.Message);
+            Status(false, Strings.T("split_err_load") + ex.Message);
         }
         finally
         {
@@ -111,27 +159,36 @@ public sealed partial class SplitPage : Page
 
     private void ShowEditor(RoutingProfile? profile)
     {
-        DeleteButton.IsEnabled = profile is not null;
-        Editor.IsEnabled = profile is not null;
-        if (profile is null)
+        _populating = true;
+        try
         {
-            NameBox.Text = "";
-            AppsBox.Text = IpsBox.Text = DomainsBox.Text = GeoIpBox.Text = GeoSiteBox.Text = "";
-            return;
-        }
+            DeleteButton.IsEnabled = profile is not null;
+            Editor.IsEnabled = profile is not null;
+            if (profile is null)
+            {
+                NameBox.Text = "";
+                AppsBox.Text = IpsBox.Text = DomainsBox.Text = GeoIpBox.Text = GeoSiteBox.Text = "";
+                return;
+            }
 
-        NameBox.Text = profile.Name;
-        ModeBox.SelectedIndex = profile.Split.Mode switch
+            NameBox.Text = profile.Name;
+            ModeBox.SelectedIndex = profile.Split.Mode switch
+            {
+                SplitMode.Include => 1,
+                SplitMode.Exclude => 2,
+                _ => 0,
+            };
+            AppsBox.Text = string.Join("\n", profile.Split.Apps.Select(a => a.ToString()));
+            IpsBox.Text = string.Join("\n", profile.Split.Ips);
+            DomainsBox.Text = string.Join("\n", profile.Split.Domains.Select(d => d.ToString()));
+            GeoIpBox.Text = string.Join("\n", profile.Split.Geoip);
+            GeoSiteBox.Text = string.Join("\n", profile.Split.Geosite);
+        }
+        finally
         {
-            SplitMode.Include => 1,
-            SplitMode.Exclude => 2,
-            _ => 0,
-        };
-        AppsBox.Text = string.Join("\n", profile.Split.Apps.Select(a => a.ToString()));
-        IpsBox.Text = string.Join("\n", profile.Split.Ips);
-        DomainsBox.Text = string.Join("\n", profile.Split.Domains.Select(d => d.ToString()));
-        GeoIpBox.Text = string.Join("\n", profile.Split.Geoip);
-        GeoSiteBox.Text = string.Join("\n", profile.Split.Geosite);
+            _populating = false;
+            _dirty = false;
+        }
     }
 
     private void OnNew(object sender, RoutedEventArgs e)
@@ -139,13 +196,14 @@ public sealed partial class SplitPage : Page
         var profile = new RoutingProfile
         {
             Id = "r" + Guid.NewGuid().ToString("N")[..12],
-            Name = "New routing profile",
+            Name = Strings.T("split_new_name"),
         };
         _set.Routing.Add(profile);
         RoutingList.ItemsSource = null;
         RoutingList.ItemsSource = _set.Routing;
         RoutingList.SelectedItem = profile;
         ShowEditor(profile);
+        _dirty = true; // an unsaved new profile counts as an edit
     }
 
     private async void OnDelete(object sender, RoutedEventArgs e)
@@ -160,14 +218,14 @@ public sealed partial class SplitPage : Page
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = "Delete routing profile?",
+            Title = Strings.T("split_delete_title"),
             Content = profile.Name,
-            PrimaryButtonText = "Delete",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = Strings.T("btn_delete"),
+            CloseButtonText = Strings.T("btn_cancel"),
             DefaultButton = ContentDialogButton.Close,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (await DialogGuard.ShowAsync(dialog) != ContentDialogResult.Primary) return;
 
         try
         {
@@ -187,7 +245,7 @@ public sealed partial class SplitPage : Page
     private void OnPresetBypassLan(object sender, RoutedEventArgs e)
     {
         if (RoutingList.SelectedItem is null) OnNew(sender, e);
-        NameBox.Text = "Bypass LAN";
+        NameBox.Text = Strings.T("split_preset_bypass_lan");
         ModeBox.SelectedIndex = 2; // Exclude
         IpsBox.Text = "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\nfc00::/7\nfe80::/10";
         DomainsBox.Text = "suffix:local\nsuffix:lan";
@@ -197,7 +255,7 @@ public sealed partial class SplitPage : Page
     private void OnPresetIranDirect(object sender, RoutedEventArgs e)
     {
         if (RoutingList.SelectedItem is null) OnNew(sender, e);
-        NameBox.Text = "Iran direct";
+        NameBox.Text = Strings.T("split_preset_iran");
         ModeBox.SelectedIndex = 2; // Exclude
         DomainsBox.Text = "suffix:ir";
         GeoIpBox.Text = "ir\nprivate";
@@ -207,7 +265,7 @@ public sealed partial class SplitPage : Page
     private void OnPresetOnlyBrowsers(object sender, RoutedEventArgs e)
     {
         if (RoutingList.SelectedItem is null) OnNew(sender, e);
-        NameBox.Text = "Only browsers";
+        NameBox.Text = Strings.T("split_preset_browsers");
         ModeBox.SelectedIndex = 1; // Include
         AppsBox.Text = "chrome.exe\nmsedge.exe\nfirefox.exe\nbrave.exe\nopera.exe";
     }
@@ -237,8 +295,26 @@ public sealed partial class SplitPage : Page
 
     private async void OnPickApp(object sender, RoutedEventArgs e)
     {
-        var candidates = await Task.Run(DiscoverApps);
-        var searchBox = new TextBox { PlaceholderText = "Search running or installed apps…" };
+        // Scanning processes and the registry takes a while: disable the button until it finishes.
+        PickAppButton.IsEnabled = false;
+        PickAppButton.Content = Strings.T("split_pick_scanning");
+        List<AppCandidate> candidates;
+        try
+        {
+            candidates = await Task.Run(DiscoverApps);
+        }
+        catch (Exception ex)
+        {
+            Status(false, ex.Message);
+            return;
+        }
+        finally
+        {
+            PickAppButton.IsEnabled = true;
+            PickAppButton.Content = Strings.T("btn_pick_app");
+        }
+
+        var searchBox = new TextBox { PlaceholderText = Strings.T("split_pick_search") };
         var listView = new ListView
         {
             SelectionMode = ListViewSelectionMode.Multiple,
@@ -261,14 +337,14 @@ public sealed partial class SplitPage : Page
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = "Pick applications",
+            Title = Strings.T("split_pick_title"),
             Content = panel,
-            PrimaryButtonText = "Add selected",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = Strings.T("split_pick_add"),
+            CloseButtonText = Strings.T("btn_cancel"),
             DefaultButton = ContentDialogButton.Primary,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (await DialogGuard.ShowAsync(dialog) != ContentDialogResult.Primary) return;
         foreach (var item in listView.SelectedItems.OfType<AppCandidate>())
         {
             AppendAppLine("path:" + item.ExePath);
@@ -357,7 +433,7 @@ public sealed partial class SplitPage : Page
 
     private async Task SaveAsync(bool activate)
     {
-        if (_busy || RoutingList.SelectedItem is not RoutingProfile profile) return;
+        if (_busy || RoutingList.SelectedItem is not RoutingProfile current) return;
         if (!_client.IsConnected)
         {
             Status(false, Strings.T("service_not_running"));
@@ -367,15 +443,16 @@ public sealed partial class SplitPage : Page
         var name = NameBox.Text.Trim();
         if (name.Length == 0)
         {
-            Status(false, "Give the routing profile a name.");
+            Status(false, Strings.T("split_err_name"));
             return;
         }
 
-        _busy = true;
-        try
+        // Build a new profile and leave the page's model alone until the service accepts it.
+        var profile = new RoutingProfile
         {
-            profile.Name = name;
-            profile.Split = new SplitTunnel
+            Id = current.Id,
+            Name = name,
+            Split = new SplitTunnel
             {
                 Mode = (ModeBox.SelectedItem as ComboBoxItem)?.Tag switch
                 {
@@ -388,10 +465,17 @@ public sealed partial class SplitPage : Page
                 Domains = ParseDomains(DomainsBox.Text),
                 Geoip = Lines(GeoIpBox.Text),
                 Geosite = Lines(GeoSiteBox.Text),
-            };
+            },
+        };
 
+        _busy = true;
+        try
+        {
             var res = await _client.CallAsync<ApplyResult>("routing.upsert", profile);
+            var index = _set.Routing.IndexOf(current);
+            if (index >= 0) _set.Routing[index] = profile;
             _persistedIds.Add(profile.Id);
+            RefreshList(profile);
             if (activate)
             {
                 res = await _client.CallAsync<ApplyResult>("routing.activate", new { id = profile.Id });
@@ -401,11 +485,7 @@ public sealed partial class SplitPage : Page
             Log.Info(
                 $"routing saved: {profile.Id} mode {profile.Split.Mode} apps {profile.Split.Apps.Count} " +
                 $"ips {profile.Split.Ips.Count} domains {profile.Split.Domains.Count} active {_set.Active}");
-            RoutingList.ItemsSource = null;
-            RoutingList.ItemsSource = _set.Routing;
-            RoutingList.SelectedItem = profile;
-
-            Status(true, res.Describe(activate ? "Saved and activated" : "Saved"));
+            Status(true, res.Describe(activate ? Strings.T("split_saved_activated") : Strings.T("split_saved")));
         }
         catch (Exception ex)
         {
@@ -418,8 +498,15 @@ public sealed partial class SplitPage : Page
         }
     }
 
+    private void RefreshList(RoutingProfile selected)
+    {
+        RoutingList.ItemsSource = null;
+        RoutingList.ItemsSource = _set.Routing;
+        RoutingList.SelectedItem = selected;
+    }
+
     private static List<string> Lines(string text) =>
-        text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
 
     private static List<AppMatch> ParseApps(string text)
     {
@@ -430,12 +517,18 @@ public sealed partial class SplitPage : Page
                 apps.Add(new AppMatch { Path = line[5..].Trim() });
             else if (line.StartsWith("name:", StringComparison.OrdinalIgnoreCase))
                 apps.Add(new AppMatch { Name = line[5..].Trim() });
+            else if (IsFullPath(line))
+                apps.Add(new AppMatch { Path = line });
             else
                 apps.Add(new AppMatch { Name = line });
         }
 
         return apps;
     }
+
+    // A bare full path (C:\...\app.exe or \\server\share\app.exe) is an exact-file match, not a process name.
+    private static bool IsFullPath(string line) =>
+        Path.IsPathRooted(line) && line.IndexOfAny(['\\', '/', ':']) >= 0;
 
     private static List<DomainMatch> ParseDomains(string text)
     {

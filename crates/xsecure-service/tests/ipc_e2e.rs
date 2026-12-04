@@ -90,6 +90,22 @@ impl Conn {
         assert_eq!(r["protocol_version"], 1);
     }
 
+    fn recv_response(&mut self) -> (u64, Result<Value, String>) {
+        loop {
+            let line = self.next_line().expect("connection closed");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("event").is_some() {
+                self.events.push(v);
+            } else if let Some(id) = v["id"].as_u64() {
+                let res = match v["error"].as_str() {
+                    Some(e) => Err(e.to_string()),
+                    None => Ok(v["result"].clone()),
+                };
+                return (id, res);
+            }
+        }
+    }
+
     fn wait_state_event(&mut self, state: &str) {
         let seen = |evs: &[Value]| evs.iter().any(|e| e["event"] == "state" && e["data"]["state"] == state);
         while !seen(&self.events) {
@@ -111,7 +127,7 @@ fn second_server_on_same_name_is_refused() {
 
 #[test]
 fn pipe_end_to_end() {
-    if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
+    if !e2e_or_skip() {
         return;
     }
     let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
@@ -192,7 +208,7 @@ fn normal_user_cannot_add_pipe_instances() {
     };
     if h != INVALID_HANDLE_VALUE {
         unsafe { CloseHandle(h) };
-        eprintln!("test process is elevated (Administrators may add instances): skipped");
+        eprintln!("SKIP: test process is elevated (Administrators may add instances)");
         return;
     }
     assert_eq!(unsafe { GetLastError() }, 5, "expected ERROR_ACCESS_DENIED");
@@ -200,8 +216,26 @@ fn normal_user_cannot_add_pipe_instances() {
 
 // ---- subscriptions, settings, ping, traffic, reconnecting -------------------------------------
 
-fn e2e_enabled() -> bool {
-    std::env::var("XSECURE_E2E").as_deref() == Ok("1")
+/// Prints `SKIP: <reason>` and returns. Panics instead (`required prerequisite missing in CI`)
+/// when `XSECURE_REQUIRE_E2E=1`, or when `ci_required` and `CI=true` with `XSECURE_E2E=1`.
+/// Rules are documented in docs/testing.md ("Skipped tests"). Duplicated per test file on purpose.
+fn skip_or_fail(reason: &str, ci_required: bool) {
+    let env = |k: &str| std::env::var(k).ok();
+    let strict = env("XSECURE_REQUIRE_E2E").as_deref() == Some("1")
+        || (ci_required && env("CI").as_deref() == Some("true") && env("XSECURE_E2E").as_deref() == Some("1"));
+    if strict {
+        panic!("required prerequisite missing in CI: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+}
+
+/// True when E2E is enabled; otherwise prints the skip (or fails under the CI rules) and returns false.
+fn e2e_or_skip() -> bool {
+    if std::env::var("XSECURE_E2E").as_deref() == Ok("1") {
+        return true;
+    }
+    skip_or_fail("XSECURE_E2E!=1 (ipc_e2e)", false);
+    false
 }
 
 /// A hung test must fail, not block CI forever.
@@ -220,7 +254,7 @@ fn clash_secret(state: &std::path::Path) -> String {
 
 #[test]
 fn subscriptions_settings_ping() {
-    if !e2e_enabled() {
+    if !e2e_or_skip() {
         return;
     }
     watchdog(120);
@@ -325,7 +359,7 @@ impl Conn {
 
 #[test]
 fn traffic_status_and_reconnecting() {
-    if !e2e_enabled() {
+    if !e2e_or_skip() {
         return;
     }
     watchdog(90);
@@ -409,12 +443,11 @@ fn reach(addr: &str) -> bool {
 #[test]
 fn killswitch_wiring() {
     use xsecure_service::killswitch::KillSwitch;
-    if !e2e_enabled() {
-        println!("SKIPPED (XSECURE_E2E!=1)");
+    if !e2e_or_skip() {
         return;
     }
     if !elevated() {
-        println!("SKIPPED-NOT-ELEVATED");
+        eprintln!("SKIP: not elevated (killswitch_wiring needs an Administrator shell)");
         return;
     }
     let _g = KsGuard;
@@ -500,7 +533,7 @@ fn killswitch_wiring() {
 
 #[test]
 fn connect_does_not_block_other_requests_and_can_be_cancelled() {
-    if !e2e_enabled() {
+    if !e2e_or_skip() {
         return;
     }
     watchdog(60);
@@ -547,8 +580,69 @@ fn connect_does_not_block_other_requests_and_can_be_cancelled() {
 }
 
 #[test]
+fn same_connection_status_and_disconnect_during_connect() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(60);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let server = start(&pipe).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let id = c
+        .call("profiles.import", json!({ "text": "trojan://pw@127.0.0.1:9?sni=example.com#t" }))
+        .unwrap()["added"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Fire connect on this pipe connection
+    let connect_id = c.send("connect", json!({ "profile_id": id, "mode": "system_proxy" }));
+    // Wait for connect to enter in-flight execution
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Now fire status and disconnect concurrently on the EXACT SAME pipe connection
+    let status_id = c.send("status", json!({}));
+    let disc_id = c.send("disconnect", json!({}));
+
+    // Collect all 3 responses on this single connection
+    let mut responses = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let (resp_id, res) = c.recv_response();
+        responses.insert(resp_id, res);
+    }
+
+    // Status request must have succeeded
+    let status_res = responses.remove(&status_id).expect("status response received");
+    assert!(status_res.is_ok(), "status must succeed: {status_res:?}");
+    let st = status_res.unwrap();
+    let state_str = st["state"].as_str().unwrap();
+    assert!(
+        state_str == "starting" || state_str == "running" || state_str == "stopped" || state_str == "failed",
+        "unexpected state during connect: {state_str}"
+    );
+
+    // Disconnect request must succeed
+    let disc_res = responses.remove(&disc_id).expect("disconnect response received");
+    assert!(disc_res.is_ok(), "disconnect must succeed: {disc_res:?}");
+
+    // Connect request must have completed
+    let _ = responses.remove(&connect_id).expect("connect response received");
+
+    // After disconnect, subsequent status call must report stopped
+    let final_status = c.call("status", json!({})).unwrap();
+    assert_eq!(final_status["state"], "stopped");
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
 fn granular_routing_export_connections_logs_and_settings() {
-    if !e2e_enabled() {
+    if !e2e_or_skip() {
         return;
     }
     watchdog(90);
@@ -689,7 +783,7 @@ fn ipc_fuzz_malformed_requests() {
 
 #[test]
 fn profiles_urltest_e2e() {
-    if !e2e_enabled() {
+    if !e2e_or_skip() {
         return;
     }
     watchdog(60);
@@ -736,7 +830,7 @@ fn profiles_urltest_e2e() {
 
 #[test]
 fn live_apply_domain_edits_and_route_match() {
-    if !e2e_enabled() {
+    if !e2e_or_skip() {
         return;
     }
     watchdog(90);

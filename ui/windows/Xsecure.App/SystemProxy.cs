@@ -28,6 +28,11 @@ public static class SystemProxy
         public int ProxyEnable { get; set; }
         public string? ProxyServer { get; set; }
         public string? ProxyOverride { get; set; }
+
+        // Written only by builds that also turn off PAC/auto-detect. Older backups lack it and are left alone on restore.
+        public bool PacSaved { get; set; }
+        public string? AutoConfigUrl { get; set; }
+        public int? AutoDetect { get; set; }
     }
 
     private static bool _hooked;
@@ -37,6 +42,10 @@ public static class SystemProxy
     {
         if (_hooked) return;
         _hooked = true;
+
+        // Restore on any normal process exit (Environment.Exit, last window closed) so a stale
+        // proxy pointing at our dead local port is never left behind. Restore() is idempotent and non-throwing.
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => Restore();
 
         var client = ServiceClient.Instance;
         client.StatusChanged += OnStatus;
@@ -71,11 +80,11 @@ public static class SystemProxy
         if (!UiSettings.Current.AutoSetSystemProxy)
         {
             if (ServiceClient.Instance.LastStatus is { State: "running", Mode: "system_proxy", ProxyPort: > 0 } st)
-                return $"Manual proxy — listening on 127.0.0.1:{st.ProxyPort}";
-            return "Disabled (manual proxy)";
+                return string.Format(Strings.T("shell_proxy_manual_active"), st.ProxyPort);
+            return Strings.T("shell_proxy_manual_disabled");
         }
-        if (_appliedPort > 0) return $"Active on 127.0.0.1:{_appliedPort}";
-        return "Inactive (enabled automatically when connecting in System proxy mode)";
+        if (_appliedPort > 0) return string.Format(Strings.T("shell_proxy_active"), _appliedPort);
+        return Strings.T("shell_proxy_inactive");
     }
 
     private static void OnConnection(bool connected)
@@ -110,14 +119,19 @@ public static class SystemProxy
             using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
             if (key is null) return;
 
-            if (!File.Exists(BackupPath))
+            // Save the user's original values once. A backup from an older build has no PAC fields yet, so add them now.
+            var saved = File.Exists(BackupPath) ? JsonSerializer.Deserialize<Backup>(File.ReadAllText(BackupPath)) : null;
+            if (saved is null || !saved.PacSaved)
             {
-                var backup = new Backup
+                var backup = saved ?? new Backup
                 {
                     ProxyEnable = key.GetValue("ProxyEnable") is int e ? e : 0,
                     ProxyServer = key.GetValue("ProxyServer") as string,
                     ProxyOverride = key.GetValue("ProxyOverride") as string,
                 };
+                backup.PacSaved = true;
+                backup.AutoConfigUrl = key.GetValue("AutoConfigURL") as string;
+                backup.AutoDetect = key.GetValue("AutoDetect") as int?;
                 var dir = Path.GetDirectoryName(BackupPath);
                 if (dir is not null) Directory.CreateDirectory(dir);
                 File.WriteAllText(BackupPath, JsonSerializer.Serialize(backup));
@@ -130,6 +144,9 @@ public static class SystemProxy
             key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
             key.SetValue("ProxyServer", $"127.0.0.1:{port}", RegistryValueKind.String);
             key.SetValue("ProxyOverride", bypass, RegistryValueKind.String);
+            // A PAC script or auto-detect would override the manual proxy, so turn them off while applied.
+            key.SetValue("AutoDetect", 0, RegistryValueKind.DWord);
+            key.DeleteValue("AutoConfigURL", throwOnMissingValue: false);
             NotifyWinInet();
             _appliedPort = port;
             Log.Info($"Windows system proxy enabled at 127.0.0.1:{port}");
@@ -164,6 +181,19 @@ public static class SystemProxy
                     key.SetValue("ProxyOverride", backup.ProxyOverride, RegistryValueKind.String);
                 else
                     key.DeleteValue("ProxyOverride", throwOnMissingValue: false);
+
+                if (backup.PacSaved)
+                {
+                    if (backup.AutoConfigUrl is not null)
+                        key.SetValue("AutoConfigURL", backup.AutoConfigUrl, RegistryValueKind.String);
+                    else
+                        key.DeleteValue("AutoConfigURL", throwOnMissingValue: false);
+
+                    if (backup.AutoDetect is { } autoDetect)
+                        key.SetValue("AutoDetect", autoDetect, RegistryValueKind.DWord);
+                    else
+                        key.DeleteValue("AutoDetect", throwOnMissingValue: false);
+                }
 
                 NotifyWinInet();
             }

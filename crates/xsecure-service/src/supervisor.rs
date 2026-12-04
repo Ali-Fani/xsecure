@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -94,6 +94,7 @@ pub struct StartOptions {
     pub rule_set_urls: RuleSetUrls,
     pub cancel: Arc<AtomicBool>,
     pub prefer_ipv4_tun: bool,
+    pub tun_stack: xsecure_core::singbox::TunStack,
 }
 
 pub(crate) struct Job(HANDLE);
@@ -141,6 +142,7 @@ struct StateCell {
 pub struct Supervisor {
     child: Shared<Child>,
     sidecar: Option<Arc<RunningSidecar>>,
+    run_dir: PathBuf,
     cell: Arc<StateCell>,
     pid: Arc<AtomicU32>,
     clash: Clash,
@@ -155,11 +157,75 @@ pub struct Supervisor {
     _job: Arc<Job>,
 }
 
+/// Live-update gate: `split` can reuse the running engine's config when its mode and geoip/geosite
+/// lists match the active ones. Matcher edits (apps, IPs, domains) never change `config.json`.
+fn can_live_update(active_mode: SplitMode, active_geoip: &[String], active_geosite: &[String], split: &SplitTunnel) -> bool {
+    split.mode == active_mode && split.geoip == active_geoip && split.geosite == active_geosite
+}
+
 fn write_json_atomic(path: &Path, val: &serde_json::Value) -> Result<(), String> {
     let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write {}: {e}", tmp.display())
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
+}
+
+/// Rename attempts `write_json_live` makes before falling back to an in-place rewrite.
+const LIVE_RENAME_TRIES: u32 = 10;
+const LIVE_RENAME_RETRY: Duration = Duration::from_millis(20);
+
+/// Live rule-set replace: temp file + rename over `path`, so sing-box never reads a partial file.
+/// On Windows the rename fails while sing-box holds the target open, so it is retried. If every
+/// attempt fails, falls back to `write_json_in_place` (not atomic) and logs a WARN.
+/// Returns the failed rename attempts; `LIVE_RENAME_TRIES` means the in-place fallback ran.
+fn write_json_live(path: &Path, val: &serde_json::Value) -> Result<u32, String> {
+    let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write {}: {e}", tmp.display())
+    })?;
+    let mut failed: u32 = 0;
+    let mut last_err = String::new();
+    while failed < LIVE_RENAME_TRIES {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(failed),
+            Err(e) => {
+                failed += 1;
+                last_err = e.to_string();
+                if failed < LIVE_RENAME_TRIES {
+                    std::thread::sleep(LIVE_RENAME_RETRY);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    log_warn!(
+        "atomic replace of {} failed after {failed} tries ({last_err}); rewriting in place",
+        path.display()
+    );
+    write_json_in_place(path, val)?;
+    Ok(failed)
+}
+
+/// Non-atomic fallback for `write_json_live`: truncates and rewrites the file in place.
+fn write_json_in_place(path: &Path, val: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.write_all(&bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    let _ = f.sync_all();
+    Ok(())
 }
 
 const MAX_RESTARTS: u32 = 5;
@@ -240,9 +306,78 @@ fn spawn_engine(exe: &Path, run_dir: &Path, job: &Job, lines: &Shared<VecDeque<S
     Ok(child)
 }
 
+static POISON_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Locks a std mutex and recovers the data if a previous holder panicked (a poisoned lock
+/// would otherwise make every later RPC and the monitor loop panic with the kill switch up).
+pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| {
+        if !POISON_LOGGED.swap(true, Ordering::Relaxed) {
+            log_warn!("a state mutex was poisoned by an earlier panic; continuing with its last state");
+        }
+        e.into_inner()
+    })
+}
+
 pub(crate) fn free_port() -> Result<u16, String> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Ok(l.local_addr().map_err(|e| e.to_string())?.port())
+}
+
+fn remove_secret_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            log_warn!("failed to remove secret file {name}: {e}");
+        }
+    }
+}
+
+/// Removes plaintext secrets from the service run dir, leaving logs, caches and rule-sets alone.
+pub(crate) fn remove_run_secrets(run_dir: &Path) {
+    remove_secret_file(&run_dir.join("config.json"));
+    let sidecar = run_dir.join("sidecar");
+    for name in ["xray.json", "torrc", "psiphon.json", "awg.json", "openconnect.conf"] {
+        remove_secret_file(&sidecar.join(name));
+    }
+
+    let entries = match std::fs::read_dir(run_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log_warn!("failed to read run dir {}: {e}", run_dir.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_secret = name.ends_with(".ovpn")
+            || (name.starts_with("openvpn-auth-") && name.ends_with(".txt"))
+            || (name.starts_with("openvpn-mgmt-") && name.ends_with(".pw"));
+        if is_secret {
+            remove_secret_file(&path);
+        }
+    }
+}
+
+/// Removes run-dir secrets on drop unless disarmed, so a failed start does not leave them behind.
+pub(crate) struct RunSecretsGuard<'a> {
+    pub(crate) run_dir: &'a Path,
+    pub(crate) armed: bool,
+}
+
+impl Drop for RunSecretsGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_run_secrets(self.run_dir);
+        }
+    }
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -250,7 +385,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 fn lines_text(lines: &Shared<VecDeque<String>>) -> String {
-    lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+    lock_or_recover(lines).iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
 pub(crate) fn strip_ansi(s: &str) -> String {
@@ -309,7 +444,7 @@ fn pump(src: impl Read + Send + 'static, lines: Shared<VecDeque<String>>) {
             if !clean.trim().is_empty() {
                 crate::log::write_source(crate::log::Level::Info, "engine", format_args!("{clean}"));
             }
-            let mut l = lines.lock().unwrap();
+            let mut l = lock_or_recover(&lines);
             if l.len() >= 20 {
                 l.pop_front();
             }
@@ -355,6 +490,26 @@ impl Clash {
         }
         Ok(body.to_string())
     }
+
+    /// `DELETE path`, accepting 200 or 204 responses.
+    pub fn delete(&self, path: &str, timeout: Duration) -> Result<(), String> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(timeout));
+        let req = format!("DELETE {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n", self.secret);
+        s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let mut resp = String::new();
+        s.take(1024 * 1024).read_to_string(&mut resp).map_err(|e| e.to_string())?;
+        let head = resp.split("\r\n\r\n").next().unwrap_or("");
+        if !head.starts_with("HTTP/1.1 200")
+            && !head.starts_with("HTTP/1.0 200")
+            && !head.starts_with("HTTP/1.1 204")
+            && !head.starts_with("HTTP/1.0 204")
+        {
+            return Err(format!("engine API: {}", head.lines().next().unwrap_or("")));
+        }
+        Ok(())
+    }
 }
 
 impl Supervisor {
@@ -380,14 +535,31 @@ impl Supervisor {
     /// True if `split` can be applied live by rewriting `user-direct.json` / `user-proxy.json`
     /// without rebuilding `config.json` (same mode and same geoip/geosite lists).
     pub fn can_live_update(&self, split: &SplitTunnel) -> bool {
-        split.mode == self.active_mode && split.geoip == self.active_geoip && split.geosite == self.active_geosite
+        can_live_update(self.active_mode, &self.active_geoip, &self.active_geosite, split)
     }
 
-    /// Atomically rewrites `user-direct.json` and `user-proxy.json` so sing-box reloads them live.
-    pub fn update_user_rules(&self, split: &SplitTunnel) -> Result<(), String> {
+    /// Atomically replaces `user-direct.json` and `user-proxy.json` (see `write_json_live`) so sing-box reloads them live,
+    /// then flushes active connections so TCP/QUIC/IP sockets immediately pick up the new route.
+    pub fn update_user_rules(&self, split: &SplitTunnel, _changed_domains: &[String]) -> Result<(), String> {
+        let t0 = Instant::now();
         let (direct_rs, proxy_rs) = build_user_rule_sets(split).map_err(|e| e.to_string())?;
-        write_json_atomic(&self.user_rule_paths.0, &direct_rs)?;
-        write_json_atomic(&self.user_rule_paths.1, &proxy_rs)?;
+        let direct_rules = direct_rs["rules"].as_array().map_or(0, Vec::len);
+        let proxy_rules = proxy_rs["rules"].as_array().map_or(0, Vec::len);
+        write_json_live(&self.user_rule_paths.0, &direct_rs)?;
+        write_json_live(&self.user_rule_paths.1, &proxy_rs)?;
+        log_info!(
+            "updated live rule-sets (mode={:?}, direct_rules={}, proxy_rules={}, domains={})",
+            split.mode,
+            direct_rules,
+            proxy_rules,
+            split.domains.len()
+        );
+        // Brief yield so sing-box's file watcher reloads the rule-set before new sockets open.
+        std::thread::sleep(Duration::from_millis(150));
+        match self.clash.delete("/connections", Duration::from_secs(2)) {
+            Ok(()) => log_info!("flushed active sing-box connections in {} ms", t0.elapsed().as_millis()),
+            Err(e) => log_warn!("failed to flush active sing-box connections: {e}"),
+        }
         Ok(())
     }
 
@@ -410,6 +582,7 @@ impl Supervisor {
                 rule_set_urls: RuleSetUrls::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 prefer_ipv4_tun: false,
+                tun_stack: xsecure_core::singbox::TunStack::default(),
             },
             engine_dir,
             run_dir,
@@ -426,6 +599,7 @@ impl Supervisor {
         engine_dir: &Path,
         run_dir: &Path,
     ) -> Result<Self, String> {
+        remove_run_secrets(run_dir);
         if opts.cancel.load(Ordering::SeqCst) {
             return Err("connection cancelled".into());
         }
@@ -449,6 +623,7 @@ impl Supervisor {
         tun_ipv6: bool,
         tun_name: &str,
     ) -> Result<Self, String> {
+        let mut secrets = RunSecretsGuard { run_dir, armed: true };
         let t0 = Instant::now();
         let pins = EnginePins::embedded();
         let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
@@ -507,6 +682,7 @@ impl Supervisor {
 
         let opts = BuildOptions {
             mode: start_opts.mode,
+            tun_stack: start_opts.tun_stack,
             clash_api_port: clash_port,
             clash_api_secret: secret.clone(),
             mixed_port,
@@ -561,6 +737,7 @@ impl Supervisor {
         let sup = Self {
             child,
             sidecar,
+            run_dir: run_dir.to_path_buf(),
             cell,
             pid,
             clash: Clash { port: clash_port, secret: secret.clone() },
@@ -591,11 +768,12 @@ impl Supervisor {
             }
             if health_ok(clash_port, &secret) {
                 log_info!("sing-box healthy (+{:?})", t0.elapsed());
-                let mut st = sup.cell.state.lock().unwrap();
+                let mut st = lock_or_recover(&sup.cell.state);
                 if *st == EngineState::Starting {
                     *st = EngineState::Running;
                 }
                 drop(st);
+                secrets.armed = false;
                 return Ok(sup);
             }
             if Instant::now() > deadline {
@@ -716,7 +894,7 @@ impl Supervisor {
                                 .ok_or_else(|| "missing delay in engine response".to_string()),
                             Err(e) => Err(e),
                         };
-                        *slots[i].lock().unwrap() = Some(res);
+                        *lock_or_recover(&slots[i]) = Some(res);
                     }
                 });
             }
@@ -725,7 +903,7 @@ impl Supervisor {
         let out = profiles
             .iter()
             .zip(slots)
-            .map(|((id, _), slot)| (id.clone(), slot.into_inner().unwrap().expect("probed")))
+            .map(|((id, _), slot)| (id.clone(), slot.into_inner().unwrap_or_else(PoisonError::into_inner).expect("probed")))
             .collect();
 
         drop(child_guard);
@@ -736,7 +914,7 @@ impl Supervisor {
     }
 
     pub fn state(&self) -> EngineState {
-        self.cell.state.lock().unwrap().clone()
+        lock_or_recover(&self.cell.state).clone()
     }
 
     /// Pid of the current engine process; changes after an automatic restart.
@@ -746,14 +924,15 @@ impl Supervisor {
 
     /// Kill and wait; cancels a pending restart. Idempotent.
     pub fn stop(&self) {
-        let mut child = self.child.lock().unwrap();
-        *self.cell.state.lock().unwrap() = EngineState::Stopped;
+        let mut child = lock_or_recover(&self.child);
+        *lock_or_recover(&self.cell.state) = EngineState::Stopped;
         self.cell.cv.notify_all();
         let _ = child.kill();
         let _ = child.wait();
         if let Some(ref sc) = self.sidecar {
             sc.stop();
         }
+        remove_run_secrets(&self.run_dir);
     }
 }
 
@@ -780,21 +959,21 @@ struct Watcher {
 impl Watcher {
     /// Sets the state unless stop() already won.
     fn set(&self, st: EngineState) {
-        let mut g = self.cell.state.lock().unwrap();
+        let mut g = lock_or_recover(&self.cell.state);
         if *g != EngineState::Stopped {
             *g = st;
         }
     }
 
     fn stopped(&self) -> bool {
-        *self.cell.state.lock().unwrap() == EngineState::Stopped
+        *lock_or_recover(&self.cell.state) == EngineState::Stopped
     }
 
     /// Blocks until the current child (or attached sidecar) exits; None when stop() was called.
     fn wait_exit(&self) -> Option<ExitKind> {
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let exited = self.child.lock().unwrap().try_wait();
+            let exited = lock_or_recover(&self.child).try_wait();
             if self.stopped() {
                 return None;
             }
@@ -809,7 +988,7 @@ impl Watcher {
                 && let Ok(Some(code)) = sc.try_wait()
             {
                 std::thread::sleep(Duration::from_millis(100));
-                let mut child = self.child.lock().unwrap();
+                let mut child = lock_or_recover(&self.child);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Some(ExitKind::Sidecar(format!("sidecar exited ({code}):\n{}", sc.output())));
@@ -829,7 +1008,7 @@ impl Watcher {
                 }
                 Some(ExitKind::SingBox(msg)) => msg,
             };
-            if *self.cell.state.lock().unwrap() != EngineState::Running {
+            if *lock_or_recover(&self.cell.state) != EngineState::Running {
                 // Died while starting (or a restart that never got healthy): no further restart.
                 self.set(EngineState::Failed(msg));
                 return;
@@ -843,7 +1022,7 @@ impl Watcher {
                 return;
             }
             // Backoff; stop() sets Stopped and notifies, which ends the wait at once.
-            let mut g = self.cell.state.lock().unwrap();
+            let mut g = lock_or_recover(&self.cell.state);
             if *g == EngineState::Stopped {
                 return;
             }
@@ -860,7 +1039,7 @@ impl Watcher {
             match spawn_engine(&self.exe, &self.run_dir, &self.job, &self.lines) {
                 Ok(c) => {
                     self.pid.store(c.id(), Ordering::SeqCst);
-                    *self.child.lock().unwrap() = c;
+                    *lock_or_recover(&self.child) = c;
                     self.set(EngineState::Starting);
                 }
                 Err(e) => {
@@ -873,7 +1052,7 @@ impl Watcher {
                 std::thread::sleep(Duration::from_millis(200));
             }
             if self.stopped() {
-                let _ = self.child.lock().unwrap().kill(); // spawned after stop() ran
+                let _ = lock_or_recover(&self.child).kill(); // spawned after stop() ran
                 return;
             }
             if health_ok(self.port, &self.secret) {
@@ -884,7 +1063,7 @@ impl Watcher {
                     "sing-box restart did not become healthy in 10s:\n{}",
                     engine_output(&self.lines, &self.run_dir)
                 )));
-                let _ = self.child.lock().unwrap().kill();
+                let _ = lock_or_recover(&self.child).kill();
                 return;
             }
         }
@@ -902,6 +1081,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lock_or_recover_returns_data_after_poison() {
+        let m = Arc::new(Mutex::new(41));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_or_recover(&m), 41);
+        *lock_or_recover(&m) += 1;
+        assert_eq!(*lock_or_recover(&m), 42);
+    }
+
+    #[test]
     fn ansi_stripped() {
         assert_eq!(strip_ansi("\x1b[31mFATAL\x1b[0m[0003] x"), "FATAL[0003] x");
     }
@@ -912,4 +1106,308 @@ mod tests {
         assert_eq!(p.get("sing-box", "version"), Some("1.14.4"));
         assert_eq!(p.get("sing-box", "exe_sha256").map(str::len), Some(64));
     }
+
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use xsecure_core::singbox::build_user_rule_sets;
+    use xsecure_core::{AppMatch, DomainMatch};
+
+    fn base_split() -> SplitTunnel {
+        SplitTunnel {
+            mode: SplitMode::Include,
+            apps: vec![],
+            ips: vec![],
+            domains: vec![],
+            geoip: vec!["ir".into()],
+            geosite: vec!["ir".into()],
+        }
+    }
+
+    #[test]
+    fn live_update_for_matcher_edits_and_identical_split() {
+        let geoip = vec!["ir".to_string()];
+        let geosite = vec!["ir".to_string()];
+        assert!(can_live_update(SplitMode::Include, &geoip, &geosite, &base_split()));
+
+        let mut s = base_split();
+        s.apps.push(AppMatch::Name("app.exe".into()));
+        assert!(can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+
+        let mut s = base_split();
+        s.ips.push("10.0.0.0/8".into());
+        assert!(can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+
+        let mut s = base_split();
+        s.domains.push(DomainMatch::Suffix("example.com".into()));
+        assert!(can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+    }
+
+    #[test]
+    fn mode_change_requires_restart() {
+        let geoip = vec!["ir".to_string()];
+        let geosite = vec!["ir".to_string()];
+        let s = SplitTunnel { mode: SplitMode::Exclude, ..base_split() };
+        assert!(!can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+        let s = SplitTunnel { mode: SplitMode::Off, ..base_split() };
+        assert!(!can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+    }
+
+    #[test]
+    fn geoip_or_geosite_change_requires_restart() {
+        let geoip = vec!["ir".to_string()];
+        let geosite = vec!["ir".to_string()];
+        let mut s = base_split();
+        s.geoip.push("cn".into());
+        assert!(!can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+        let mut s = base_split();
+        s.geosite = vec!["category-ads-all".into()];
+        assert!(!can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+    }
+
+    /// Scratch directory under the OS temp dir with a unique name; removed on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("xsecure-svc-test-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn remove_run_secrets_deletes_secrets_and_keeps_state() {
+        let dir = ScratchDir::new("secrets");
+        let run = &dir.0;
+        let sidecar = run.join("sidecar");
+        std::fs::create_dir_all(sidecar.join("data")).unwrap();
+
+        let secrets = [
+            run.join("config.json"),
+            sidecar.join("xray.json"),
+            sidecar.join("torrc"),
+            sidecar.join("psiphon.json"),
+            sidecar.join("awg.json"),
+            sidecar.join("openconnect.conf"),
+            run.join("openvpn-abc.ovpn"),
+            run.join("openvpn-auth-abc.txt"),
+            run.join("openvpn-mgmt-abc.pw"),
+        ];
+        for p in &secrets {
+            std::fs::write(p, "secret").unwrap();
+        }
+        let kept = [
+            run.join("sing-box.log"),
+            run.join("user-direct.json"),
+            run.join("user-proxy.json"),
+            run.join("cache.db"),
+        ];
+        for p in &kept {
+            std::fs::write(p, "keep").unwrap();
+        }
+
+        remove_run_secrets(run);
+
+        for p in &secrets {
+            assert!(!p.exists(), "{} was not removed", p.display());
+        }
+        for p in &kept {
+            assert!(p.exists(), "{} was removed", p.display());
+        }
+        assert!(sidecar.join("data").exists());
+    }
+
+    #[test]
+    fn remove_run_secrets_is_idempotent_and_ignores_missing_dir() {
+        let dir = ScratchDir::new("secrets-missing");
+        remove_run_secrets(&dir.0);
+        remove_run_secrets(&dir.0);
+        remove_run_secrets(&dir.0.join("does-not-exist"));
+    }
+
+    fn doc(n: usize) -> serde_json::Value {
+        let suffixes: Vec<String> = (0..n).map(|i| format!("d{i}.example")).collect();
+        serde_json::json!({ "version": 3, "rules": [{ "domain_suffix": suffixes }] })
+    }
+
+    #[test]
+    fn writes_produce_exact_json() {
+        let dir = ScratchDir::new("exact");
+        let val = doc(20);
+        let want = serde_json::to_vec(&val).unwrap();
+
+        let in_place = dir.0.join("in-place.json");
+        write_json_in_place(&in_place, &val).unwrap();
+        assert_eq!(std::fs::read(&in_place).unwrap(), want);
+
+        let atomic = dir.0.join("atomic.json");
+        write_json_atomic(&atomic, &val).unwrap();
+        assert_eq!(std::fs::read(&atomic).unwrap(), want);
+    }
+
+    #[test]
+    fn second_write_replaces_longer_file_without_tail() {
+        let dir = ScratchDir::new("tail");
+        let long = doc(500);
+        let short = doc(2);
+        let want = serde_json::to_vec(&short).unwrap();
+
+        let in_place = dir.0.join("in-place.json");
+        write_json_in_place(&in_place, &long).unwrap();
+        write_json_in_place(&in_place, &short).unwrap();
+        assert_eq!(std::fs::read(&in_place).unwrap(), want);
+
+        let atomic = dir.0.join("atomic.json");
+        write_json_atomic(&atomic, &long).unwrap();
+        write_json_atomic(&atomic, &short).unwrap();
+        assert_eq!(std::fs::read(&atomic).unwrap(), want);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_tmp_file() {
+        let dir = ScratchDir::new("tmp");
+        let path = dir.0.join("rules.json");
+        write_json_atomic(&path, &doc(3)).unwrap();
+        assert!(path.exists());
+        let leftovers = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    const STRESS_WRITES: usize = 500;
+
+    #[derive(Debug, Default)]
+    struct StressStats {
+        reads: usize,
+        bad_reads: usize,
+        /// Reader open/read failures (for example a sharing violation during a rename). Not bad reads.
+        reader_io_errors: usize,
+        rename_retries: u64,
+        fallbacks: usize,
+    }
+
+    /// Writes `doc(50)` / `doc(5000)` alternately while a reader loops over the file. The reader
+    /// opens without FILE_SHARE_DELETE (like sing-box) and sleeps 1 ms between reads, so renames
+    /// sometimes hit a held target and exercise the retry path.
+    fn torn_read_stress(write: impl Fn(&Path, &serde_json::Value) -> Result<u32, String>) -> StressStats {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let dir = ScratchDir::new("stress");
+        let path = dir.0.join("rules.json");
+        let (a, b) = (doc(50), doc(5000));
+        write(&path, &a).unwrap();
+
+        let done = AtomicBool::new(false);
+        let reads = AtomicUsize::new(0);
+        let bad = AtomicUsize::new(0);
+        let io_errors = AtomicUsize::new(0);
+        let mut stats = StressStats::default();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut buf = Vec::new();
+                while !done.load(Ordering::Acquire) {
+                    let read = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ_WRITE)
+                        .open(&path)
+                        .and_then(|mut f| {
+                            buf.clear();
+                            std::io::Read::read_to_end(&mut f, &mut buf)
+                        });
+                    match read {
+                        Ok(_) => {
+                            reads.fetch_add(1, Ordering::Relaxed);
+                            if serde_json::from_slice::<serde_json::Value>(&buf).is_err() {
+                                bad.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            io_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            for i in 0..STRESS_WRITES {
+                let retries = write(&path, if i % 2 == 0 { &b } else { &a }).unwrap();
+                stats.rename_retries += u64::from(retries);
+                if retries == LIVE_RENAME_TRIES {
+                    stats.fallbacks += 1;
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        stats.reads = reads.load(Ordering::Relaxed);
+        stats.bad_reads = bad.load(Ordering::Relaxed);
+        stats.reader_io_errors = io_errors.load(Ordering::Relaxed);
+        stats
+    }
+
+    #[test]
+    fn write_json_live_never_yields_bad_read() {
+        let stats = torn_read_stress(write_json_live);
+        println!("live stress: {stats:?}");
+        assert_eq!(stats.bad_reads, 0);
+    }
+
+    /// Holds the target open without FILE_SHARE_DELETE so the rename cannot succeed, forcing the
+    /// retry loop and then the in-place fallback. Checks the content is correct and no .tmp is left.
+    #[test]
+    fn write_json_live_falls_back_when_rename_is_blocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = ScratchDir::new("fallback");
+        let path = dir.0.join("rules.json");
+        assert_eq!(write_json_live(&path, &doc(500)).unwrap(), 0);
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
+        let want = doc(2);
+        let failed = write_json_live(&path, &want).unwrap();
+        println!("fallback: failed_rename_attempts={failed}");
+        assert_eq!(failed, LIVE_RENAME_TRIES);
+        drop(holder);
+
+        assert_eq!(std::fs::read(&path).unwrap(), serde_json::to_vec(&want).unwrap());
+        let leftovers = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    /// Times only the compile + two writes. `update_user_rules` additionally sleeps 150 ms and
+    /// calls the clash `DELETE /connections` (2 s timeout) while holding the global inner lock;
+    /// those are excluded here on purpose.
+    #[test]
+    fn live_update_build_and_write_cost() {
+        let domains: Vec<DomainMatch> =
+            (0..10_000).map(|i| DomainMatch::Suffix(format!("host{i}.example.com"))).collect();
+        let split = SplitTunnel { domains, ..base_split() };
+        let dir = ScratchDir::new("timing");
+        let direct = dir.0.join("user-direct.json");
+        let proxy = dir.0.join("user-proxy.json");
+
+        let t0 = Instant::now();
+        let (d, p) = build_user_rule_sets(&split).unwrap();
+        write_json_live(&direct, &d).unwrap();
+        write_json_live(&proxy, &p).unwrap();
+        let took = t0.elapsed();
+
+        println!("live_update_cost: build+write took={}ms", took.as_millis());
+        assert!(took < Duration::from_millis(BUDGET_MS), "build+write took {took:?}");
+    }
+
+    /// About 10x the measured 42 ms on the dev machine.
+    const BUDGET_MS: u64 = 420;
 }

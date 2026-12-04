@@ -2,6 +2,7 @@
 
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
@@ -20,6 +21,10 @@ public sealed partial class ProfilesPage : Page
     private bool _busy;
     private bool _populatingFilters;
     private bool _showingOfflineNotice;
+
+    // Filter sentinel for "All groups": the label is localized, the value never is.
+    private const string AllGroupsValue = "";
+    private sealed record GroupOption(string Value, string Label);
 
     public ProfilesPage()
     {
@@ -56,24 +61,67 @@ public sealed partial class ProfilesPage : Page
         ClearButton.Content = Strings.T("btn_clear");
         PingButton.Content = Strings.T("btn_test_all");
         RefreshButton.Content = Strings.T("btn_refresh");
-        if (_ready) ApplyFilterAndSort();
+        EmptyText.Text = Strings.T("profiles_empty");
+        if (_ready)
+        {
+            FillGroupBox(SelectedGroup());
+            RefreshRowButtons(ProfileList);
+            ApplyFilterAndSort();
+        }
     }
+
+    private string? SelectedGroup() => (GroupBox.SelectedItem as GroupOption)?.Value;
+
+    private void FillGroupBox(string? keepValue)
+    {
+        _populatingFilters = true;
+        try
+        {
+            var options = new List<GroupOption> { new(AllGroupsValue, Strings.T("profiles_all_groups")) };
+            options.AddRange(_all.Select(p => p.Group).Where(g => !string.IsNullOrEmpty(g)).Distinct()!.Cast<string>().OrderBy(g => g).Select(g => new GroupOption(g, g)));
+            GroupBox.ItemsSource = options;
+            GroupBox.SelectedItem = options.FirstOrDefault(o => o.Value == keepValue) ?? options[0];
+        }
+        finally
+        {
+            _populatingFilters = false;
+        }
+    }
+
+    // Row buttons live in the ListView template, so their text is set per container, not in ApplyLanguage directly.
+    private void RefreshRowButtons(DependencyObject root)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is Button button && button.Tag is string) ApplyRowButton(button);
+            else RefreshRowButtons(child);
+        }
+    }
+
+    private static void ApplyRowButton(Button? button)
+    {
+        if (button is null || button.DataContext is not ProfileSummary profile || button.Tag is not string kind) return;
+        var (label, namedFormat) = kind switch
+        {
+            "copy" => (Strings.T("profiles_copy_link"), Strings.T("profiles_copy_link_named")),
+            "qr" => (Strings.T("profiles_qr"), Strings.T("profiles_qr_named")),
+            _ => (Strings.T("profiles_remove"), Strings.T("profiles_remove_named")),
+        };
+        button.Content = label;
+        AutomationProperties.SetName(button, string.Format(namedFormat, profile.Name));
+    }
+
+    private void OnRowButtonLoaded(object sender, RoutedEventArgs e) => ApplyRowButton(sender as Button);
+
+    private void OnRowButtonContextChanged(FrameworkElement sender, DataContextChangedEventArgs args) => ApplyRowButton(sender as Button);
 
     private async Task LoadAsync()
     {
         if (!_client.IsConnected)
         {
             _all = [];
-            _populatingFilters = true;
-            try
-            {
-                GroupBox.ItemsSource = new List<string> { "All groups" };
-                GroupBox.SelectedIndex = 0;
-            }
-            finally
-            {
-                _populatingFilters = false;
-            }
+            FillGroupBox(null);
             ApplyFilterAndSort();
             ImportBar.Severity = InfoBarSeverity.Informational;
             ImportBar.Message = Strings.T("service_not_running");
@@ -91,24 +139,12 @@ public sealed partial class ProfilesPage : Page
         try
         {
             _all = await _client.CallAsync<List<ProfileSummary>>("profiles.list");
-            _populatingFilters = true;
-            try
-            {
-                var prevGroup = GroupBox.SelectedItem as string ?? "All groups";
-                var groups = new List<string> { "All groups" };
-                groups.AddRange(_all.Select(p => p.Group).Where(g => !string.IsNullOrEmpty(g)).Distinct()!.Cast<string>().OrderBy(g => g));
-                GroupBox.ItemsSource = groups;
-                GroupBox.SelectedItem = groups.Contains(prevGroup) ? prevGroup : "All groups";
-            }
-            finally
-            {
-                _populatingFilters = false;
-            }
+            FillGroupBox(SelectedGroup());
             ApplyFilterAndSort();
         }
         catch (Exception ex)
         {
-            ShowImport(false, "Could not load servers: " + ex.Message);
+            ShowImport(false, string.Format(Strings.T("profiles_load_failed"), ex.Message));
         }
     }
 
@@ -117,9 +153,9 @@ public sealed partial class ProfilesPage : Page
         if (!_ready) return;
 
         var query = SearchBox.Text.Trim();
-        var group = GroupBox.SelectedItem as string;
+        var group = SelectedGroup();
         var filtered = _all.Where(p =>
-            (string.IsNullOrEmpty(group) || group == "All groups" || p.Group == group) &&
+            (string.IsNullOrEmpty(group) || p.Group == group) &&
             (query.Length == 0 ||
              p.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
              p.Server.Contains(query, StringComparison.OrdinalIgnoreCase) ||
@@ -167,12 +203,12 @@ public sealed partial class ProfilesPage : Page
             var result = await _client.CallAsync<ImportResult>("profiles.import", new { text });
             Log.Info($"import: {result.Added.Count} added, {result.Duplicates} duplicates, {result.Errors.Count} rejected");
             var parts = new List<string>();
-            if (result.Added.Count > 0) parts.Add($"Added {result.Added.Count} profile(s).");
-            if (result.Duplicates > 0) parts.Add($"Skipped {result.Duplicates} duplicate(s).");
-            if (result.Errors.Count > 0) parts.Add($"{result.Errors.Count} rejected: " + string.Join("; ", result.Errors.Take(4)));
+            if (result.Added.Count > 0) parts.Add(string.Format(Strings.T("profiles_added"), result.Added.Count));
+            if (result.Duplicates > 0) parts.Add(string.Format(Strings.T("profiles_duplicates"), result.Duplicates));
+            if (result.Errors.Count > 0) parts.Add(string.Format(Strings.T("profiles_rejected"), result.Errors.Count, string.Join("; ", result.Errors.Take(4))));
 
             ShowImport(result.Errors.Count == 0 && (result.Added.Count > 0 || result.Duplicates > 0),
-                parts.Count == 0 ? "Nothing imported." : string.Join(" ", parts));
+                parts.Count == 0 ? Strings.T("profiles_nothing_imported") : string.Join(" ", parts));
             if (clearBox && result.Added.Count > 0) ImportBox.Text = "";
             await LoadAsync();
         }
@@ -194,7 +230,7 @@ public sealed partial class ProfilesPage : Page
             var pkg = Clipboard.GetContent();
             if (!pkg.Contains(StandardDataFormats.Text))
             {
-                ShowImport(false, "Clipboard has no text.");
+                ShowImport(false, Strings.T("profiles_clipboard_empty"));
                 return;
             }
             var text = (await pkg.GetTextAsync()).Trim();
@@ -215,6 +251,7 @@ public sealed partial class ProfilesPage : Page
             var picker = new FileOpenPicker();
             InitializeWithWindow.Initialize(picker, MainWindow.MainHwnd);
             picker.FileTypeFilter.Add(".conf");
+            picker.FileTypeFilter.Add(".ovpn");
             picker.FileTypeFilter.Add(".txt");
             var file = await picker.PickSingleFileAsync();
             if (file is null) return;
@@ -416,7 +453,7 @@ public sealed partial class ProfilesPage : Page
             builtUri = uri;
         };
 
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrEmpty(builtUri))
+        if (await DialogGuard.ShowAsync(dialog) == ContentDialogResult.Primary && !string.IsNullOrEmpty(builtUri))
         {
             await ImportTextAsync(builtUri, clearBox: false);
         }
@@ -613,8 +650,9 @@ public sealed partial class ProfilesPage : Page
             var res = await _client.CallAsync<ExportResult>("profiles.export", new { id = profile.Id });
             var pkg = new DataPackage();
             pkg.SetText(res.Link);
-            Clipboard.SetContent(pkg);
-            ShowImport(true, $"Copied share link for {profile.Name}.");
+            // Keep the share link (a credential) out of clipboard history and cloud sync.
+            Clipboard.SetContentWithOptions(pkg, new ClipboardContentOptions { IsAllowedInHistory = false, IsRoamable = false });
+            ShowImport(true, string.Format(Strings.T("profiles_copied_link"), profile.Name));
         }
         catch (Exception ex)
         {
@@ -662,9 +700,9 @@ public sealed partial class ProfilesPage : Page
                 XamlRoot = XamlRoot,
                 Title = profile.Name,
                 Content = panel,
-                CloseButtonText = "Close",
+                CloseButtonText = Strings.T("profiles_close"),
             };
-            await dialog.ShowAsync();
+            await DialogGuard.ShowAsync(dialog);
         }
         catch (Exception ex)
         {
@@ -684,14 +722,14 @@ public sealed partial class ProfilesPage : Page
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = "Remove server?",
+            Title = Strings.T("profiles_remove_title"),
             Content = profile.Name,
-            PrimaryButtonText = "Remove",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = Strings.T("profiles_remove"),
+            CloseButtonText = Strings.T("btn_cancel"),
             DefaultButton = ContentDialogButton.Close,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (await DialogGuard.ShowAsync(dialog) != ContentDialogResult.Primary) return;
 
         try
         {
@@ -734,7 +772,7 @@ public sealed partial class ProfilesPage : Page
                     var profile = _all.FirstOrDefault(p => p.Id == entry.Id);
                     if (profile is null) continue;
                     profile.LatencyMs = entry.Ms;
-                    profile.PingText = entry.Ms is { } ms ? $"{ms} ms" : entry.Error ?? "failed";
+                    profile.PingText = entry.Ms is { } ms ? $"{ms} ms" : entry.Error ?? Strings.T("profiles_ping_failed");
                 }
             }
 

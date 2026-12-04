@@ -6,6 +6,28 @@ use serde_json::Value;
 use xsecure_core::split_tunnel::{AppMatch, DomainMatch, SplitMode, SplitTunnel};
 use xsecure_core::*;
 
+/// Prints `SKIP: <reason>` and returns. Panics instead (`required prerequisite missing in CI`)
+/// when `XSECURE_REQUIRE_E2E=1`, or when `ci_required` and `CI=true` with `XSECURE_E2E=1`.
+/// Rules are documented in docs/testing.md ("Skipped tests"). Duplicated per test file on purpose.
+fn skip_or_fail(reason: &str, ci_required: bool) {
+    let env = |k: &str| std::env::var(k).ok();
+    let strict = env("XSECURE_REQUIRE_E2E").as_deref() == Some("1")
+        || (ci_required && env("CI").as_deref() == Some("true") && env("XSECURE_E2E").as_deref() == Some("1"));
+    if strict {
+        panic!("required prerequisite missing in CI: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+}
+
+/// `sing-box.exe` from `XSECURE_SINGBOX`. Unset: prints the skip (CI rules apply) and returns None.
+fn singbox_bin() -> Option<std::ffi::OsString> {
+    let bin = std::env::var_os("XSECURE_SINGBOX");
+    if bin.is_none() {
+        skip_or_fail("XSECURE_SINGBOX not set (sing-box check skipped)", true);
+    }
+    bin
+}
+
 fn opts(mode: ConnectMode) -> BuildOptions {
     BuildOptions {
         mode,
@@ -20,6 +42,7 @@ fn opts(mode: ConnectMode) -> BuildOptions {
         rule_set_base_url: RuleSetUrls::default(),
         tun_ipv6: true,
         tun_name: None,
+        tun_stack: TunStack::Mixed,
         cache_path: None,
         user_rule_set_paths: None,
     }
@@ -48,7 +71,7 @@ fn golden(name: &str, cfg: &Value) {
         assert_eq!(&want, cfg, "{name} differs from golden (UPDATE_GOLDEN=1 to rewrite)");
     }
     check_refs(name, cfg);
-    let Some(bin) = std::env::var_os("XSECURE_SINGBOX") else { return };
+    let Some(bin) = singbox_bin() else { return };
     let tmp = std::env::temp_dir().join(format!("xsecure-check-{name}.json"));
     std::fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap()).unwrap();
     let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
@@ -447,7 +470,7 @@ fn urltest_config_shape_and_singbox_check() {
     let p_naive = profile("n.example", Protocol::Naive { username: None, password: None, quic: false, sni: None, insecure: false });
     assert!(matches!(build_urltest_config(&[("n", &p_naive)], 19090, "s", "l.log"), Err(BuildError::Unsupported(_))));
 
-    if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+    if let Some(bin) = singbox_bin() {
         let tmp = std::env::temp_dir().join("xsecure-check-urltest.json");
         std::fs::write(&tmp, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
         let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
@@ -531,7 +554,7 @@ fn user_rule_sets_build_and_pass_singbox_check() {
     assert!(rules.iter().any(|r| r["rule_set"] == serde_json::json!(["user-proxy"]) && r["outbound"] == "proxy"));
     assert!(!rules.iter().any(|r| !r["domain_suffix"].is_null()));
 
-    if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+    if let Some(bin) = singbox_bin() {
         let cfg_path = tmp_dir.join("config.json");
         std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&cfg_path).output().unwrap();
@@ -576,7 +599,7 @@ fn tcp_only_sidecar_blocks_udp_in_all_modes() {
             "missing UDP reject rule for mode {mode:?}"
         );
 
-        if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+        if let Some(bin) = singbox_bin() {
             let tmp = std::env::temp_dir().join(format!("xsecure-check-tor-{mode:?}.json"));
             std::fs::write(&tmp, serde_json::to_vec(&cfg).unwrap()).unwrap();
             let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
@@ -638,7 +661,7 @@ fn amneziawg_and_openconnect_sidecar_singbox_checks() {
     let rules_oc = cfg_oc["route"]["rules"].as_array().unwrap();
     assert!(rules_oc.iter().any(|r| r["network"] == "udp" && r["action"] == "reject"));
 
-    if let Some(bin) = std::env::var_os("XSECURE_SINGBOX") {
+    if let Some(bin) = singbox_bin() {
         for (label, cfg) in [("awg", &cfg_awg), ("openconnect", &cfg_oc)] {
             let tmp = std::env::temp_dir().join(format!("xsecure-check-{label}.json"));
             std::fs::write(&tmp, serde_json::to_vec(cfg).unwrap()).unwrap();
@@ -647,4 +670,46 @@ fn amneziawg_and_openconnect_sidecar_singbox_checks() {
             assert!(out.status.success(), "{label}: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
         }
     }
+}
+
+#[test]
+fn tun_stack_options() {
+    let p = profile("a.example.org", Protocol::ShadowTls { version: 3, password: Some("pw".into()), security: tls() });
+
+    for (stack, expected_str) in [
+        (TunStack::Mixed, "mixed"),
+        (TunStack::System, "system"),
+        (TunStack::Gvisor, "gvisor"),
+    ] {
+        let mut o = opts(ConnectMode::Tun);
+        o.tun_stack = stack;
+        let cfg = build_config(&p, &split(SplitMode::Off), &o).unwrap();
+        let tun_inbound = &cfg["inbounds"][0];
+        assert_eq!(tun_inbound["type"], "tun");
+        assert_eq!(tun_inbound["stack"], expected_str);
+    }
+}
+
+#[test]
+fn split_rejects_control_chars_and_emits_quic_reject() {
+    for bad in ["youtube.com\rytimg.com", "youtube.com\nytimg.com", "a\0b"] {
+        let mut s = split(SplitMode::Exclude);
+        s.domains.push(DomainMatch::Suffix(bad.into()));
+        assert!(matches!(validate_split(&s), Err(BuildError::Empty("domain matcher"))));
+    }
+
+    let p = profile("203.0.113.7", Protocol::ShadowTls { version: 3, password: Some("pw".into()), security: tls() });
+    let o = opts(ConnectMode::Tun);
+    let has_quic_reject = |mode: SplitMode| {
+        let cfg = build_config(&p, &split(mode), &o).unwrap();
+        cfg["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["network"] == "udp" && r["port"] == 443 && r["action"] == "reject")
+    };
+
+    assert!(!has_quic_reject(SplitMode::Off));
+    assert!(has_quic_reject(SplitMode::Exclude));
+    assert!(has_quic_reject(SplitMode::Include));
 }

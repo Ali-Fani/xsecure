@@ -158,11 +158,24 @@ fn event_filter_drops_logs_and_throttles_traffic() {
 fn caller_validation_checks_firefox_and_rejects_random_callers() {
     let exe = "xsecure-native-host.exe".to_string();
 
+    // Real Firefox argv: [exe, <manifest path>, <add-on id>].
+    let manifest = "C:\\Users\\x\\AppData\\Roaming\\Mozilla\\NativeMessagingHosts\\xsecure.json";
     assert!(is_allowed_caller(
+        &[exe.clone(), manifest.to_string(), FIREFOX_EXT_ID.to_string()],
+        false
+    ));
+    assert!(!is_allowed_caller(
+        &[exe.clone(), manifest.to_string(), "wrong@xsecure.local".to_string()],
+        false
+    ));
+    // Pinned Firefox ID alone in argv[1] (no manifest path) is not a Firefox launch.
+    assert!(!is_allowed_caller(
         &[exe.clone(), FIREFOX_EXT_ID.to_string()],
         false
     ));
     assert!(!is_allowed_caller(std::slice::from_ref(&exe), false));
+    // The dev bypass for a missing caller argument is debug-only.
+    assert_eq!(is_allowed_caller(std::slice::from_ref(&exe), true), cfg!(debug_assertions));
     assert!(!is_allowed_caller(
         &[exe.clone(), "https://evil.example/".to_string()],
         false
@@ -172,6 +185,13 @@ fn caller_validation_checks_firefox_and_rejects_random_callers() {
         false
     ));
 
+    assert!(is_allowed_caller(
+        &[
+            exe.clone(),
+            "chrome-extension://oinemcpmkkflojighiaoanmgghbfnkma/".to_string(),
+        ],
+        false
+    ));
     let valid_dev_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/".to_string();
     assert!(is_allowed_caller(&[exe, valid_dev_origin], true));
 }

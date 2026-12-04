@@ -26,6 +26,7 @@ const USAGE: &str = "usage: xsecure status | list | import <file> | export <id> 
        xsecure add-openconnect <host[:port]> [--protocol anyconnect|gp|fortinet|pulse|nc|f5|array] [--user <u>] [--pass <p>] [--authgroup <g>] [--servercert <pin>] [--name <n>]
        xsecure subs add <name> <url> [user-agent] | subs list | subs remove <id> | subs refresh [id]
        xsecure ping [id...] | urltest [id...] | killswitch on|off|status | proxy-port [auto|<1024-65535>]
+       xsecure tun-stack [mixed|system|gvisor]
        xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]
        xsecure version | --version | -V";
 
@@ -590,6 +591,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 Some(p) => println!("proxy port: {p}"),
                 None => println!("proxy port: auto"),
             }
+        }
+        ["tun-stack"] => {
+            let s: ipc::Settings = parse(Client::open()?.call("settings.get", json!({}))?)?;
+            println!("tun stack: {}", s.tun_stack);
+        }
+        ["tun-stack", v @ ("mixed" | "system" | "gvisor")] => {
+            let mut c = Client::open()?;
+            let mut s: ipc::Settings = parse(c.call("settings.get", json!({}))?)?;
+            s.tun_stack = (*v).to_string();
+            c.call("settings.set", serde_json::to_value(s).unwrap())?;
+            println!("tun stack: {v}");
+        }
+        ["tun-stack", other] => {
+            return Err(format!("unknown tun stack '{other}': expected 'mixed', 'system', or 'gvisor'"));
         }
         ["match", host] => {
             let r: ipc::RouteMatchResult = parse(Client::open()?.call("routing.match", json!({ "host": host }))?)?;

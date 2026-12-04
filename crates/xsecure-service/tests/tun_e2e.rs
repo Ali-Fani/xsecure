@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #![cfg(windows)]
-//! TUN end to end. Needs `XSECURE_E2E=1` and an elevated shell; otherwise prints SKIPPED.
+//! TUN end to end. Needs `XSECURE_E2E=1` and an elevated shell; otherwise prints `SKIP:`.
 //!   `$env:XSECURE_E2E=1; cargo test -p xsecure-service --test tun_e2e -- --nocapture`
 
 use std::io::{Read, Write};
@@ -14,6 +14,19 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_Q
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use xsecure_core::{ConnectMode, SplitMode, SplitTunnel, parse_link};
 use xsecure_service::supervisor::{EngineState, Supervisor};
+
+/// Prints `SKIP: <reason>` and returns. Panics instead (`required prerequisite missing in CI`)
+/// when `XSECURE_REQUIRE_E2E=1`, or when `ci_required` and `CI=true` with `XSECURE_E2E=1`.
+/// Rules are documented in docs/testing.md ("Skipped tests"). Duplicated per test file on purpose.
+fn skip_or_fail(reason: &str, ci_required: bool) {
+    let env = |k: &str| std::env::var(k).ok();
+    let strict = env("XSECURE_REQUIRE_E2E").as_deref() == Some("1")
+        || (ci_required && env("CI").as_deref() == Some("true") && env("XSECURE_E2E").as_deref() == Some("1"));
+    if strict {
+        panic!("required prerequisite missing in CI: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+}
 
 fn is_elevated() -> bool {
     let mut t: HANDLE = std::ptr::null_mut();
@@ -69,10 +82,11 @@ fn http_get(host: &str, path: &str) -> Result<String, String> {
 #[test]
 fn tun_traffic_flows_and_adapter_cleans_up() {
     if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
+        skip_or_fail("XSECURE_E2E!=1 (tun_e2e)", false);
         return;
     }
     if !is_elevated() {
-        eprintln!("SKIPPED-NOT-ELEVATED: tun_e2e needs an Administrator shell");
+        eprintln!("SKIP: not elevated (tun_e2e needs an Administrator shell)");
         return;
     }
     let engine = std::env::var_os("XSECURE_ENGINE_DIR")

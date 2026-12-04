@@ -3,15 +3,24 @@
 //! Persistent state (ADR 0003): `<dir>/state.bin`, DPAPI machine-scope encrypted on Windows,
 //! written atomically (tmp + rename).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use xsecure_core::{Profile, SplitTunnel, parse_many};
 
 /// Cap on pasted/subscription input (docs/architecture.md test gaps).
 pub const MAX_INPUT: usize = 4 * 1024 * 1024;
+/// Hard cap on stored profiles across imports and subscription refreshes.
+pub const MAX_PROFILES: usize = 10_000;
+/// Corrupt `state.bin` copies kept in the store directory; older ones are deleted.
+const MAX_QUARANTINED: usize = 3;
+const STATE_FILE: &str = "state.bin";
+/// Copy of the previous good `state.bin`, used when the main file cannot be decoded.
+const BAK_FILE: &str = "state.bin.bak";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredProfile {
@@ -63,6 +72,8 @@ pub struct Settings {
     pub last_profile_id: Option<String>,
     #[serde(default)]
     pub last_mode: Option<xsecure_ipc::Mode>,
+    #[serde(default = "xsecure_ipc::default_tun_stack")]
+    pub tun_stack: String,
 }
 
 impl Default for Settings {
@@ -78,6 +89,7 @@ impl Default for Settings {
             proxy_port: None,
             last_profile_id: None,
             last_mode: None,
+            tun_stack: xsecure_ipc::default_tun_stack(),
         }
     }
 }
@@ -95,6 +107,7 @@ impl From<&Settings> for xsecure_ipc::Settings {
             proxy_port: s.proxy_port,
             last_profile_id: s.last_profile_id.clone(),
             last_mode: s.last_mode,
+            tun_stack: s.tun_stack.clone(),
         }
     }
 }
@@ -113,6 +126,9 @@ pub struct State {
 pub struct Store {
     dir: PathBuf,
     state: State,
+    /// True when `state.bin` on disk is known-good (loaded, or absent). False after recovering
+    /// from `.bak`: the bad main file must not be rotated into `.bak` on the next save.
+    main_verified: bool,
 }
 
 /// Random 128-bit id as 32 hex chars.
@@ -126,8 +142,58 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-fn same_endpoint_and_proto(a: &Profile, b: &Profile) -> bool {
-    a.server == b.server && a.port == b.port && a.protocol == b.protocol
+/// Dedup key. `Protocol` has no `Hash`, so its `Debug` form (stable, unit-like variants) stands in.
+fn endpoint_key(p: &Profile) -> (String, u16, String) {
+    (p.server.clone(), p.port, format!("{:?}", p.protocol))
+}
+
+fn over_limit_msg(skipped: usize) -> String {
+    format!("skipped {skipped} profiles over the {MAX_PROFILES} profile limit")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn decode(raw: &[u8]) -> io::Result<State> {
+    let json = unprotect(raw)?;
+    serde_json::from_slice(&json).map_err(|e| invalid(e.to_string()))
+}
+
+/// Writes `dir/name` via `name.tmp` + rename. The new file inherits the protected `dir` DACL,
+/// same as `state.bin`.
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut f = File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, dir.join(name))
+}
+
+/// Moves the undecodable `state.bin` aside to `state.bin.corrupt-<unix-seconds>`.
+fn quarantine(dir: &Path) -> io::Result<PathBuf> {
+    let dst = dir.join(format!("{STATE_FILE}.corrupt-{}", unix_now()));
+    fs::rename(dir.join(STATE_FILE), &dst)?;
+    prune_quarantine(dir, MAX_QUARANTINED)?;
+    Ok(dst)
+}
+
+/// Keeps the `keep` newest `state.bin.corrupt-<ts>` files, deleting the rest.
+fn prune_quarantine(dir: &Path, keep: usize) -> io::Result<()> {
+    let prefix = format!("{STATE_FILE}.corrupt-");
+    let mut files: Vec<(u64, PathBuf)> = fs::read_dir(dir)?
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let ts: u64 = e.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok()?;
+            Some((ts, e.path()))
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
 }
 
 impl Store {
@@ -152,27 +218,47 @@ impl Store {
         &self.dir
     }
 
+    /// I/O errors (other than NotFound) fail the load. A file that cannot be decrypted or parsed
+    /// falls back to `state.bin.bak`, then to quarantine + empty state, so the service still
+    /// starts (persistent WFP filters must not keep the machine offline).
     fn load(dir: PathBuf) -> io::Result<Self> {
-        let state = match fs::read(dir.join("state.bin")) {
-            Ok(raw) => {
-                let json = unprotect(&raw)?;
-                serde_json::from_slice(&json).map_err(|e| invalid(e.to_string()))?
+        let raw = match fs::read(dir.join(STATE_FILE)) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { dir, state: State::default(), main_verified: true });
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self { dir, state })
+        if let Ok(state) = decode(&raw) {
+            return Ok(Self { dir, state, main_verified: true });
+        }
+        if let Some(state) = fs::read(dir.join(BAK_FILE)).ok().and_then(|b| decode(&b).ok()) {
+            crate::log_warn!("state.bin could not be decrypted or parsed; recovered from state.bin.bak");
+            return Ok(Self { dir, state, main_verified: false });
+        }
+        match quarantine(&dir) {
+            Ok(path) => crate::log_warn!(
+                "state.bin could not be decrypted or parsed; quarantined as {}; starting with empty state",
+                path.display()
+            ),
+            Err(e) => crate::log_error!("state.bin is corrupt and could not be quarantined ({e}); starting with empty state"),
+        }
+        Ok(Self { dir, state: State::default(), main_verified: true })
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
         let json = serde_json::to_vec(&self.state).map_err(|e| invalid(e.to_string()))?;
         let blob = protect(&json)?;
-        let tmp = self.dir.join("state.bin.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(&blob)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.dir.join("state.bin"))
+        if self.main_verified
+            && let Ok(previous) = fs::read(self.dir.join(STATE_FILE))
+            && let Err(e) = write_atomic(&self.dir, BAK_FILE, &previous)
+        {
+            // Backup is best effort: a failed copy must not block the state save.
+            crate::log_error!("could not refresh state.bin.bak: {e}");
+        }
+        write_atomic(&self.dir, STATE_FILE, &blob)?;
+        self.main_verified = true;
+        Ok(())
     }
 
     /// Run `f` on the state; on a failed save, restore the previous in-memory state.
@@ -186,46 +272,66 @@ impl Store {
         Ok(out)
     }
 
-    /// Returns (added ids, per-link error messages). Does not deduplicate.
+    /// Returns (added ids, per-link error messages). Does not deduplicate. Profiles beyond
+    /// `MAX_PROFILES` are skipped and reported as an error message.
     pub fn add_from_links(&mut self, text: &str) -> io::Result<(Vec<String>, Vec<String>)> {
         if text.len() > MAX_INPUT {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "input exceeds 4 MiB"));
         }
         let (ok, bad) = parse_many(text);
-        let ids = self.mutate(|s| {
-            ok.into_iter()
+        let (ids, skipped) = self.mutate(|s| {
+            let room = MAX_PROFILES.saturating_sub(s.profiles.len());
+            let skipped = ok.len().saturating_sub(room);
+            let ids = ok
+                .into_iter()
+                .take(room)
                 .map(|profile| {
                     let id = new_id();
                     s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
                     id
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (ids, skipped)
         })?;
-        Ok((ids, bad.iter().map(|e| e.to_string()).collect()))
+        let mut errors: Vec<String> = bad.iter().map(|e| e.to_string()).collect();
+        if skipped > 0 {
+            errors.push(over_limit_msg(skipped));
+        }
+        Ok((ids, errors))
     }
 
     /// Import links while skipping profiles whose endpoint + protocol already exist in the store.
-    /// Returns `(added_ids, errors, duplicate_count)`.
+    /// Returns `(added_ids, errors, duplicate_count)`; profiles beyond `MAX_PROFILES` are skipped
+    /// and reported in `errors`.
     pub fn import_links(&mut self, text: &str) -> io::Result<(Vec<String>, Vec<String>, usize)> {
         if text.len() > MAX_INPUT {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "input exceeds 4 MiB"));
         }
         let (ok, bad) = parse_many(text);
-        let (ids, dups) = self.mutate(|s| {
+        let (ids, dups, skipped) = self.mutate(|s| {
+            let mut keys: HashSet<_> = s.profiles.iter().map(|p| endpoint_key(&p.profile)).collect();
             let mut added = Vec::new();
-            let mut dups = 0usize;
+            let (mut dups, mut skipped) = (0usize, 0usize);
             for profile in ok {
-                if s.profiles.iter().any(|existing| same_endpoint_and_proto(&existing.profile, &profile)) {
+                if !keys.insert(endpoint_key(&profile)) {
                     dups += 1;
+                    continue;
+                }
+                if s.profiles.len() >= MAX_PROFILES {
+                    skipped += 1;
                     continue;
                 }
                 let id = new_id();
                 s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
                 added.push(id);
             }
-            (added, dups)
+            (added, dups, skipped)
         })?;
-        Ok((ids, bad.iter().map(|e| e.to_string()).collect(), dups))
+        let mut errors: Vec<String> = bad.iter().map(|e| e.to_string()).collect();
+        if skipped > 0 {
+            errors.push(over_limit_msg(skipped));
+        }
+        Ok((ids, errors, dups))
     }
 
     pub fn list(&self) -> &[StoredProfile] {
@@ -294,7 +400,8 @@ impl Store {
     }
 
     /// Records a refresh outcome in one atomic save: on `Ok` the subscription's profiles are
-    /// replaced; on `Err` they are kept and only `last_error` changes. `Ok(None)` = id vanished.
+    /// replaced (profiles beyond `MAX_PROFILES` are skipped and noted in `last_error`); on `Err`
+    /// they are kept and only `last_error` changes. `Ok(None)` = id vanished.
     pub fn apply_refresh(&mut self, id: &str, result: Result<Vec<Profile>, String>, now: u64) -> io::Result<Option<usize>> {
         self.mutate(|s| {
             let sub = s.subscriptions.iter_mut().find(|x| x.id == id)?;
@@ -304,17 +411,20 @@ impl Store {
                     Some(sub.profile_ids.len())
                 }
                 Ok(profiles) => {
-                    let old = std::mem::take(&mut sub.profile_ids);
+                    let old: HashSet<String> = std::mem::take(&mut sub.profile_ids).into_iter().collect();
                     let group = Some(sub.name.clone());
+                    s.profiles.retain(|p| !old.contains(&p.id));
+                    let room = MAX_PROFILES.saturating_sub(s.profiles.len());
+                    let skipped = profiles.len().saturating_sub(room);
                     let new: Vec<StoredProfile> = profiles
                         .into_iter()
+                        .take(room)
                         .map(|profile| StoredProfile { id: new_id(), profile, group: group.clone() })
                         .collect();
                     sub.profile_ids = new.iter().map(|p| p.id.clone()).collect();
-                    sub.last_error = None;
+                    sub.last_error = (skipped > 0).then(|| over_limit_msg(skipped));
                     sub.last_updated_unix = Some(now);
                     let n = new.len();
-                    s.profiles.retain(|p| !old.contains(&p.id));
                     s.profiles.extend(new);
                     Some(n)
                 }
@@ -684,5 +794,89 @@ mod tests {
         assert_eq!(st.routing().1, Some("r1"));
         assert!(st.remove_routing("r1").unwrap());
         assert_eq!(st.routing().1, None);
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("xsecure-store-{tag}-{}", new_id()))
+    }
+
+    fn quarantined(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("state.bin.corrupt-"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn corrupt_state_is_quarantined_and_store_starts_empty() {
+        let dir = tmp_dir("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(STATE_FILE), b"not a valid state blob").unwrap();
+        let mut st = Store::open(dir.clone()).unwrap();
+        assert!(st.list().is_empty());
+        assert_eq!(quarantined(&dir).len(), 1);
+        assert!(!dir.join(STATE_FILE).exists());
+        st.add_from_links("trojan://pw@example.com:443#a").unwrap();
+        assert_eq!(Store::open(dir).unwrap().list().len(), 1);
+    }
+
+    #[test]
+    fn good_bak_is_used_when_main_is_corrupt() {
+        let dir = tmp_dir("bak");
+        let mut st = Store::open(dir.clone()).unwrap();
+        st.add_from_links("trojan://pw@example.com:443#a").unwrap();
+        st.add_from_links("trojan://pw@example.com:444#b").unwrap();
+        drop(st);
+        assert!(dir.join(BAK_FILE).exists());
+        fs::write(dir.join(STATE_FILE), b"garbage").unwrap();
+
+        let mut st = Store::open(dir.clone()).unwrap();
+        assert_eq!(st.list().len(), 1);
+        assert!(quarantined(&dir).is_empty());
+        // The corrupt main file must not overwrite the good backup on the next save.
+        st.add_from_links("trojan://pw@example.com:445#c").unwrap();
+        let bak = decode(&fs::read(dir.join(BAK_FILE)).unwrap()).unwrap();
+        assert_eq!(bak.profiles.len(), 1);
+    }
+
+    #[test]
+    fn old_quarantine_files_are_pruned_to_three() {
+        let dir = tmp_dir("prune");
+        fs::create_dir_all(&dir).unwrap();
+        for ts in [1000u64, 1001, 1002, 1003, 1004] {
+            fs::write(dir.join(format!("state.bin.corrupt-{ts}")), b"x").unwrap();
+        }
+        fs::write(dir.join(STATE_FILE), b"garbage").unwrap();
+        Store::open(dir.clone()).unwrap();
+        let q = quarantined(&dir);
+        assert_eq!(q.len(), MAX_QUARANTINED, "{q:?}");
+        for old in ["1000", "1001", "1002"] {
+            assert!(!dir.join(format!("state.bin.corrupt-{old}")).exists());
+        }
+        assert!(dir.join("state.bin.corrupt-1003").exists());
+        assert!(dir.join("state.bin.corrupt-1004").exists());
+    }
+
+    #[test]
+    fn profile_cap_is_enforced_on_add_import_and_refresh() {
+        let mut st = Store::open(tmp_dir("cap")).unwrap();
+        let text = "trojan://pw@example.com:443#x\n".repeat(MAX_PROFILES - 2);
+        let (ids, errs) = st.add_from_links(&text).unwrap();
+        assert_eq!((ids.len(), errs.len()), (MAX_PROFILES - 2, 0));
+
+        let (added, errs, dups) = st
+            .import_links("trojan://pw@a.example.com:443#1\ntrojan://pw@b.example.com:443#2\ntrojan://pw@c.example.com:443#3\n")
+            .unwrap();
+        assert_eq!((added.len(), dups), (2, 0));
+        assert_eq!(errs, vec![over_limit_msg(1)]);
+        assert_eq!(st.list().len(), MAX_PROFILES);
+
+        let sub = st.add_subscription("s".into(), "https://sub.example.com/x".into()).unwrap();
+        assert_eq!(st.apply_refresh(&sub, Ok(vec![prof("a")]), 1).unwrap(), Some(0));
+        assert_eq!(st.subscription(&sub).unwrap().last_error, Some(over_limit_msg(1)));
+        assert_eq!(st.list().len(), MAX_PROFILES);
     }
 }

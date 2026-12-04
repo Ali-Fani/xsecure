@@ -5,6 +5,12 @@ pub mod log;
 pub mod ipc_server;
 pub mod store;
 #[cfg(windows)]
+pub mod routes;
+#[cfg(windows)]
+pub mod kernel_tunnel;
+#[cfg(windows)]
+pub mod split_driver;
+#[cfg(windows)]
 pub mod subscriptions;
 #[cfg(windows)]
 pub mod supervisor;

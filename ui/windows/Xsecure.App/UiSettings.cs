@@ -31,6 +31,9 @@ public sealed class UiSettings
     public bool AutoSetSystemProxy { get; set; } = true;
     public string SystemProxyBypass { get; set; } = DefaultProxyBypass;
 
+    /// <summary>"system", "light" or "dark".</summary>
+    public string Theme { get; set; } = "system";
+
     public static void Save()
     {
         try
@@ -60,6 +63,8 @@ public sealed class UiSettings
                     loaded.Language = loaded.Language == "fa" ? "fa" : "en";
                     if (string.IsNullOrWhiteSpace(loaded.SystemProxyBypass))
                         loaded.SystemProxyBypass = DefaultProxyBypass;
+                    var theme = (loaded.Theme ?? "").Trim().ToLowerInvariant();
+                    loaded.Theme = theme is "light" or "dark" ? theme : "system";
                     return loaded;
                 }
             }

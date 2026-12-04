@@ -2,7 +2,7 @@
 
 //! Split-tunneling model, per ADR 0005 (`docs/adr/0005-split-tunneling-model.md`).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,37 +64,52 @@ fn normalize_host(host: &str) -> (Option<IpAddr>, String) {
     (None, h)
 }
 
+/// Strict prefix length: ASCII digits only, so `+8` and empty strings are rejected (as in validation).
+fn parse_prefix(p: &str, max: u32) -> Option<u32> {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse::<u32>().ok().filter(|&n| n <= max)
+}
+
 fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
     let (net_s, prefix_s) = match cidr.split_once('/') {
         Some((n, p)) => (n.trim(), Some(p.trim())),
         None => (cidr.trim(), None),
     };
-    let Ok(net) = net_s.parse::<IpAddr>() else { return false };
-    match (ip, net) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => {
-            let prefix: u32 = match prefix_s {
-                Some(p) => match p.parse::<u32>() {
-                    Ok(n) if n <= 32 => n,
-                    _ => return false,
-                },
-                None => 32,
-            };
+    // Parse the network only as the host's family: a cross-family CIDR can never match.
+    match ip {
+        IpAddr::V4(a) => {
+            let Ok(b) = net_s.parse::<Ipv4Addr>() else { return false };
+            let Some(prefix) = prefix_s.map_or(Some(32), |p| parse_prefix(p, 32)) else { return false };
             let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
             (u32::from(a) & mask) == (u32::from(b) & mask)
         }
-        (IpAddr::V6(a), IpAddr::V6(b)) => {
-            let prefix: u32 = match prefix_s {
-                Some(p) => match p.parse::<u32>() {
-                    Ok(n) if n <= 128 => n,
-                    _ => return false,
-                },
-                None => 128,
-            };
+        IpAddr::V6(a) => {
+            let Ok(b) = net_s.parse::<Ipv6Addr>() else { return false };
+            let Some(prefix) = prefix_s.map_or(Some(128), |p| parse_prefix(p, 128)) else { return false };
             let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
             (u128::from(a) & mask) == (u128::from(b) & mask)
         }
-        _ => false,
     }
+}
+
+fn first_cidr_rule(split: &SplitTunnel, ip: IpAddr) -> Option<String> {
+    split.ips.iter().find(|c| ip_in_cidr(ip, c)).map(|c| format!("ip:{c}"))
+}
+
+/// `norm` (already lowercase) equals `v` or ends with `.v`. `v` must be non-empty.
+fn suffix_matches(norm: &str, v: &str) -> bool {
+    let (nb, vb) = (norm.as_bytes(), v.as_bytes());
+    nb.len() >= vb.len()
+        && nb[nb.len() - vb.len()..].eq_ignore_ascii_case(vb)
+        && (nb.len() == vb.len() || nb[nb.len() - vb.len() - 1] == b'.')
+}
+
+/// ASCII case-insensitive substring. `needle` must be non-empty.
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Evaluates how `host` (domain or IP literal, optionally with port/trailing dot) would be
@@ -107,12 +122,8 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
     };
 
     let (ip, norm) = normalize_host(host);
-    if let Some(ip_addr) = ip {
-        for cidr in &split.ips {
-            if ip_in_cidr(ip_addr, cidr) {
-                return RouteMatch { outbound: matched_out.into(), rule: Some(format!("ip:{cidr}")) };
-            }
-        }
+    if let Some(rule) = ip.and_then(|a| first_cidr_rule(split, a)) {
+        return RouteMatch { outbound: matched_out.into(), rule: Some(rule) };
     }
 
     let mut first_regex: Option<&str> = None;
@@ -120,20 +131,20 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         for d in &split.domains {
             match d {
                 DomainMatch::Exact(v) => {
-                    let v_norm = v.trim().trim_end_matches('.').to_ascii_lowercase();
-                    if !v_norm.is_empty() && norm == v_norm {
+                    let v_t = v.trim().trim_end_matches('.');
+                    if !v_t.is_empty() && norm.eq_ignore_ascii_case(v_t) {
                         return RouteMatch { outbound: matched_out.into(), rule: Some(format!("exact:{v}")) };
                     }
                 }
                 DomainMatch::Suffix(v) => {
-                    let v_norm = v.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-                    if !v_norm.is_empty() && (norm == v_norm || norm.ends_with(&format!(".{v_norm}"))) {
+                    let v_t = v.trim().trim_start_matches('.').trim_end_matches('.');
+                    if !v_t.is_empty() && suffix_matches(&norm, v_t) {
                         return RouteMatch { outbound: matched_out.into(), rule: Some(format!("suffix:{v}")) };
                     }
                 }
                 DomainMatch::Keyword(v) => {
-                    let v_norm = v.trim().to_ascii_lowercase();
-                    if !v_norm.is_empty() && norm.contains(&v_norm) {
+                    let v_t = v.trim();
+                    if !v_t.is_empty() && contains_ascii_ci(&norm, v_t) {
                         return RouteMatch { outbound: matched_out.into(), rule: Some(format!("keyword:{v}")) };
                     }
                 }
@@ -150,14 +161,15 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         return RouteMatch { outbound: "unknown".into(), rule: Some(format!("regex:{pat}")) };
     }
 
-    if !split.geoip.is_empty() || !split.geosite.is_empty() {
-        let mut parts = Vec::with_capacity(split.geoip.len() + split.geosite.len());
-        for g in &split.geoip {
-            parts.push(format!("geoip:{g}"));
-        }
-        for g in &split.geosite {
-            parts.push(format!("geosite:{g}"));
-        }
+    // `private` is dropped at validation/build (the fixed ip_is_private rule covers it), so it is not a geo list.
+    let parts: Vec<String> = split
+        .geoip
+        .iter()
+        .filter(|g| g.as_str() != "private")
+        .map(|g| format!("geoip:{g}"))
+        .chain(split.geosite.iter().map(|g| format!("geosite:{g}")))
+        .collect();
+    if !parts.is_empty() {
         return RouteMatch { outbound: "unknown".into(), rule: Some(parts.join(",")) };
     }
 

@@ -7,21 +7,29 @@
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <div class="app">
-    <header class="header">
-      <div class="brand">
-        <img src="icons/icon-48.png" alt="xsecure" class="brand-icon" />
-        <div>
-          <div class="brand-title" data-i18n="appName">xsecure</div>
+  <div class="shell">
+    <!-- Pinned Top Connection Header -->
+    <header class="top-header">
+      <div class="header-left">
+        <div class="brand-wrap">
+          <img src="icons/icon-48.png" alt="xsecure" class="brand-icon" />
+          <span id="status-dot" class="status-dot dot-muted" aria-hidden="true"></span>
+        </div>
+        <div class="header-meta">
+          <div class="header-title-row">
+            <span class="brand-title" data-i18n="appName">xsecure</span>
+            <span id="status-pill" class="pill pill-muted">…</span>
+          </div>
+          <div id="active-server-line" class="server-subtitle"></div>
           <div id="traffic-line" class="traffic-line">0 B/s ↑ · 0 B/s ↓</div>
         </div>
       </div>
-      <div class="header-actions">
-        <span id="status-pill" class="pill pill-muted">…</span>
-        <button id="lang-btn" class="btn-ghost" type="button">FA</button>
+      <div class="header-right">
+        <button id="connect-btn" class="btn btn-connect" type="button">Connect</button>
       </div>
     </header>
 
+    <!-- Collapsible Warning & Import Confirmation -->
     <section id="banner-warning" class="banner banner-warn hidden"></section>
 
     <section id="import-banner" class="card card-import hidden">
@@ -34,77 +42,194 @@
       </div>
     </section>
 
-    <section class="card">
-      <div class="connect-row">
-        <button id="connect-btn" class="btn btn-primary btn-connect" type="button">Connect</button>
-        <select id="mode-select" class="select select-mode" aria-label="Mode">
-          <option value="tun" data-i18n="modeTun">TUN</option>
-          <option value="system_proxy" data-i18n="modeSystemProxy">System proxy</option>
-          <option value="browser_only" data-i18n="modeBrowserOnly">Browser only</option>
-        </select>
-      </div>
-    </section>
+    <!-- 3-Tab Segmented Navigation -->
+    <nav class="tab-bar" role="tablist" aria-label="Sections">
+      <button id="tab-btn-site" class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="site">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M10 2.5L16 5V9.8C16 13.5 13.4 16.7 10 17.7C6.6 16.7 4 13.5 4 9.8V5L10 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <span data-i18n="tabSite">Site</span>
+        <span id="tab-site-badge" class="tab-badge hidden">0</span>
+      </button>
+      <button id="tab-btn-servers" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="servers">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="3" y="3.5" width="14" height="5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="3" y="11.5" width="14" height="5" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+          <circle cx="6" cy="6" r="0.9" fill="currentColor"/>
+          <circle cx="6" cy="14" r="0.9" fill="currentColor"/>
+        </svg>
+        <span data-i18n="tabServers">Servers</span>
+      </button>
+      <button id="tab-btn-settings" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="settings">
+        <svg class="tab-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M4 6H16M4 10H16M4 14H16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="7" cy="6" r="1.6" fill="var(--bg)" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="13" cy="10" r="1.6" fill="var(--bg)" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="8" cy="14" r="1.6" fill="var(--bg)" stroke="currentColor" stroke-width="1.5"/>
+        </svg>
+        <span data-i18n="tabSettings">Settings</span>
+      </button>
+    </nav>
 
-    <section class="card">
-      <div class="section-header">
-        <span class="section-title" data-i18n="serverLabel">Server</span>
-        <button id="ping-btn" class="btn-ghost" type="button" data-i18n="pingBtn">Ping</button>
-      </div>
-      <div class="filter-row">
-        <select id="group-select" class="select" aria-label="Group"></select>
-        <input id="server-search" class="input" type="search" />
-      </div>
-      <div id="server-list" class="server-list" role="listbox"></div>
-    </section>
-
-    <section class="card">
-      <div class="section-header">
-        <label class="section-title" for="routing-select" data-i18n="routingProfileLabel">Routing profile</label>
-      </div>
-      <select id="routing-select" class="select full-width"></select>
-    </section>
-
-    <section id="site-card" class="card">
-      <div class="section-header">
-        <span class="section-title" data-i18n="currentSiteTitle">Current site</span>
-        <button id="scope-toggle" class="btn-ghost" type="button"></button>
-      </div>
-      <div id="site-empty" class="muted-text hidden" data-i18n="noSiteHint"></div>
-      <div id="site-controls">
-        <div class="site-host-row">
-          <span id="site-host" class="site-host"></span>
-          <span id="site-route-pill" class="pill pill-muted"></span>
+    <!-- Tab Panels -->
+    <main class="tab-content">
+      <!-- TAB 1: SITE & SPLIT TUNNELING -->
+      <section id="panel-site" class="tab-panel" role="tabpanel">
+        <!-- Routing Profile Bar -->
+        <div class="profile-bar">
+          <label class="profile-bar-label" for="routing-select" data-i18n="routingProfileLabel">Routing profile</label>
+          <select id="routing-select" class="select select-compact"></select>
         </div>
-        <div id="site-rule-detail" class="muted-text"></div>
-        <div class="row-actions">
-          <button id="site-vpn-btn" class="btn btn-secondary" type="button" data-i18n="btnViaVpn">Via VPN</button>
-          <button id="site-direct-btn" class="btn btn-secondary" type="button" data-i18n="btnDirect">Direct</button>
+
+        <!-- Current Site Hero Card -->
+        <div id="site-card" class="card hero-card">
+          <div id="site-empty" class="muted-text hidden" data-i18n="noSiteHint"></div>
+          <div id="site-controls" class="site-controls">
+            <div class="site-top-row">
+              <div class="site-host-wrap">
+                <span id="site-host" class="site-host"></span>
+                <span id="site-route-pill" class="pill pill-muted"></span>
+              </div>
+              <div class="segmented-sm" role="group" aria-label="Match scope">
+                <button id="scope-domain-btn" class="seg-btn active" type="button" data-i18n="registrableDomain">Domain</button>
+                <button id="scope-exact-btn" class="seg-btn" type="button" data-i18n="exactHost">Exact host</button>
+              </div>
+            </div>
+            <div id="site-rule-detail" class="rule-chip-row"></div>
+            <div class="row-actions">
+              <button id="site-vpn-btn" class="btn btn-vpn" type="button" data-i18n="btnViaVpn">Via VPN</button>
+              <button id="site-direct-btn" class="btn btn-direct" type="button" data-i18n="btnDirect">Direct</button>
+            </div>
+            <div class="feedback-row">
+              <span id="site-feedback" class="feedback-text"></span>
+              <button id="site-reload-btn" class="btn-ghost hidden" type="button" data-i18n="reloadTabBtn">Reload tab</button>
+            </div>
+          </div>
         </div>
-        <div id="site-feedback" class="feedback-text"></div>
-      </div>
-    </section>
 
-    <section class="card">
-      <div class="section-header">
-        <span class="section-title" data-i18n="relatedDomainsTitle">Related domains</span>
-        <button id="enable-related-btn" class="btn-ghost hidden" type="button" data-i18n="enableRelatedBtn">Track tab domains</button>
-      </div>
-      <div id="related-list" class="related-list"></div>
-    </section>
+        <!-- Per-Site Extension Rule Memory & Revert Strip -->
+        <div id="site-memory-bar" class="memory-bar hidden">
+          <div class="memory-info">
+            <span class="memory-label" data-i18n="extRulesMemoryPrefix">Set by extension:</span>
+            <span id="memory-summary" class="memory-summary"></span>
+          </div>
+          <button id="revert-site-btn" class="btn-ghost btn-revert" type="button" data-i18n="revertBtn">Revert</button>
+        </div>
 
-    <section class="card toggles-card">
-      <label class="toggle-row">
-        <span data-i18n="browserOnlyToggle">Browser-only SOCKS5 proxy</span>
-        <input id="toggle-browser-only" type="checkbox" />
-      </label>
-      <label class="toggle-row">
-        <span data-i18n="webrtcToggle">WebRTC leak protection</span>
-        <input id="toggle-webrtc" type="checkbox" />
-      </label>
-    </section>
-    <footer class="popup-footer">
-      <span id="ext-version" class="ext-version"></span>
-    </footer>
+        <!-- Grouped Page Domains & Subdomains Inspector -->
+        <div id="inspector-card" class="card inspector-card">
+          <div class="section-header">
+            <span class="section-title" data-i18n="pageDomainsTitle">Page domains &amp; subdomains</span>
+            <button id="enable-related-btn" class="btn-ghost hidden" type="button" data-i18n="enableRelatedBtn">Track tab domains</button>
+          </div>
+
+          <div class="inspector-toolbar">
+            <div class="filter-pills">
+              <button id="filter-all-btn" class="pill-filter active" type="button" data-filter="all">All</button>
+              <button id="filter-failed-btn" class="pill-filter" type="button" data-filter="failed">Failed</button>
+              <button id="filter-conflicts-btn" class="pill-filter" type="button" data-filter="conflicts">Conflicts</button>
+            </div>
+            <div class="bulk-select-links">
+              <button id="sel-recommended-btn" class="link-btn" type="button" data-i18n="selectRecommended">Recommended</button>
+              <button id="sel-all-btn" class="link-btn" type="button" data-i18n="selectAll">All</button>
+              <button id="sel-none-btn" class="link-btn" type="button" data-i18n="selectNone">None</button>
+            </div>
+          </div>
+
+          <div id="domain-tree" class="domain-tree"></div>
+
+          <!-- Suggested Companion Domains -->
+          <div id="companions-section" class="companions-section hidden">
+            <div class="companions-title" data-i18n="companionsTitle">Suggested companions</div>
+            <div id="companions-chips" class="companions-chips"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SERVERS & MODE -->
+      <section id="panel-servers" class="tab-panel hidden" role="tabpanel">
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title" data-i18n="modeLabel">Mode</span>
+          </div>
+          <div id="mode-segmented" class="segmented-mode" role="group" aria-label="Mode">
+            <button class="seg-mode-btn" type="button" data-mode="tun" data-i18n="modeTun">TUN</button>
+            <button class="seg-mode-btn" type="button" data-mode="system_proxy" data-i18n="modeSystemProxy">System proxy</button>
+            <button class="seg-mode-btn" type="button" data-mode="browser_only" data-i18n="modeBrowserOnly">Browser only</button>
+          </div>
+        </div>
+
+        <div class="card servers-card">
+          <div class="section-header">
+            <span class="section-title" data-i18n="serverLabel">Server</span>
+            <button id="ping-btn" class="btn-ghost" type="button" data-i18n="pingBtn">Ping</button>
+          </div>
+          <div class="filter-row">
+            <select id="group-select" class="select" aria-label="Group"></select>
+            <input id="server-search" class="input" type="search" />
+          </div>
+          <div id="server-list" class="server-list" role="listbox"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SETTINGS -->
+      <section id="panel-settings" class="tab-panel hidden" role="tabpanel">
+        <div class="card settings-card">
+          <label class="switch-row">
+            <div class="switch-copy">
+              <div class="switch-title" data-i18n="browserOnlyToggle">Browser-only SOCKS5 proxy</div>
+              <div class="switch-desc" data-i18n="browserOnlyDesc"></div>
+            </div>
+            <span class="switch">
+              <input id="toggle-browser-only" type="checkbox" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+          <div class="divider"></div>
+          <label class="switch-row">
+            <div class="switch-copy">
+              <div class="switch-title" data-i18n="webrtcToggle">WebRTC leak protection</div>
+              <div class="switch-desc" data-i18n="webrtcDesc"></div>
+            </div>
+            <span class="switch">
+              <input id="toggle-webrtc" type="checkbox" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="card settings-card">
+          <div class="setting-kv">
+            <span class="setting-k" data-i18n="languageLabel">Language</span>
+            <button id="lang-btn" class="btn-ghost" type="button">FA</button>
+          </div>
+          <div class="divider"></div>
+          <div class="setting-kv">
+            <span class="setting-k" data-i18n="shortcutLabel">Toggle shortcut</span>
+            <kbd class="kbd-chip">Alt+Shift+X</kbd>
+          </div>
+          <div class="divider"></div>
+          <div class="setting-kv">
+            <span class="setting-k" data-i18n="nativeStatusLabel">Native host</span>
+            <span id="native-status-text" class="setting-v"></span>
+          </div>
+        </div>
+
+        <footer class="popup-footer">
+          <span class="muted-text">xsecure extension</span>
+          <span id="ext-version" class="ext-version"></span>
+        </footer>
+      </section>
+    </main>
+
+    <!-- Sticky Bulk Action Bar (Site tab when >=1 domain selected) -->
+    <div id="bulk-bar" class="bulk-bar hidden">
+      <span id="bulk-count" class="bulk-count"></span>
+      <div class="bulk-actions">
+        <button id="bulk-vpn-btn" class="btn btn-vpn btn-sm" type="button" data-i18n="btnViaVpn">Via VPN</button>
+        <button id="bulk-direct-btn" class="btn btn-direct btn-sm" type="button" data-i18n="btnDirect">Direct</button>
+      </div>
+    </div>
   </div>
   <script type="module" src="popup.js"></script>
 </body>

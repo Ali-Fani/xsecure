@@ -17,6 +17,8 @@ public sealed class TrayIcon : IDisposable
     private const uint WmLButtonDblClk = 0x0203;
     private const uint WmRButtonUp = 0x0205;
     private const uint WmContextMenu = 0x007B;
+    private const uint WmQueryEndSession = 0x0011;
+    private const uint WmEndSession = 0x0016;
 
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
@@ -39,6 +41,7 @@ public sealed class TrayIcon : IDisposable
     private const uint TpmRightButton = 0x0002;
     private const uint TpmReturnCmd = 0x0100;
     private const uint TpmNonotify = 0x0080;
+    private const uint TpmLayoutRtl = 0x8000;
 
     private const uint WsPopup = 0x80000000;
     private const int IdiApplication = 32512;
@@ -216,6 +219,14 @@ public sealed class TrayIcon : IDisposable
             return 0;
         }
 
+        // Logoff/shutdown: allow it (TRUE), then restore the proxy before Windows kills the process.
+        if (msg == WmQueryEndSession) return 1;
+        if (msg == WmEndSession)
+        {
+            if (wParam != nuint.Zero) SystemProxy.Restore();
+            return 0;
+        }
+
         if (msg == WmTrayIcon)
         {
             var evt = (uint)(lParam.ToInt64() & 0xFFFF);
@@ -302,7 +313,8 @@ public sealed class TrayIcon : IDisposable
 
             GetCursorPos(out var pt);
             SetForegroundWindow(hwnd);
-            var cmd = TrackPopupMenu(menu, TpmRightButton | TpmReturnCmd | TpmNonotify, pt.X, pt.Y, 0, hwnd, 0);
+            var rtl = Strings.IsRtl ? TpmLayoutRtl : 0u;
+            var cmd = TrackPopupMenu(menu, TpmRightButton | TpmReturnCmd | TpmNonotify | rtl, pt.X, pt.Y, 0, hwnd, 0);
             PostMessageW(hwnd, 0, 0, 0);
 
             if (cmd == 1) OpenRequested?.Invoke();

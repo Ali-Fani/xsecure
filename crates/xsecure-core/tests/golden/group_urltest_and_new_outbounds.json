@@ -1,6 +1,7 @@
 {
   "dns": {
     "final": "remote",
+    "independent_cache": true,
     "rules": [
       {
         "action": "route",

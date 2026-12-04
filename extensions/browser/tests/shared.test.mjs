@@ -11,11 +11,19 @@ import {
   computeSiteAction,
   extractHost,
   formatBytesPerSec,
+  getCompanionDomains,
+  isBenignWebRequestError,
   isHttpsUrl,
+  isLikelyTracker,
   isShareLink,
+  matchHostLocally,
+  mergeSiteRuleHistory,
+  planBatchRouteActions,
+  pruneSiteRuleHistory,
   registrableDomain,
+  siteHistoryKey,
 } from "../src/shared.js";
-import { t } from "../src/i18n.js";
+import { STRINGS, t } from "../src/i18n.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -53,11 +61,13 @@ test("registrableDomain handles IPs, single-label, standard, and ccTLD SLDs", ()
   assert.equal(registrableDomain("portal.ut.ac.ir"), "ut.ac.ir");
   assert.equal(registrableDomain("bank.co.ir"), "bank.co.ir");
   assert.equal(registrableDomain("ngo.org.ir"), "ngo.org.ir");
+  assert.equal(registrableDomain("news.gov.ir"), "news.gov.ir");
   assert.equal(registrableDomain("sub.uol.com.br"), "uol.com.br");
   assert.equal(registrableDomain("app.hurriyet.com.tr"), "hurriyet.com.tr");
+  assert.equal(registrableDomain("shop.co.id"), "shop.co.id");
 });
 
-test("computeSiteAction handles Off/none without routing.upsert", () => {
+test("computeSiteAction handles Off/none without routing.upsert and detects covering rules", () => {
   const noProfile = computeSiteAction(null, "example.com", "proxy", false);
   assert.equal(noProfile.kind, "needs_profile");
 
@@ -65,6 +75,20 @@ test("computeSiteAction handles Off/none without routing.upsert", () => {
   const offRes = computeSiteAction(offProfile, "example.com", "direct", false);
   assert.equal(offRes.kind, "needs_profile_mode");
   assert.equal(offRes.id, "r1");
+
+  const coveredProfile = {
+    id: "ex-cov",
+    name: "Exclude",
+    split: {
+      mode: "Exclude",
+      domains: [{ Suffix: "example.com" }],
+      geoip: [],
+      geosite: [],
+    },
+  };
+  const covRes = computeSiteAction(coveredProfile, "api.example.com", "proxy", true);
+  assert.equal(covRes.kind, "remove");
+  assert.equal(covRes.coveredBy, "suffix:example.com");
 });
 
 test("computeSiteAction maps Exclude and Include modes accurately", () => {
@@ -92,7 +116,32 @@ test("computeSiteAction maps Exclude and Include modes accurately", () => {
   assert.deepEqual(computeSiteAction(excludeProfile, "example.com", "proxy", false), {
     kind: "remove",
     id: "ex1",
-    domains: [{ Suffix: "example.com" }],
+    domains: [{ Suffix: "example.com" }, { Exact: "api.example.com" }],
+  });
+
+  assert.deepEqual(computeSiteAction(excludeProfile, "api.example.com", "proxy", true), {
+    kind: "remove",
+    id: "ex1",
+    domains: [{ Exact: "api.example.com" }],
+  });
+
+  const ytProfile = {
+    id: "ex2",
+    name: "ExcludeYT",
+    split: {
+      mode: "Exclude",
+      domains: [
+        { Exact: "i.ytimg.com" },
+        { Suffix: "cdn.ytimg.com" },
+        { Suffix: "other.com" },
+      ],
+    },
+  };
+
+  assert.deepEqual(computeSiteAction(ytProfile, "ytimg.com", "proxy", false), {
+    kind: "remove",
+    id: "ex2",
+    domains: [{ Exact: "i.ytimg.com" }, { Suffix: "cdn.ytimg.com" }],
   });
 
   assert.deepEqual(computeSiteAction(excludeProfile, "fresh.com", "proxy", false), {
@@ -123,7 +172,94 @@ test("computeSiteAction maps Exclude and Include modes accurately", () => {
   });
 });
 
-test("isShareLink and isHttpsUrl validate context menu candidates", () => {
+test("planBatchRouteActions deduplicates, skips already-satisfied, and reports blocked rules", () => {
+  const excludeProfile = {
+    id: "ex1",
+    name: "Exclude",
+    split: {
+      mode: "Exclude",
+      domains: [{ Suffix: "direct-already.com" }, { Suffix: "parent.org" }],
+      geosite: [],
+      geoip: [],
+    },
+  };
+
+  const planDirect = planBatchRouteActions(
+    excludeProfile,
+    [
+      { target: "direct-already.com", exact: false },
+      { target: "youtube.com", exact: false },
+      { target: "youtube.com", exact: false },
+      { target: "ytimg.com", exact: false },
+    ],
+    "direct"
+  );
+  assert.equal(planDirect.ok, true);
+  assert.deepEqual(planDirect.alreadySatisfied, ["direct-already.com"]);
+  assert.deepEqual(planDirect.toAdd, [{ Suffix: "youtube.com" }, { Suffix: "ytimg.com" }]);
+  assert.deepEqual(planDirect.toRemove, []);
+  assert.deepEqual(planDirect.blocked, []);
+
+  const planProxyBlocked = planBatchRouteActions(
+    excludeProfile,
+    [{ target: "sub.parent.org", exact: true }],
+    "proxy"
+  );
+  assert.equal(planProxyBlocked.ok, true);
+  assert.deepEqual(planProxyBlocked.toRemove, []);
+  assert.deepEqual(planProxyBlocked.blocked, [
+    { target: "sub.parent.org", rule: "suffix:parent.org" },
+  ]);
+});
+
+test("mergeSiteRuleHistory merges additions, cancels inverse operations, and prunes", () => {
+  const rec1 = mergeSiteRuleHistory(null, {
+    site: "youtube.com",
+    profileId: "ex1",
+    profileMode: "Exclude",
+    desiredOutbound: "direct",
+    added: [{ Suffix: "youtube.com" }, { Suffix: "ytimg.com" }],
+    removed: [],
+    now: 1000,
+  });
+  assert.equal(rec1.added.length, 2);
+  assert.equal(rec1.removed.length, 0);
+
+  // Removing ytimg.com cancels it out of added
+  const rec2 = mergeSiteRuleHistory(rec1, {
+    site: "youtube.com",
+    profileId: "ex1",
+    profileMode: "Exclude",
+    desiredOutbound: "proxy",
+    added: [],
+    removed: [{ Suffix: "ytimg.com" }],
+    now: 2000,
+  });
+  assert.deepEqual(rec2.added, [{ Suffix: "youtube.com" }]);
+  assert.deepEqual(rec2.removed, []);
+
+  // Removing the last rule returns null (back to clean state)
+  const rec3 = mergeSiteRuleHistory(rec2, {
+    site: "youtube.com",
+    profileId: "ex1",
+    profileMode: "Exclude",
+    desiredOutbound: "proxy",
+    added: [],
+    removed: [{ Suffix: "youtube.com" }],
+    now: 3000,
+  });
+  assert.equal(rec3, null);
+
+  const hist = {
+    [siteHistoryKey("p", "a.com")]: { updatedAt: 10 },
+    [siteHistoryKey("p", "b.com")]: { updatedAt: 30 },
+    [siteHistoryKey("p", "c.com")]: { updatedAt: 20 },
+  };
+  const pruned = pruneSiteRuleHistory(hist, 2);
+  assert.deepEqual(Object.keys(pruned).sort(), ["p::b.com", "p::c.com"]);
+});
+
+test("isShareLink and isHttpsUrl validate context menu candidates including awg://", () => {
   const validLinks = [
     "vless://uuid@example.com:443#name",
     "vmess://eyJhZGQiOiIxLjIuMy40In0=",
@@ -133,6 +269,7 @@ test("isShareLink and isHttpsUrl validate context menu candidates", () => {
     "hy2://auth@example.com:443",
     "tuic://uuid:pass@example.com:443",
     "wireguard://priv@1.2.3.4:51820",
+    "awg://priv@1.2.3.4:51820",
     "ssh://user@example.com:22",
     "anytls://pass@example.com:443",
     "shadowtls://pass@example.com:443",
@@ -150,13 +287,28 @@ test("isShareLink and isHttpsUrl validate context menu candidates", () => {
   assert.equal(isHttpsUrl("vless://abc"), false);
 });
 
-test("formatBytesPerSec and i18n strings work for EN and FA", () => {
+test("companions and tracker heuristics work", () => {
+  const ytComp = getCompanionDomains("www.youtube.com");
+  assert.equal(ytComp.includes("ytimg.com"), true);
+  assert.equal(ytComp.includes("googlevideo.com"), true);
+  assert.deepEqual(getCompanionDomains("example.org"), []);
+
+  assert.equal(isLikelyTracker("ads.doubleclick.net"), true);
+  assert.equal(isLikelyTracker("www.googletagmanager.com"), true);
+  assert.equal(isLikelyTracker("i.ytimg.com"), false);
+});
+
+test("formatBytesPerSec and i18n EN/FA parity", () => {
   assert.equal(formatBytesPerSec(0), "0 B/s");
   assert.equal(formatBytesPerSec(1536), "1.5 KB/s");
   assert.equal(formatBytesPerSec(2 * 1024 * 1024), "2.0 MB/s");
 
   assert.equal(t("en", "btnViaVpn"), "Via VPN");
   assert.equal(t("fa", "btnViaVpn"), "از طریق VPN");
+
+  const enKeys = Object.keys(STRINGS.en).sort();
+  const faKeys = Object.keys(STRINGS.fa).sort();
+  assert.deepEqual(enKeys, faKeys, "EN and FA dictionaries must have identical keys");
 });
 
 test("manifests and generated PNG icons are valid", () => {
@@ -200,4 +352,86 @@ test("manifests and generated PNG icons are valid", () => {
     assert.equal(buf.readUInt32BE(16), size);
     assert.equal(buf.readUInt32BE(20), size);
   }
+});
+
+test("matchHostLocally mirrors Rust split_tunnel::match_host including IPs, Regex, GeoIP/GeoSite", () => {
+  const excludeProfile = {
+    id: "ex1",
+    split: {
+      mode: "Exclude",
+      ips: ["192.168.0.0/16", "2001:db8::/32"],
+      domains: [{ Suffix: "youtube.com" }, { Exact: "i.ytimg.com" }, { Keyword: "tracker" }],
+    },
+  };
+  assert.deepEqual(matchHostLocally(excludeProfile, "www.youtube.com."), {
+    outbound: "direct",
+    rule: "suffix:youtube.com",
+  });
+  assert.deepEqual(matchHostLocally(excludeProfile, "www.youtube.com:443"), {
+    outbound: "direct",
+    rule: "suffix:youtube.com",
+  });
+  assert.deepEqual(matchHostLocally(excludeProfile, "i.ytimg.com"), {
+    outbound: "direct",
+    rule: "exact:i.ytimg.com",
+  });
+  assert.deepEqual(matchHostLocally(excludeProfile, "s.ytimg.com"), {
+    outbound: "proxy",
+    rule: null,
+  });
+  assert.deepEqual(matchHostLocally(excludeProfile, "ads.tracker.net"), {
+    outbound: "direct",
+    rule: "keyword:tracker",
+  });
+  assert.deepEqual(matchHostLocally(excludeProfile, "192.168.10.5"), {
+    outbound: "direct",
+    rule: "ip:192.168.0.0/16",
+  });
+  assert.deepEqual(matchHostLocally(excludeProfile, "[2001:db8::42]:443"), {
+    outbound: "direct",
+    rule: "ip:2001:db8::/32",
+  });
+
+  const regexAndGeoProfile = {
+    id: "rg1",
+    split: {
+      mode: "Exclude",
+      ips: [],
+      domains: [{ Regex: "^ads\\..*" }],
+      geoip: ["ir"],
+      geosite: ["category-ads-all"],
+    },
+  };
+  assert.deepEqual(matchHostLocally(regexAndGeoProfile, "example.com"), {
+    outbound: "unknown",
+    rule: "regex:^ads\\..*",
+  });
+
+  const geoOnlyProfile = {
+    id: "geo1",
+    split: {
+      mode: "Include",
+      ips: [],
+      domains: [],
+      geoip: ["ir"],
+      geosite: ["youtube"],
+    },
+  };
+  assert.deepEqual(matchHostLocally(geoOnlyProfile, "youtube.com"), {
+    outbound: "unknown",
+    rule: "geoip:ir,geosite:youtube",
+  });
+
+  const includeProfile = {
+    id: "in1",
+    split: { mode: "Include", domains: [{ Suffix: "github.com" }] },
+  };
+  assert.equal(matchHostLocally(includeProfile, "api.github.com").outbound, "proxy");
+  assert.equal(matchHostLocally(includeProfile, "example.com").outbound, "direct");
+  assert.equal(matchHostLocally(null, "example.com").outbound, "proxy");
+
+  assert.equal(isBenignWebRequestError("net::ERR_BLOCKED_BY_CLIENT", "https://ads.example.com"), true);
+  assert.equal(isBenignWebRequestError("net::ERR_CONNECTION_RESET", "chrome://settings"), true);
+  assert.equal(isBenignWebRequestError("net::ERR_CONNECTION_RESET", "http://127.0.0.1:8080"), true);
+  assert.equal(isBenignWebRequestError("net::ERR_TIMED_OUT", "https://i.ytimg.com/vi/abc/hq.jpg"), false);
 });

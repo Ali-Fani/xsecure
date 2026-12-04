@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "xsecure",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "description": "Control xsecure VPN/proxy connections and per-site split-tunneling rules from your browser.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvb10VNEqnVRnjZnKUHemrtoyc/BBl5LCi6c0/wdME1c1cFyzvUVpFZSXvq2pv4B2mESVZ+Ko1XqKE/o/yN3FdSNySVzk2yRY66b8bPwELJ0TUbfM/PtDYJD3vmx0nh12LjVQurXVH5GUaco3N4oHYHE4h4A9TUYtoDh69VfmBr9gozmcymqmVbITBmgC9nnbZpEZX5SZHnbQ9dphBSRJPrc87rvVywaegN0QRZLoCriA5acTYbru5A/T1ddV3z5JpYj9uC3OoLAMNGWrPe0/bEp3XKmAm5o8/1ABUzfGHUMeJAxGpC98NnNspYAN2tVZgvgr/zXbqg3x0EnQhSz9GwIDAQAB",
   "permissions": [
@@ -9,15 +9,15 @@
     "storage",
     "activeTab",
     "contextMenus",
-    "proxy"
+    "proxy",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>"
   ],
   "optional_permissions": [
     "privacy",
-    "webRequest",
     "notifications"
-  ],
-  "optional_host_permissions": [
-    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js",

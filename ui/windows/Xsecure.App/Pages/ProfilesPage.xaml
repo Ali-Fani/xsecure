@@ -1,7 +1,8 @@
 <Page x:Class="Xsecure.App.Pages.ProfilesPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      xmlns:ipc="using:Xsecure.App.Ipc">
+      xmlns:ipc="using:Xsecure.App.Ipc"
+      NavigationCacheMode="Required">
   <Grid Padding="24" RowSpacing="16">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
@@ -53,7 +54,7 @@
                  AutomationProperties.Name="Search servers"
                  TextChanged="OnFilterChanged" />
         <ComboBox x:Name="GroupBox" Grid.Column="2" HorizontalAlignment="Stretch"
-                  AutomationProperties.Name="Group filter"
+                  AutomationProperties.Name="Group filter" DisplayMemberPath="Label"
                   SelectionChanged="OnFilterChanged" />
         <ComboBox x:Name="SortBox" Grid.Column="3" HorizontalAlignment="Stretch"
                   AutomationProperties.Name="Sort servers"
@@ -107,15 +108,18 @@
               </StackPanel>
               <TextBlock Grid.Column="3" Text="{x:Bind PingText, Mode=OneWay}" VerticalAlignment="Center"
                          MinWidth="64" TextAlignment="Right" />
-              <Button Grid.Column="4" Content="Copy link" Click="OnCopyLink" />
-              <Button Grid.Column="5" Content="QR" Click="OnShowQr" />
-              <Button Grid.Column="6" Content="Remove" Click="OnRemove" />
+              <Button Grid.Column="4" Tag="copy" Click="OnCopyLink"
+                      Loaded="OnRowButtonLoaded" DataContextChanged="OnRowButtonContextChanged" />
+              <Button Grid.Column="5" Tag="qr" Click="OnShowQr"
+                      Loaded="OnRowButtonLoaded" DataContextChanged="OnRowButtonContextChanged" />
+              <Button Grid.Column="6" Tag="remove" Click="OnRemove"
+                      Loaded="OnRowButtonLoaded" DataContextChanged="OnRowButtonContextChanged" />
             </Grid>
           </DataTemplate>
         </ListView.ItemTemplate>
       </ListView>
 
-      <TextBlock x:Name="EmptyText" Grid.Row="1" Text="No servers yet. Paste a share link above."
+      <TextBlock x:Name="EmptyText" Grid.Row="1"
                  VerticalAlignment="Center" HorizontalAlignment="Center"
                  Style="{ThemeResource BodyTextBlockStyle}"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}" />

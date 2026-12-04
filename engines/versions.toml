@@ -59,3 +59,25 @@ exe_sha256 = "71064dad533011d8e5658398ebcb703f1896c8524c46a2dbc3140585fa7d9da6"
 #   jointly signed standalone Windows x64 release zips with pinned SHA-256 sums for both openconnect.exe and tunsocks.exe.
 # - Build/stage openconnect.exe (MSYS2/MinGW or upstream CI build) and tunsocks.exe from pinned upstream sources.
 # Before M4 release packaging, pin both exe_sha256 and tunsocks_sha256 in an [openconnect] table here.
+
+# [openvpn]
+# OpenVPN 2.6.x (community x86_64 msi / exe release).
+# Optional pinned engine table for OpenVPN kernel tunnel mode:
+# version = "2.6.12"
+# exe_name = "openvpn.exe"
+# exe_sha256 = "c0ffee"
+
+# [windscribe-split-tunnel]
+# Windscribe Split Tunnel Driver (WindscribeSplitTunnel.sys, non-PnP driver).
+# Optional pinned driver table for WFP kernel split tunneling (M3c):
+# version = "1.0.0"
+# sys_name = "WindscribeSplitTunnel.sys"
+# sys_sha256 = "c0ffee"
+
+# [mullvad-split-tunnel]
+# Mullvad Split Tunnel Driver (mullvad-split-tunnel.sys, non-PnP driver).
+# Optional pinned driver table for fallback kernel split tunneling (M3c):
+# version = "1.0.0"
+# sys_name = "mullvad-split-tunnel.sys"
+# sys_sha256 = "c0ffee"
+

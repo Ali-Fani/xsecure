@@ -11,8 +11,12 @@ public sealed partial class SettingsPage : Page
     private readonly ServiceClient _client = ServiceClient.Instance;
     private Settings _current = new();
     private bool _ready;
-    private bool _loading = true;
+    // Greater than zero while a LoadAsync runs or while code sets controls programmatically.
+    // Handlers ignore their events then, so a finishing load cannot re-open the gate for another one.
+    private int _suppressDepth;
     private bool _svcBusy;
+
+    private bool EventsSuppressed => Volatile.Read(ref _suppressDepth) > 0;
 
     public SettingsPage()
     {
@@ -49,6 +53,7 @@ public sealed partial class SettingsPage : Page
         AutoSystemProxySwitch.Header = Strings.T("settings_auto_proxy");
         AutoSystemProxyDesc.Text = Strings.T("settings_auto_proxy_desc");
         ProxyPortBox.Header = Strings.T("settings_proxy_port");
+        ProxyPortBox.PlaceholderText = Strings.T("settings_proxy_port_placeholder");
         ProxyPortDesc.Text = Strings.T("settings_proxy_port_desc");
         ProxyBypassBox.Header = Strings.T("settings_proxy_bypass");
         SaveProxyButton.Content = Strings.T("btn_save_proxy");
@@ -62,14 +67,24 @@ public sealed partial class SettingsPage : Page
         DnsHeader.Text = Strings.T("settings_dns");
         RemoteDnsBox.Header = Strings.T("settings_remote_dns");
         LocalDnsBox.Header = Strings.T("settings_local_dns");
+        LocalDnsBox.PlaceholderText = Strings.T("settings_local_dns_placeholder");
         GeoIpUrlBox.Header = Strings.T("settings_geoip_url");
         GeositeUrlBox.Header = Strings.T("settings_geosite_url");
         SaveDnsButton.Content = Strings.T("btn_save_dns");
+        TunHeader.Text = Strings.T("settings_tun_stack");
+        TunStackBox.Header = Strings.T("settings_tun_stack");
+        TunStackMixedItem.Content = Strings.T("tun_stack_mixed");
+        TunStackSystemItem.Content = Strings.T("tun_stack_system");
+        TunStackGvisorItem.Content = Strings.T("tun_stack_gvisor");
+        TunStackDesc.Text = Strings.T("settings_tun_stack_desc");
         LanguageBox.Header = Strings.T("settings_language");
         ServiceHeader.Text = Strings.T("settings_service_header");
+        PipeNoteText.Text = Strings.T("settings_pipe_note");
+        LogsHeader.Text = Strings.T("settings_logs_header");
+        LogsNoteText.Text = Strings.T("settings_logs_note");
         OpenLogsButton.Content = Strings.T("btn_open_logs");
         ProxyStatusText.Text = SystemProxy.StatusSummary();
-        RefreshServiceControls();
+        _ = RefreshServiceControlsAsync();
     }
 
     private void OnConnection(bool connected) => _ = LoadAsync();
@@ -78,7 +93,7 @@ public sealed partial class SettingsPage : Page
 
     private async Task LoadAsync()
     {
-        _loading = true;
+        Interlocked.Increment(ref _suppressDepth);
         try
         {
             var ui = UiSettings.Current;
@@ -106,26 +121,31 @@ public sealed partial class SettingsPage : Page
             LocalDnsBox.Text = _current.LocalDns ?? "";
             GeoIpUrlBox.Text = _current.GeoipUrl ?? "";
             GeositeUrlBox.Text = _current.GeositeUrl ?? "";
+            TunStackBox.SelectedIndex = (_current.TunStack?.ToLowerInvariant()) switch
+            {
+                "system" => 1,
+                "gvisor" => 2,
+                _ => 0, // default "mixed"
+            };
             SetServiceControlsEnabled(true);
-            ServiceText.Text = "Connected to the xsecure service.";
+            ServiceText.Text = Strings.T("settings_connected_note");
         }
         catch (Exception ex)
         {
             Log.Error("loading settings failed", ex);
-            ServiceText.Text = "Service error: " + ex.Message;
+            ServiceText.Text = Strings.T("settings_service_error") + ex.Message;
             SetServiceControlsEnabled(false);
         }
         finally
         {
-            _loading = false;
-            RefreshServiceControls();
+            Interlocked.Decrement(ref _suppressDepth);
+            await RefreshServiceControlsAsync();
         }
     }
 
-    private void RefreshServiceControls()
+    private async Task RefreshServiceControlsAsync()
     {
-        var state = ServiceControl.QueryState();
-        var exe = ServiceControl.FindServiceExe();
+        var (state, exe) = await Task.Run(() => (ServiceControl.QueryState(), ServiceControl.FindServiceExe()));
         var exeNote = exe ?? Strings.T("svc_exe_missing_note");
         ServiceStateText.Text = $"{Strings.T("svc_state_label")}: {ServiceControl.DescribeState(state)} ({exeNote})";
         var rawUiVer = System.Reflection.Assembly.GetExecutingAssembly()
@@ -178,10 +198,9 @@ public sealed partial class SettingsPage : Page
             PrimaryButtonText = Strings.T("btn_svc_uninstall"),
             CloseButtonText = Strings.T("btn_cancel"),
             DefaultButton = ContentDialogButton.Close,
-            FlowDirection = Strings.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
             XamlRoot = XamlRoot,
         };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (await DialogGuard.ShowAsync(dialog) != ContentDialogResult.Primary) return;
 
         await RunServiceActionAsync(ServiceControl.UninstallElevatedAsync, Strings.T("svc_action_uninstalled"));
     }
@@ -189,7 +208,7 @@ public sealed partial class SettingsPage : Page
     private async Task RunServiceActionAsync(Func<Task<ServiceActionResult>> action, string successMessage)
     {
         _svcBusy = true;
-        RefreshServiceControls();
+        await RefreshServiceControlsAsync();
         try
         {
             var res = await action();
@@ -201,7 +220,7 @@ public sealed partial class SettingsPage : Page
         finally
         {
             _svcBusy = false;
-            RefreshServiceControls();
+            await RefreshServiceControlsAsync();
         }
     }
 
@@ -216,11 +235,12 @@ public sealed partial class SettingsPage : Page
         GeoIpUrlBox.IsEnabled = enabled;
         GeositeUrlBox.IsEnabled = enabled;
         SaveDnsButton.IsEnabled = enabled;
+        TunStackBox.IsEnabled = enabled;
     }
 
     private void OnUiSettingToggled(object sender, RoutedEventArgs e)
     {
-        if (!_ready || _loading) return;
+        if (!_ready || EventsSuppressed) return;
         var ui = UiSettings.Current;
         ui.MinimizeToTray = MinimizeToTraySwitch.IsOn;
         ui.NotificationsEnabled = NotificationsSwitch.IsOn;
@@ -228,12 +248,12 @@ public sealed partial class SettingsPage : Page
         UiSettings.Save();
         SystemProxy.Reapply();
         ProxyStatusText.Text = SystemProxy.StatusSummary();
-        Status(true, "UI settings saved.");
+        Status(true, Strings.T("settings_ui_saved"));
     }
 
     private async void OnSaveProxy(object sender, RoutedEventArgs e)
     {
-        if (!_ready || _loading) return;
+        if (!_ready || EventsSuppressed) return;
         var ui = UiSettings.Current;
         ui.AutoSetSystemProxy = AutoSystemProxySwitch.IsOn;
         ui.SystemProxyBypass = string.IsNullOrWhiteSpace(ProxyBypassBox.Text)
@@ -246,7 +266,7 @@ public sealed partial class SettingsPage : Page
 
         if (!_client.IsConnected)
         {
-            Status(true, "Local proxy settings saved (start the service to change the listen port).");
+            Status(true, Strings.T("settings_proxy_saved_offline"));
             return;
         }
 
@@ -256,32 +276,39 @@ public sealed partial class SettingsPage : Page
         {
             if (!ushort.TryParse(rawPort, out var parsed) || parsed < 1024)
             {
-                Status(false, "Proxy port must be a number between 1024 and 65535 (or empty for automatic).");
+                Status(false, Strings.T("settings_proxy_port_invalid"));
                 return;
             }
             port = parsed;
         }
 
-        await SaveServiceSettingsAsync(port, overrideProxyPort: true, actionLabel: "System proxy settings saved");
+        await SaveServiceSettingsAsync(port, overrideProxyPort: true, actionLabel: Strings.T("settings_proxy_saved"));
     }
 
     private async void OnSettingToggled(object sender, RoutedEventArgs e)
     {
-        if (!_ready || _loading || !_client.IsConnected) return;
+        if (!_ready || EventsSuppressed || !_client.IsConnected) return;
         await SaveServiceSettingsAsync();
     }
 
     private async void OnSaveDns(object sender, RoutedEventArgs e)
     {
-        if (!_ready || _loading || !_client.IsConnected) return;
+        if (!_ready || EventsSuppressed || !_client.IsConnected) return;
         await SaveServiceSettingsAsync();
+    }
+
+    private async void OnTunStackChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready || EventsSuppressed || !_client.IsConnected) return;
+        await SaveServiceSettingsAsync(actionLabel: Strings.T("settings_tun_saved"));
     }
 
     private async Task SaveServiceSettingsAsync(
         ushort? proxyPort = null,
         bool overrideProxyPort = false,
-        string actionLabel = "Settings saved")
+        string? actionLabel = null)
     {
+        actionLabel ??= Strings.T("settings_saved");
         var next = new Settings
         {
             KillSwitch = KillSwitch.IsOn,
@@ -292,6 +319,7 @@ public sealed partial class SettingsPage : Page
             LocalDns = string.IsNullOrWhiteSpace(LocalDnsBox.Text) ? null : LocalDnsBox.Text.Trim(),
             GeoipUrl = string.IsNullOrWhiteSpace(GeoIpUrlBox.Text) ? null : GeoIpUrlBox.Text.Trim(),
             GeositeUrl = string.IsNullOrWhiteSpace(GeositeUrlBox.Text) ? null : GeositeUrlBox.Text.Trim(),
+            TunStack = (TunStackBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "mixed",
             LastProfileId = _current.LastProfileId,
             LastMode = _current.LastMode,
         };
@@ -312,25 +340,31 @@ public sealed partial class SettingsPage : Page
 
     private void OnStartWithWindowsToggled(object sender, RoutedEventArgs e)
     {
-        if (!_ready || _loading) return;
+        if (!_ready || EventsSuppressed) return;
         try
         {
             Startup.SetEnabled(StartWithWindowsSwitch.IsOn);
-            Status(true, StartWithWindowsSwitch.IsOn ? "Will start with Windows." : "Removed from Windows startup.");
+            Status(true, Strings.T(StartWithWindowsSwitch.IsOn ? "settings_autostart_on" : "settings_autostart_off"));
         }
         catch (Exception ex)
         {
             Log.Error("updating startup entry failed", ex);
             Status(false, ex.Message);
-            _loading = true;
-            StartWithWindowsSwitch.IsOn = !StartWithWindowsSwitch.IsOn;
-            _loading = false;
+            Interlocked.Increment(ref _suppressDepth);
+            try
+            {
+                StartWithWindowsSwitch.IsOn = !StartWithWindowsSwitch.IsOn;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _suppressDepth);
+            }
         }
     }
 
     private void OnLanguageChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_ready || _loading) return;
+        if (!_ready || EventsSuppressed) return;
         if (LanguageBox.SelectedItem is ComboBoxItem { Tag: string lang })
         {
             Strings.Language = lang;

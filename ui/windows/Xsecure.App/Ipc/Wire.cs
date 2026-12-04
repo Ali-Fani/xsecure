@@ -163,12 +163,16 @@ public sealed class ApplyResult
 {
     public string Applied { get; set; } = "next_connect";
 
-    public string Describe(string action = "Saved") => Applied switch
+    public string Describe(string? action = null)
     {
-        "live" => $"{action} and applied live.",
-        "restarting" => $"{action}. Applying changes automatically…",
-        _ => $"{action}. Will apply on next connect.",
-    };
+        var label = action ?? Strings.T("wire_action_saved");
+        return Applied switch
+        {
+            "live" => string.Format(Strings.T("wire_applied_live"), label),
+            "restarting" => string.Format(Strings.T("wire_applying_auto"), label),
+            _ => string.Format(Strings.T("wire_apply_next_connect"), label),
+        };
+    }
 }
 
 public sealed class RoutingProfile
@@ -260,12 +264,12 @@ public sealed class SubscriptionSummary
     [JsonIgnore]
     public string Updated => LastUpdatedUnix is { } u
         ? DateTimeOffset.FromUnixTimeSeconds((long)u).LocalDateTime.ToString("g")
-        : "never";
+        : Strings.T("wire_never");
 
     [JsonIgnore]
     public string Summary => string.IsNullOrEmpty(UserAgent)
-        ? $"{Host} · {ProfileCount} profile(s) · updated {Updated}"
-        : $"{Host} · {ProfileCount} profile(s) · UA: {UserAgent} · updated {Updated}";
+        ? string.Format(Strings.T("wire_sub_summary"), Host, ProfileCount, Updated)
+        : string.Format(Strings.T("wire_sub_summary_ua"), Host, ProfileCount, UserAgent, Updated);
 }
 
 public sealed class RefreshItem
@@ -287,6 +291,7 @@ public sealed class Settings
     public ushort? ProxyPort { get; set; }
     public string? LastProfileId { get; set; }
     public string? LastMode { get; set; }
+    public string? TunStack { get; set; }
 }
 
 public sealed class ConnectionInfo

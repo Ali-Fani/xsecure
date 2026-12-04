@@ -16,6 +16,14 @@ pub fn default_remote_dns() -> String {
     "https://1.1.1.1/dns-query".to_string()
 }
 
+pub fn default_tun_stack() -> String {
+    "mixed".to_string()
+}
+
+pub fn validate_tun_stack(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "mixed" | "system" | "gvisor")
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -296,6 +304,8 @@ pub struct Settings {
     pub last_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_mode: Option<Mode>,
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String,
 }
 
 impl Default for Settings {
@@ -311,6 +321,7 @@ impl Default for Settings {
             proxy_port: None,
             last_profile_id: None,
             last_mode: None,
+            tun_stack: default_tun_stack(),
         }
     }
 }
@@ -469,6 +480,20 @@ mod tests {
         assert_eq!(ps_summary.engine.as_deref(), Some("psiphon"));
         let ps_json = serde_json::to_string(&ps_summary).unwrap();
         assert!(!ps_json.contains("SPONSOR-SECRET"), "{ps_json}");
+
+        let ovpn = xsecure_core::parse_link("openvpn://secretuser:secretpass@vpn.example.com:1194?proto=udp#ovpn").unwrap();
+        let ovpn_summary = ProfileSummary::new("id4", &ovpn);
+        assert!(!ovpn_summary.tcp_only);
+        assert_eq!(ovpn_summary.engine.as_deref(), Some("kernel-tunnel"));
+        let ovpn_json = serde_json::to_string(&ovpn_summary).unwrap();
+        assert!(!ovpn_json.contains("secretpass"), "{ovpn_json}");
+
+        let ike = xsecure_core::parse_link("ikev2://ikeuser:ikepass@ike.example.com:500#ike").unwrap();
+        let ike_summary = ProfileSummary::new("id5", &ike);
+        assert!(!ike_summary.tcp_only);
+        assert_eq!(ike_summary.engine.as_deref(), Some("kernel-tunnel"));
+        let ike_json = serde_json::to_string(&ike_summary).unwrap();
+        assert!(!ike_json.contains("ikepass"), "{ike_json}");
     }
 
     #[test]
@@ -484,5 +509,10 @@ mod tests {
         assert!(!s.allow_lan);
         assert_eq!(s.proxy_port, None);
         assert_eq!(s.remote_dns, "https://1.1.1.1/dns-query");
+        assert_eq!(s.tun_stack, "mixed");
+        assert!(validate_tun_stack("mixed"));
+        assert!(validate_tun_stack("system"));
+        assert!(validate_tun_stack("gvisor"));
+        assert!(!validate_tun_stack("other"));
     }
 }

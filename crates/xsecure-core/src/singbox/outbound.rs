@@ -245,7 +245,9 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
         Protocol::Tor { .. }
         | Protocol::Psiphon { .. }
         | Protocol::AmneziaWg { .. }
-        | Protocol::OpenConnect { .. } => return Err(BuildError::NotSingBox),
+        | Protocol::OpenConnect { .. }
+        | Protocol::OpenVpn { .. }
+        | Protocol::IkeV2 { .. } => return Err(BuildError::NotSingBox),
     }
     Ok(Proxy::Outbound(Value::Object(o)))
 }

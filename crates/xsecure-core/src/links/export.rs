@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
-use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
+use crate::profile::{IkeV2AuthMethod, OpenVpnProto, Profile, Protocol, Security, TlsFragment, Transport};
 
 // Encode everything outside RFC 3986 unreserved characters for userinfo / query / fragments.
 const PART: &AsciiSet = &CONTROLS
@@ -423,6 +423,9 @@ pub fn to_link(profile: &Profile) -> String {
             if let Some(m) = mtu {
                 q.push(("mtu".into(), m.to_string()));
             }
+            if !awg.dns.is_empty() {
+                q.push(("dns".into(), awg.dns.join(",")));
+            }
             for (k, v) in [
                 ("jc", awg.jc),
                 ("jmin", awg.jmin),
@@ -447,6 +450,25 @@ pub fn to_link(profile: &Profile) -> String {
             push_opt(&mut q, "servercert", servercert);
             let auth = userpass(username, password);
             build_url("openconnect", auth.as_deref(), profile, &q)
+        }
+        Protocol::OpenVpn { proto, username, password, prefer_dco, .. } => {
+            if *proto != OpenVpnProto::Udp {
+                q.push(("proto".into(), proto.as_str().into()));
+            }
+            if !*prefer_dco {
+                q.push(("dco".into(), "0".into()));
+            }
+            let auth = userpass(username, password);
+            build_url("openvpn", auth.as_deref(), profile, &q)
+        }
+        Protocol::IkeV2 { username, password, remote_id, ca_cert_pem, auth_method } => {
+            push_opt(&mut q, "remote_id", remote_id);
+            push_opt(&mut q, "ca_cert", ca_cert_pem);
+            if *auth_method != IkeV2AuthMethod::EapMschapv2 {
+                q.push(("auth".into(), auth_method.as_str().into()));
+            }
+            let auth = userpass(username, password);
+            build_url("ikev2", auth.as_deref(), profile, &q)
         }
     }
 }

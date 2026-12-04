@@ -3,7 +3,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use xsecure_core::{
-    LinkError, Profile, Protocol, Security, Transport, parse_link, parse_many, parse_wireguard_conf, to_link,
+    EngineKind, LinkError, OpenVpnBuildOptions, Profile, Protocol, Security, Transport, build_openvpn_config,
+    parse_link, parse_many, parse_openvpn_conf, parse_wireguard_conf, to_link,
 };
 
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
@@ -541,6 +542,7 @@ AllowedIPs = 0.0.0.0/0, ::/0
                 h2: Some(200),
                 h3: Some(300),
                 h4: Some(400),
+                dns: vec![],
             },
         }
     );
@@ -621,4 +623,130 @@ fn openconnect_links_round_trip_and_guards() {
     ] {
         assert!(parse_link(bad).is_err(), "should fail: {bad:?}");
     }
+}
+
+#[test]
+fn openvpn_conf_parsing_and_unsafe_directive_rejection() {
+    let valid_ovpn = r#"
+client
+dev tun
+proto udp
+remote 198.51.100.1 1194
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+cipher AES-256-GCM
+auth SHA256
+<ca>
+-----BEGIN CERTIFICATE-----
+MIIB...
+-----END CERTIFICATE-----
+</ca>
+"#;
+
+    let p = parse_openvpn_conf(valid_ovpn, "My OpenVPN").unwrap();
+    assert_eq!(p.name, "My OpenVPN");
+    assert_eq!(p.server, "198.51.100.1");
+    assert_eq!(p.port, 1194);
+    assert_eq!(p.engine(), EngineKind::KernelTunnel);
+    assert_eq!(p.protocol_name(), "openvpn");
+    assert!(p.supports_udp());
+
+    // Test rejection of all unsafe script directives:
+    let unsafe_directives = [
+        "up /etc/openvpn/update-resolv-conf",
+        "down /bin/sh",
+        "script-security 2",
+        "plugin /usr/lib/openvpn/openvpn-plugin-auth-pam.so",
+        "route-up /usr/bin/route-up.sh",
+        "client-connect /path/connect.sh",
+        "learn-address /path/learn.sh",
+        "tls-verify /path/verify.sh",
+        "ipchange /path/ipchange.sh",
+        "auth-user-pass-verify /path/auth.sh via-file",
+    ];
+
+    for unsafe_line in unsafe_directives {
+        let bad_ovpn = format!("{valid_ovpn}\n{unsafe_line}\n");
+        assert!(
+            parse_openvpn_conf(&bad_ovpn, "Bad").is_err(),
+            "should have rejected unsafe directive: {unsafe_line}"
+        );
+    }
+
+    // Commented unsafe directive should not trigger rejection:
+    let commented = format!("{valid_ovpn}\n# up /etc/openvpn/update-resolv-conf\n; down /bin/sh\n");
+    assert!(parse_openvpn_conf(&commented, "Commented").is_ok());
+
+    // parse_many recognizes .ovpn and rejects unsafe .ovpn
+    let (ok, bad) = parse_many(valid_ovpn);
+    assert_eq!(ok.len(), 1);
+    assert!(bad.is_empty());
+
+    let (ok_bad, bad_errs) = parse_many(&format!("{valid_ovpn}\nup /evil/script\n"));
+    assert!(ok_bad.is_empty());
+    assert_eq!(bad_errs.len(), 1);
+}
+
+#[test]
+fn openvpn_builder_and_link_round_trip() {
+    let p_link = parse_link("openvpn://user:secret@ovpn.example.com:443?proto=tcp&dco=0#Corporate").unwrap();
+    assert_eq!(p_link.name, "Corporate");
+    assert_eq!(p_link.server, "ovpn.example.com");
+    assert_eq!(p_link.port, 443);
+    assert_eq!(p_link.engine(), EngineKind::KernelTunnel);
+    assert!(!p_link.supports_udp());
+
+    let exported = to_link(&p_link);
+    assert!(exported.starts_with("openvpn://"));
+    let re_parsed = parse_link(&exported).unwrap();
+    assert_eq!(re_parsed.name, p_link.name);
+    assert_eq!(re_parsed.server, p_link.server);
+    assert_eq!(re_parsed.port, p_link.port);
+
+    // Test build_openvpn_config
+    let opts = OpenVpnBuildOptions {
+        management_port: Some(11194),
+        management_pass_file: None,
+        auth_user_pass_file: Some(r"C:\ProgramData\xsecure\run\auth.txt".into()),
+        prefer_dco: true,
+        windows_driver: None,
+        route_noexec: true,
+        route_nopull: false,
+    };
+
+    let cfg = build_openvpn_config(&p_link, &opts).unwrap();
+    assert!(cfg.contains("client"));
+    assert!(cfg.contains("dev tun"));
+    assert!(cfg.contains("proto tcp"));
+    assert!(cfg.contains("remote ovpn.example.com 443"));
+    assert!(cfg.contains("management 127.0.0.1 11194"));
+    assert!(cfg.contains("management-query-passwords"));
+    assert!(cfg.contains("management-hold"));
+    assert!(cfg.contains(r#"auth-user-pass "C:\ProgramData\xsecure\run\auth.txt""#));
+    assert!(cfg.contains("route-noexec"));
+}
+
+#[test]
+fn ikev2_links_round_trip() {
+    let ike = parse_link("ikev2://alice:p%40ss@ikev2.example.com:500?remote_id=ike.corp.com&ca_cert=CA_PEM&auth=eap-mschapv2#Work").unwrap();
+    assert_eq!(ike.name, "Work");
+    assert_eq!(ike.server, "ikev2.example.com");
+    assert_eq!(ike.port, 500);
+    assert_eq!(ike.engine(), EngineKind::KernelTunnel);
+    assert_eq!(ike.protocol_name(), "ikev2");
+    assert!(ike.supports_udp());
+
+    let exported = to_link(&ike);
+    assert!(exported.starts_with("ikev2://"));
+    let re_parsed = parse_link(&exported).unwrap();
+    assert_eq!(re_parsed.name, ike.name);
+    assert_eq!(re_parsed.server, ike.server);
+    assert_eq!(re_parsed.port, ike.port);
+    assert_eq!(re_parsed.protocol, ike.protocol);
+
+    // Default port 500
+    let def = parse_link("ikev2://ikev2.example.com").unwrap();
+    assert_eq!(def.port, 500);
 }

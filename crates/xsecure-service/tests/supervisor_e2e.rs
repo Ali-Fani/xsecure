@@ -10,6 +10,19 @@ use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitF
 use xsecure_core::{ConnectMode, SplitMode, SplitTunnel, parse_link};
 use xsecure_service::supervisor::{EngineState, Supervisor};
 
+/// Prints `SKIP: <reason>` and returns. Panics instead (`required prerequisite missing in CI`)
+/// when `XSECURE_REQUIRE_E2E=1`, or when `ci_required` and `CI=true` with `XSECURE_E2E=1`.
+/// Rules are documented in docs/testing.md ("Skipped tests"). Duplicated per test file on purpose.
+fn skip_or_fail(reason: &str, ci_required: bool) {
+    let env = |k: &str| std::env::var(k).ok();
+    let strict = env("XSECURE_REQUIRE_E2E").as_deref() == Some("1")
+        || (ci_required && env("CI").as_deref() == Some("true") && env("XSECURE_E2E").as_deref() == Some("1"));
+    if strict {
+        panic!("required prerequisite missing in CI: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xsecure-e2e-{name}-{}", xsecure_service::store::new_id()));
     std::fs::create_dir_all(&d).unwrap();
@@ -63,6 +76,7 @@ fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 #[test]
 fn restarts_with_backoff_then_gives_up() {
     if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
+        skip_or_fail("XSECURE_E2E!=1 (supervisor_e2e)", false);
         return;
     }
     let profile = parse_link("trojan://pw@127.0.0.1:9?sni=example.com#t").unwrap();
@@ -86,6 +100,7 @@ fn restarts_with_backoff_then_gives_up() {
 #[test]
 fn stop_cancels_backoff() {
     if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
+        skip_or_fail("XSECURE_E2E!=1 (supervisor_e2e)", false);
         return;
     }
     let profile = parse_link("trojan://pw@127.0.0.1:9?sni=example.com#t").unwrap();
@@ -102,6 +117,7 @@ fn stop_cancels_backoff() {
 #[test]
 fn start_stop_and_tamper() {
     if std::env::var("XSECURE_E2E").as_deref() != Ok("1") {
+        skip_or_fail("XSECURE_E2E!=1 (supervisor_e2e)", false);
         return;
     }
     let profile = parse_link("trojan://pw@127.0.0.1:9?sni=example.com#t").unwrap();
