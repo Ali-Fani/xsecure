@@ -223,10 +223,6 @@
         "protocol": "dns"
       },
       {
-        "ip_is_private": true,
-        "outbound": "direct"
-      },
-      {
         "ip_cidr": [
           "198.51.100.1/32"
         ],
@@ -241,6 +237,10 @@
           "e.example",
           "f.example"
         ],
+        "outbound": "direct"
+      },
+      {
+        "ip_is_private": true,
         "outbound": "direct"
       }
     ]

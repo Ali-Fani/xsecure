@@ -58,10 +58,22 @@ xsecure-service
   only read the selection for the context menu.
 - The extension stores nothing secret. Subscription URLs entered through it go straight to the
   service and are never kept in extension storage.
-- Permissions: required `nativeMessaging`, `storage`, `activeTab`, `contextMenus`; optional, asked
-  for when the feature is turned on: `proxy` (browser-only mode), `privacy` (WebRTC policy),
-  `webRequest` + per-site host permissions (related domains), `webNavigation` (blocked-site
-  hint), `notifications`.
+- Permissions, as the manifests declare them:
+  - Required on Chrome and Edge: `nativeMessaging`, `storage`, `activeTab`, `contextMenus`, `proxy`,
+    `webRequest`, and host permission `<all_urls>`.
+  - Required on Firefox: `nativeMessaging`, `storage`, `activeTab`, `contextMenus`, `webRequest`,
+    and `<all_urls>`.
+  - Optional on both: `privacy` (WebRTC policy), `notifications`. Optional on Firefox only: `proxy`
+    (browser-only mode).
+  - `webRequest` observes the hosts a tab loads, so the popup can list related domains.
+  - `<all_urls>` lets that observation run on any site; without it, related-domain discovery
+    would only work on hosts the user had granted.
+  - `webNavigation` (blocked-site hint, v1.x) is not declared yet; it must be added to both
+    manifests before that feature ships.
+  - Update 2026-12-04: this supersedes the earlier optional-permission design, where `webRequest`
+    and per-site hosts were requested when the feature was turned on. These are now install-time
+    permissions, so Chrome and Firefox show a broader install warning, and Chrome also grants
+    `proxy` at install. This is an owner decision.
 
 ### "Route this site" maps onto the existing model
 

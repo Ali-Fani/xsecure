@@ -377,7 +377,8 @@ fn user_rule_set_route_and_dns_order() {
             assert_eq!(rules[direct]["outbound"], "direct");
             // sing-box uses first match: user-direct precedes user-proxy, so direct wins on overlap.
             assert!(direct < proxy, "{tag}: user-direct must precede user-proxy");
-            assert!(pos(rules, |r| r["ip_is_private"] == true, "private rule") < direct);
+            // The fixed private rule follows the user rules (ADR 0005), so a listed private CIDR wins.
+            assert!(pos(rules, |r| r["ip_is_private"] == true, "private rule") > proxy, "{tag}");
 
             // Reject for user-proxy UDP only when the profile has no UDP (`!udp_proxy`), in every mode.
             let reject = rules.iter().position(|r| r["rule_set"] == json!(["user-proxy"]) && r["action"] == "reject");
@@ -555,4 +556,45 @@ fn every_mode_and_matcher_builds_and_checks() {
         check_refs(&tag, &cfg);
         singbox_check(&tag, &cfg);
     }
+}
+
+/// Inline rules (no user rule-sets): proxy-server direct rules, then user rules and geo rule-sets,
+/// then `ip_is_private -> direct`, then the UDP reject, then `final`.
+#[test]
+fn private_rule_follows_server_and_user_rules() {
+    for mode in MODES {
+        let cfg = build_config(&trojan(), &full(mode), &opts(ConnectMode::Tun)).unwrap();
+        let tag = format!("private-order-{mode:?}");
+        check_refs(&tag, &cfg);
+        let rules = route_rules(&cfg);
+        let private = pos(rules, |r| r["ip_is_private"] == true, "private rule");
+        assert_eq!(rules[private]["outbound"], "direct", "{tag}");
+        // The proxy server host stays first so the proxy never loops.
+        let server = pos(rules, |r| r["domain"] == json!(["tj.example.org"]), "server direct rule");
+        assert_eq!(rules[server]["outbound"], "direct", "{tag}");
+        assert!(server < private, "{tag}");
+        if mode != SplitMode::Off {
+            let outbound = if mode == SplitMode::Include { "proxy" } else { "direct" };
+            let inline = pos(rules, |r| r["ip_cidr"].is_array() && r["outbound"] == outbound, "inline ip rule");
+            let geo = pos(rules, |r| r["rule_set"] == json!(["geoip-ir", "geosite-ir"]), "geo rule");
+            assert!(server < inline && inline < private, "{tag}");
+            assert!(geo < private, "{tag}");
+        }
+        // The final UDP reject stays after the private rule, so LAN UDP is not rejected.
+        if let Some(reject) = rules.iter().position(|r| *r == json!({"network": "udp", "action": "reject"})) {
+            assert!(private < reject, "{tag}");
+        }
+    }
+}
+
+/// Starts nothing: `sing-box check` on an Include config that proxies a listed private CIDR.
+#[test]
+fn include_with_listed_private_cidr_passes_sing_box_check() {
+    let s = SplitTunnel {
+        ips: vec!["10.0.0.0/8".into(), "192.168.50.0/24".into()],
+        ..split(SplitMode::Include)
+    };
+    let cfg = build_config(&trojan(), &s, &opts(ConnectMode::Tun)).unwrap();
+    check_refs("include-private-cidr", &cfg);
+    singbox_check("include-private-cidr", &cfg);
 }

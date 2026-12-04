@@ -42,6 +42,24 @@ Ensure `xsecure-native-host.exe` is built (`cargo build -p xsecure-native-host`)
 - **Firefox (Windows Registry):**
   `HKCU\Software\Mozilla\NativeMessagingHosts\com.xsecure.native` default string value pointing to a JSON manifest with `"allowed_extensions": ["xsecure@xsecure.local"]`.
 
+## Permissions
+
+Declared in `manifest.chrome.json` and `manifest.firefox.json`. Permissions marked "required" are granted at install.
+
+| Permission | Chrome / Edge | Firefox | Used for |
+|---|---|---|---|
+| `nativeMessaging` | required | required | Talking to `com.xsecure.native` |
+| `storage` | required | required | UI settings and recent site-rule history (no secrets) |
+| `activeTab` | required | required | Reading the current tab for the popup |
+| `contextMenus` | required | required | "Route this site" and import menu items |
+| `webRequest` | required | required | Observing the hosts a tab loads, for related domains |
+| `<all_urls>` | required (host) | required | Lets that observation run on any site |
+| `proxy` | required | optional | Browser-only mode (per-browser proxy) |
+| `privacy` | optional | optional | WebRTC leak protection |
+| `notifications` | optional | optional | Connection status notifications |
+
+The extension never reads credentials: it stores no passwords, keys or subscription URLs, and it never exports profiles.
+
 ## Credits & Inspirations
 
 The failed/timed-out resource detector, per-tab resource status workflow, and quick tab-reload UX in `extensions/browser/` were inspired by **Proxy SwitchyOmega** (`https://github.com/FelisCatus/SwitchyOmega`) and **SwitchyOmega-V3** (`https://github.com/mrfanii/SwitchyOmega-V3`). All code in `extensions/browser/` is a clean-room `MIT` implementation written from scratch with no `GPL-3.0` code copied.

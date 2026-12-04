@@ -115,10 +115,6 @@
         "port": 443
       },
       {
-        "ip_is_private": true,
-        "outbound": "direct"
-      },
-      {
         "domain": [
           "hy.example.org"
         ],
@@ -138,6 +134,10 @@
         "rule_set": [
           "geosite-ir"
         ]
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
       }
     ]
   }

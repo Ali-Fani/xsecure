@@ -39,7 +39,6 @@ There is one split-tunnel set per **routing profile**, and the user picks the ac
 1. Fixed rules always come first:
    - `sniff`
    - DNS hijack (`protocol: dns`)
-   - private and LAN ranges → `direct`
    - the server's own IP → `direct`, which avoids loops
    - block list → `reject`
 2. The user's matchers become **separate** route rules with the same outbound. Inside one sing-box rule, the address fields OR together but are **AND**ed with `process_*` (confirmed in the ADR 0006 spike, 2026-11-20):
@@ -50,6 +49,7 @@ There is one split-tunnel set per **routing profile**, and the user picks the ac
    - **Include:** matched → `proxy`, `final: direct`
    - **Exclude:** matched → `direct`, `final: proxy`
    - **Off:** `final: proxy`
+   - Private and LAN destinations (sing-box `ip_is_private`) → `direct` come after the user's rules and before the final UDP reject, so a listed private CIDR is honored and unlisted LAN traffic stays direct.
 4. DNS follows the same split. Domains that go direct resolve through the system or local DNS, and proxied domains resolve through remote DNS over the proxy. This prevents DNS leaks in Include mode and avoids broken geo-CDN answers in Exclude mode.
 5. Geo uses sing-box **remote rule-sets** (`.srs`), downloaded through `proxy` with a local cache. The sources are configurable, and the defaults are the SagerNet geoip/geosite rule-set repos plus a regional source (for example Chocolate4U Iran rules).
 

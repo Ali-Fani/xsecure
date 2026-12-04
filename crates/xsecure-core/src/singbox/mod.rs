@@ -135,6 +135,10 @@ pub enum BuildError {
     BadRuleSetUrl(String),
     /// OpenVPN directive not on the allowlist; holds the name only, never its value.
     DisallowedDirective(String),
+    /// `Exact` domain starting with `.` (it could never match; use a `Suffix` instead).
+    LeadingDotExact(String),
+    /// Domain regex that is over the length limit or not RE2-compatible; holds at most 64 chars.
+    BadRegex(String),
 }
 
 impl fmt::Display for BuildError {
@@ -147,6 +151,8 @@ impl fmt::Display for BuildError {
             Self::BadIp(s) => write!(f, "invalid IP or CIDR: {s:?}"),
             Self::BadGeoName(s) => write!(f, "invalid geo name: {s:?}"),
             Self::DisallowedDirective(s) => write!(f, "openvpn directive not allowed: {s:?}"),
+            Self::LeadingDotExact(s) => write!(f, "exact domain must not start with '.' (use a suffix rule): {s:?}"),
+            Self::BadRegex(s) => write!(f, "invalid domain regex (max 1024 chars, no look-around or backreferences): {s:?}"),
             Self::BadDnsUrl(s) => write!(f, "invalid DNS server: {s:?}"),
             Self::BadRuleSetUrl(s) => {
                 write!(f, "invalid rule-set URL template (must be https:// and contain {{name}}): {s:?}")
@@ -302,9 +308,18 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
     }
     for d in &split.domains {
         let (key, v) = match d {
+            DomainMatch::Exact(v) if v.trim().starts_with('.') => return Err(BuildError::LeadingDotExact(v.clone())),
             DomainMatch::Exact(v) => ("domain", v),
             DomainMatch::Suffix(v) => ("domain_suffix", v),
             DomainMatch::Keyword(v) => ("domain_keyword", v),
+            DomainMatch::Regex(v) if crate::split_tunnel::compile_domain_regex(v).is_none() => {
+                // Never echo more than 64 chars of a pattern in errors.
+                let mut preview: String = v.chars().take(64).collect();
+                if v.chars().count() > 64 {
+                    preview.push_str("...");
+                }
+                return Err(BuildError::BadRegex(preview));
+            }
             DomainMatch::Regex(v) => ("domain_regex", v),
         };
         let v = non_empty(v, "domain matcher")?;
@@ -381,7 +396,6 @@ fn build_with_proxies(
         }
         rules.push(rule(json!({"process_path": opts.sidecar_binaries}), "direct"));
     }
-    rules.push(rule(json!({"ip_is_private": true}), "direct"));
 
     // The proxy server(s) themselves must never be routed through the proxy.
     let mut direct_ips = BTreeSet::new();
@@ -465,6 +479,9 @@ fn build_with_proxies(
             push_matched(json!({"rule_set": all}));
         }
     }
+    // After the user rules, so a listed private CIDR wins; unlisted LAN traffic still goes direct.
+    // Before the UDP reject, so unlisted LAN UDP (mDNS, SSDP, LAN DNS) is not rejected.
+    rules.push(rule(json!({"ip_is_private": true}), "direct"));
     if !udp_proxy && matches!(split.mode, SplitMode::Off | SplitMode::Exclude) {
         rules.push(json!({"network": "udp", "action": "reject"}));
     }

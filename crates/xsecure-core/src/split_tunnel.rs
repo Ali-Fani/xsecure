@@ -112,21 +112,61 @@ fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
     n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// Longest accepted `DomainMatch::Regex` pattern, in chars.
+pub(crate) const MAX_REGEX_CHARS: usize = 1024;
+
+/// Compiles a domain regex with Rust's RE2-style engine. `None` if too long or not compilable.
+/// shortcut: compiled per call in `match_host` (rare regex entries only), precompile if lists grow.
+pub(crate) fn compile_domain_regex(pat: &str) -> Option<regex::Regex> {
+    if pat.chars().count() > MAX_REGEX_CHARS {
+        return None;
+    }
+    regex::Regex::new(pat).ok()
+}
+
+/// Destination IPs that sing-box's `ip_is_private` rule matches. Mirrors sing-box (believed to be Go
+/// netip `IsPrivate` + `IsLoopback` + `IsLinkLocalUnicast`, with IPv4-mapped unmapped): IPv4
+/// 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16; IPv6 ::1, fc00::/7, fe80::/10. Not included:
+/// 100.64/10 (CGNAT) and 0.0.0.0/8. Verify on sing-box upgrade.
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(v4));
+            }
+            let first = a.segments()[0];
+            a == Ipv6Addr::LOCALHOST || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn private_route() -> RouteMatch {
+    RouteMatch { outbound: "direct".into(), rule: Some("private".into()) }
+}
+
 /// Evaluates how `host` (domain or IP literal, optionally with port/trailing dot) would be
-/// routed under `split`. Returns `"unknown"` when a complex regex or GeoIP/GeoSite list may apply.
+/// routed under `split`. Returns `"unknown"` only when a GeoIP/GeoSite list may apply.
+/// Mirrors the built config order: user IP/domain rules, geo rule-sets, then the fixed private rule.
 pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
-    let (matched_out, default_out) = match split.mode {
-        SplitMode::Off => return RouteMatch { outbound: "proxy".into(), rule: None },
-        SplitMode::Exclude => ("direct", "proxy"),
-        SplitMode::Include => ("proxy", "direct"),
+    let (ip, norm) = normalize_host(host);
+    if split.mode == SplitMode::Off {
+        // Off has no user rules; the fixed private rule still applies.
+        return match ip {
+            Some(a) if is_private_ip(a) => private_route(),
+            _ => RouteMatch { outbound: "proxy".into(), rule: None },
+        };
+    }
+    let (matched_out, default_out) = if split.mode == SplitMode::Exclude {
+        ("direct", "proxy")
+    } else {
+        ("proxy", "direct")
     };
 
-    let (ip, norm) = normalize_host(host);
     if let Some(rule) = ip.and_then(|a| first_cidr_rule(split, a)) {
         return RouteMatch { outbound: matched_out.into(), rule: Some(rule) };
     }
 
-    let mut first_regex: Option<&str> = None;
     if !norm.is_empty() {
         for d in &split.domains {
             match d {
@@ -149,16 +189,13 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
                     }
                 }
                 DomainMatch::Regex(pat) => {
-                    if first_regex.is_none() {
-                        first_regex = Some(pat.as_str());
+                    // An invalid pattern cannot match (validation rejects it before any config is built).
+                    if compile_domain_regex(pat).is_some_and(|re| re.is_match(&norm)) {
+                        return RouteMatch { outbound: matched_out.into(), rule: Some(format!("regex:{pat}")) };
                     }
                 }
             }
         }
-    }
-
-    if let Some(pat) = first_regex {
-        return RouteMatch { outbound: "unknown".into(), rule: Some(format!("regex:{pat}")) };
     }
 
     // `private` is dropped at validation/build (the fixed ip_is_private rule covers it), so it is not a geo list.
@@ -173,6 +210,9 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         return RouteMatch { outbound: "unknown".into(), rule: Some(parts.join(",")) };
     }
 
+    if ip.is_some_and(is_private_ip) {
+        return private_route();
+    }
     RouteMatch { outbound: default_out.into(), rule: None }
 }
 

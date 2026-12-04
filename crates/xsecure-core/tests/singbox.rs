@@ -513,7 +513,9 @@ fn match_host_covers_modes_and_normalizes() {
         geosite: vec!["category-ads-all".into()],
     };
     assert_eq!(match_host(&inc, "www.youtube.com"), RouteMatch { outbound: "proxy".into(), rule: Some("suffix:youtube.com".into()) });
-    assert_eq!(match_host(&inc, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some(r"regex:^ads\..*".into()) });
+    // Regex `^ads\..*` now evaluates and misses; the geo lists then make the host "unknown".
+    assert_eq!(match_host(&inc, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir,geosite:category-ads-all".into()) });
+    assert_eq!(match_host(&inc, "ads.example.com"), RouteMatch { outbound: "proxy".into(), rule: Some(r"regex:^ads\..*".into()) });
 
     let geo_only = SplitTunnel { geoip: vec!["ir".into()], geosite: vec![], ..split(SplitMode::Exclude) };
     assert_eq!(match_host(&geo_only, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir".into()) });

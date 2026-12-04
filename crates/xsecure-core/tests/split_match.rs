@@ -118,32 +118,31 @@ fn precedence_domains_first_hit_in_list_order() {
 }
 
 #[test]
-fn precedence_regex_does_not_stop_later_plain_matches() {
-    // A regex listed first is only remembered; a later plain match still wins.
+fn precedence_regex_is_evaluated_in_list_order() {
+    // Regexes take part in list order like the other kinds: the first hit wins.
     let dom = |d: Vec<DomainMatch>| SplitTunnel { domains: d, ..split(SplitMode::Include) };
     check(vec![
         (
-            "regex first, later suffix hits",
+            "regex first, later suffix also hits",
             dom(vec![DomainMatch::Regex("^ads".into()), DomainMatch::Suffix("example.com".into())]),
             "ads.example.com",
-            rm("proxy", Some("suffix:example.com")),
+            rm("proxy", Some("regex:^ads")),
         ),
         (
-            "regex first, later keyword hits",
+            "regex first misses, later keyword hits",
             dom(vec![DomainMatch::Regex("^zzz".into()), DomainMatch::Keyword("ads".into())]),
             "ads.x.com",
             rm("proxy", Some("keyword:ads")),
         ),
-        // Regex-only match cannot be evaluated here, so it yields "unknown" with the pattern.
-        ("regex only is unknown", dom(vec![DomainMatch::Regex("^ads".into())]), "ads.x.com", rm("unknown", Some("regex:^ads"))),
-        // Regexes are never evaluated, so any unmatched host still reports "unknown" (not default).
-        ("regex miss is unknown", dom(vec![DomainMatch::Regex("^ads".into())]), "example.com", rm("unknown", Some("regex:^ads"))),
-        // With several regexes, the first one in list order is reported.
+        ("regex hit", dom(vec![DomainMatch::Regex("^ads".into())]), "ads.x.com", rm("proxy", Some("regex:^ads"))),
+        // A miss falls through to the mode default, not "unknown".
+        ("regex miss falls to default", dom(vec![DomainMatch::Regex("^ads".into())]), "example.com", rm("direct", None)),
+        // Several matching regexes: the first one in list order is reported.
         (
-            "first regex reported",
-            dom(vec![DomainMatch::Regex("a$".into()), DomainMatch::Regex("b$".into())]),
-            "b",
-            rm("unknown", Some("regex:a$")),
+            "first matching regex reported",
+            dom(vec![DomainMatch::Regex("^a".into()), DomainMatch::Regex("b$".into())]),
+            "ab",
+            rm("proxy", Some("regex:^a")),
         ),
     ]);
 }
@@ -218,6 +217,9 @@ fn ip_cidr_table_in_exclude_mode() {
         if want {
             let label = format!("ip:{cidr}");
             assert_eq!(got, rm("direct", Some(label.as_str())), "{host} in {cidr}");
+        } else if host.starts_with("10.") {
+            // Private and unmatched: the fixed private rule sends it direct (after user rules).
+            assert_eq!(got, rm("direct", Some("private")), "{host} not in {cidr}");
         } else {
             assert_eq!(got, rm("proxy", None), "{host} not in {cidr}");
         }
@@ -226,17 +228,66 @@ fn ip_cidr_table_in_exclude_mode() {
 
 #[test]
 fn invalid_cidr_is_ignored_by_match_host_but_rejected_by_validation() {
-    for (bad, host) in [
-        ("not-an-ip", "1.2.3.4"),
-        ("1.2.3.4/33", "1.2.3.4"),
-        ("::1/129", "::1"),
-        ("1.2.3.4/", "1.2.3.4"),
-        ("1.2.3.4/8/8", "1.2.3.4"),
+    // A bad entry matches nothing. ::1 is loopback, so after the entry is ignored it is `private`
+    // (direct), not the Exclude default (proxy). 1.2.3.4 is public and stays on the default.
+    let proxy = rm("proxy", None);
+    let private = rm("direct", Some("private"));
+    for (bad, host, want) in [
+        ("not-an-ip", "1.2.3.4", proxy.clone()),
+        ("1.2.3.4/33", "1.2.3.4", proxy.clone()),
+        ("::1/129", "::1", private),
+        ("1.2.3.4/", "1.2.3.4", proxy.clone()),
+        ("1.2.3.4/8/8", "1.2.3.4", proxy),
     ] {
         let s = SplitTunnel { ips: vec![bad.into()], ..split(SplitMode::Exclude) };
-        assert_eq!(match_host(&s, host), rm("proxy", None), "{bad}");
+        assert_eq!(match_host(&s, host), want, "{bad}");
         assert!(matches!(validate_split(&s), Err(BuildError::BadIp(_))), "{bad}");
     }
+}
+
+#[test]
+fn private_ip_literals_mirror_sing_box_ip_is_private() {
+    // Private set per split_tunnel::is_private_ip. 100.64/10 and 0.0.0.0/8 are not private.
+    let private = [
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "::1",
+        "fc00::1",
+        "fd12::1",
+        "fe80::1",
+        "febf::1",
+        "::ffff:10.1.2.3",
+        "[fd00::5]:443",
+    ];
+    let public = ["8.8.8.8", "172.32.0.1", "100.64.0.1", "0.0.0.1", "2001:db8::1", "fec0::1", "example.com"];
+    let exclude = split(SplitMode::Exclude);
+    for h in private {
+        assert_eq!(match_host(&exclude, h), rm("direct", Some("private")), "{h}");
+        // Include default is direct too, so the rule label is what tells private apart.
+        assert_eq!(match_host(&split(SplitMode::Include), h), rm("direct", Some("private")), "{h}");
+        // Off: the fixed rule still applies.
+        assert_eq!(match_host(&split(SplitMode::Off), h), rm("direct", Some("private")), "{h}");
+    }
+    for h in public {
+        assert_eq!(match_host(&exclude, h), rm("proxy", None), "{h}");
+        assert_eq!(match_host(&split(SplitMode::Include), h), rm("direct", None), "{h}");
+    }
+}
+
+#[test]
+fn listed_private_cidr_beats_the_private_rule() {
+    // Include: the listed range goes through the proxy; unlisted LAN stays direct.
+    let inc = SplitTunnel { ips: vec!["10.0.0.0/8".into()], ..split(SplitMode::Include) };
+    assert_eq!(match_host(&inc, "10.1.2.3"), rm("proxy", Some("ip:10.0.0.0/8")));
+    assert_eq!(match_host(&inc, "192.168.1.5"), rm("direct", Some("private")));
+    // Exclude: the listed range is direct by the user rule; unlisted LAN is direct by the private rule.
+    let exc = SplitTunnel { ips: vec!["10.0.0.0/8".into()], ..split(SplitMode::Exclude) };
+    assert_eq!(match_host(&exc, "10.1.2.3"), rm("direct", Some("ip:10.0.0.0/8")));
+    assert_eq!(match_host(&exc, "192.168.1.5"), rm("direct", Some("private")));
 }
 
 #[test]
@@ -425,16 +476,22 @@ fn duplicate_geosite_is_deduped_at_build_not_validation() {
 // ---- 7. Regex -----------------------------------------------------------------------------
 
 #[test]
-fn known_gap_invalid_regex_is_accepted() {
-    // Known gap: validation does not compile regexes, so a broken pattern is saved and only
-    // fails later when sing-box loads it.
-    for pat in ["([unclosed", "*", "a{2,1}"] {
-        let s = SplitTunnel { domains: vec![DomainMatch::Regex(pat.into())], ..split(SplitMode::Include) };
-        assert!(validate_split(&s).is_ok(), "{pat}");
-        assert!(build_user_rule_sets(&s).is_ok(), "{pat}");
-        let label = format!("regex:{pat}");
-        assert_eq!(match_host(&s, "x.example"), rm("unknown", Some(label.as_str())), "{pat}");
+fn invalid_regex_is_rejected_by_validation() {
+    for pat in ["([unclosed", "*", "a{2,1}", "(?=a)"] {
+        let s = one(DomainMatch::Regex(pat.into()));
+        assert!(matches!(validate_split(&s), Err(BuildError::BadRegex(_))), "{pat}");
+        assert!(build_user_rule_sets(&s).is_err(), "{pat}");
     }
+}
+
+#[test]
+fn regex_length_limit_and_error_preview() {
+    assert!(validate_split(&one(DomainMatch::Regex("a".repeat(1024)))).is_ok());
+    let long = "a".repeat(1025);
+    let err = validate_split(&one(DomainMatch::Regex(long.clone()))).expect_err("over 1024 chars");
+    assert!(matches!(err, BuildError::BadRegex(_)));
+    // The error never echoes the whole pattern.
+    assert!(!err.to_string().contains(&long));
 }
 
 // ---- Known bugs (kept, ignored) -------------------------------------------------------------
@@ -443,14 +500,22 @@ fn known_gap_invalid_regex_is_accepted() {
 fn plus_prefix_cidr_is_not_matched_by_match_host() {
     let s = SplitTunnel { ips: vec!["10.0.0.0/+8".into()], ..split(SplitMode::Exclude) };
     assert!(matches!(validate_split(&s), Err(BuildError::BadIp(_))));
-    assert_eq!(match_host(&s, "10.1.2.3"), rm("proxy", None));
+    // The entry is ignored, so 10.1.2.3 is unmatched and private: direct via the fixed rule.
+    assert_eq!(match_host(&s, "10.1.2.3"), rm("direct", Some("private")));
 }
 
 #[test]
-#[ignore = "bug: Exact with a leading dot never matches (only Suffix strips the dot), so the rule is a silent no-op"]
-fn exact_with_leading_dot_matches_plain_host() {
+fn exact_with_leading_dot_is_rejected() {
     let s = one(DomainMatch::Exact(".example.com".into()));
-    assert_eq!(match_host(&s, "example.com"), rm("proxy", Some("exact:.example.com")));
+    assert!(matches!(validate_split(&s), Err(BuildError::LeadingDotExact(_))));
+    assert!(build_user_rule_sets(&s).is_err());
+}
+
+#[test]
+fn suffix_with_leading_dot_is_accepted() {
+    let s = one(DomainMatch::Suffix(".example.com".into()));
+    assert!(validate_split(&s).is_ok());
+    assert_eq!(match_host(&s, "www.example.com"), rm("proxy", Some("suffix:.example.com")));
 }
 
 #[test]
@@ -460,8 +525,7 @@ fn private_geoip_is_not_unknown_in_match_host() {
 }
 
 #[test]
-#[ignore = "bug: match_host skips the fixed ip_is_private->direct rule, so a LAN IP shows proxy in Exclude"]
 fn lan_ip_is_direct_in_exclude_mode() {
     let s = split(SplitMode::Exclude);
-    assert_eq!(match_host(&s, "192.168.1.5").outbound, "direct");
+    assert_eq!(match_host(&s, "192.168.1.5"), rm("direct", Some("private")));
 }

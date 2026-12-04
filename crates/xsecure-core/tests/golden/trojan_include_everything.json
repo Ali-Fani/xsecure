@@ -164,10 +164,6 @@
         ]
       },
       {
-        "ip_is_private": true,
-        "outbound": "direct"
-      },
-      {
         "domain": [
           "tj.example.org"
         ],
@@ -212,6 +208,10 @@
           "geosite-category-ads-all",
           "geosite-ir"
         ]
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
       }
     ]
   }
