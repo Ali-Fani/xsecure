@@ -358,8 +358,8 @@ public static class SentryReporter
             if (raw.Length > MaxAttachmentBytes)
             {
                 // Keep the tail (most recent logs) within the attachment size budget.
-                var tail = raw.AsSpan(raw.Length - MaxAttachmentBytes);
-                attachmentBytes = tail.ToArray();
+                attachmentBytes = new byte[MaxAttachmentBytes];
+                Buffer.BlockCopy(raw, raw.Length - MaxAttachmentBytes, attachmentBytes, 0, MaxAttachmentBytes);
             }
             else
             {

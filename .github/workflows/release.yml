@@ -62,7 +62,7 @@ jobs:
           }
 
       - name: Install Rust (stable, clippy)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           components: clippy
@@ -142,7 +142,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
@@ -342,7 +342,7 @@ jobs:
           ### Corresponding Upstream Engine Sources (ADR 0008)
           - **sing-box** \`v${SINGBOX_VER}\`: https://github.com/SagerNet/sing-box/tree/v${SINGBOX_VER}
           - **Xray-core** \`v${XRAY_VER}\`: https://github.com/XTLS/Xray-core/tree/v${XRAY_VER}
-          - **Tor Expert Bundle** \`${TOR_VER}\`: https://dist.torproject.org/torbrowser/${TOR_VER}/
+          - **Tor Expert Bundle** \`${TOR_VER}\`: https://archive.torproject.org/tor-package-archive/torbrowser/${TOR_VER}/
           - **psiphon-tunnel-core** \`v${PSIPHON_VER}\`: https://github.com/Psiphon-Labs/psiphon-tunnel-core/tree/v${PSIPHON_VER}
           - **xsecure-awg** \`v${AWG_VER}\`: bundled in \`helpers/xsecure-awg/\` (\`GPL-3.0-or-later\`)
           EOF
