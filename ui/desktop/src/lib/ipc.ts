@@ -51,6 +51,21 @@ async function tauriListen<T>(
 }
 
 export const ipc = {
+  /**
+   * Reads clipboard text. Prefers the native Win32 command inside Tauri (WebView2's
+   * navigator.clipboard is unreliable); falls back to the web API. Never log the result.
+   */
+  async readClipboardText(): Promise<string> {
+    if (isTauriRuntime()) {
+      try {
+        return await tauriInvoke<string>("read_clipboard_text");
+      } catch {
+        // fall through to the web clipboard API
+      }
+    }
+    return navigator.clipboard.readText();
+  },
+
   async hello(): Promise<HelloResult> {
     if (isTauriRuntime()) return tauriInvoke<HelloResult>("ipc_hello");
     return { ...mockBackend.hello };

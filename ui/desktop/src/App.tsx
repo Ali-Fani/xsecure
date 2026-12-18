@@ -8,7 +8,6 @@ import {
   Languages,
   Moon,
   Route,
-  Rss,
   ScrollText,
   Settings,
   Sun,
@@ -23,7 +22,6 @@ import { HomePage } from "@/pages/HomePage";
 import { ServersPage } from "@/pages/ServersPage";
 import { SplitPage } from "@/pages/SplitPage";
 import { StatisticsPage } from "@/pages/StatisticsPage";
-import { SubscriptionsPage } from "@/pages/SubscriptionsPage";
 import { LogsPage } from "@/pages/LogsPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { I18nProvider, useI18n } from "@/i18n";
@@ -41,7 +39,6 @@ const NAV_ITEMS: NavItem[] = [
   { id: "servers", labelKey: "nav_servers", icon: Globe },
   { id: "split", labelKey: "nav_split", icon: Route },
   { id: "stats", labelKey: "nav_stats", icon: BarChart3 },
-  { id: "subscriptions", labelKey: "nav_subscriptions", icon: Rss },
   { id: "logs", labelKey: "nav_logs", icon: ScrollText },
   { id: "settings", labelKey: "nav_settings", icon: Settings },
 ];
@@ -74,8 +71,6 @@ function ShellContent() {
         return <SplitPage />;
       case "stats":
         return <StatisticsPage />;
-      case "subscriptions":
-        return <SubscriptionsPage />;
       case "logs":
         return <LogsPage />;
       case "settings":
@@ -199,7 +194,7 @@ function ShellContent() {
 
         {/* Main Content */}
         <main className="flex-1 overflow-y-auto p-6">
-          <div className="mx-auto max-w-5xl">{renderPage()}</div>
+          <div className={`mx-auto ${page === "servers" ? "max-w-7xl" : "max-w-5xl"}`}>{renderPage()}</div>
         </main>
       </div>
 
