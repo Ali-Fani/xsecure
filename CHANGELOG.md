@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.6-alpha.1] - 2026-12-18
+
+Component versions: `service 0.1.6`, `ui 0.1.6`, `extension 0.1.6`.
+
+### Fixed
+- WinUI 3 app pipe-server trust check now verifies installed `LocalSystem` `xsecure` Windows services via non-elevated SCM queries (`QueryServiceStatusEx` + `QueryServiceConfigW`) before falling back to `OpenProcess`, fixing `pipe server is not a trusted xsecure-service.exe` when connecting to the installed service.
+- Omitted WiX `.wixpdb` debug symbol files (`-pdbtype none`) from packaged release artifacts and `SHA256SUMS.txt`.
+
+### Changed
+- Aligned release tag (`v0.1.6-alpha.1`) with all component versions (`0.1.6`).
+
 ## [0.1.0-alpha.1] - 2026-12-18
 
 Component versions: `service 0.1.5`, `ui 0.1.4`, `extension 0.1.6`.

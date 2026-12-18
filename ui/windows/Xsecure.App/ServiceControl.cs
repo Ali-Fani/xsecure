@@ -26,7 +26,9 @@ public static class ServiceControl
     private const string ServiceName = "xsecure";
     private const string ServiceExeName = "xsecure-service.exe";
     private const uint ScManagerConnect = 0x0001;
+    private const uint ServiceQueryConfig = 0x0001;
     private const uint ServiceQueryStatus = 0x0004;
+    private const uint ScStatusProcessInfo = 0;
     private const int ErrorServiceDoesNotExist = 1060;
     private const int ErrorCancelled = 1223;
 
@@ -87,6 +89,100 @@ public static class ServiceControl
     {
         var candidates = ServiceExeCandidates();
         return candidates.Count > 0 ? candidates[0] : null;
+    }
+
+    /// <summary>
+    /// True when <paramref name="pid"/> belongs to the live Windows SCM service named <c>xsecure</c>
+    /// and its registered binary path resolves to one of <see cref="ServiceExeCandidates"/>.
+    /// Requires only non-elevated SCM query rights so it works when the service runs as LocalSystem.
+    /// </summary>
+    internal static bool IsTrustedRunningServicePid(uint pid)
+    {
+        if (pid == 0) return false;
+        try
+        {
+            var scm = OpenSCManagerW(null, null, ScManagerConnect);
+            if (scm == 0) return false;
+            try
+            {
+                var svc = OpenServiceW(scm, ServiceName, ServiceQueryStatus | ServiceQueryConfig);
+                if (svc == 0) return false;
+                try
+                {
+                    if (!QueryServiceStatusEx(
+                            svc,
+                            ScStatusProcessInfo,
+                            out var ssp,
+                            (uint)Marshal.SizeOf<SERVICE_STATUS_PROCESS>(),
+                            out _))
+                    {
+                        return false;
+                    }
+
+                    if (ssp.dwCurrentState is not (ServiceRunning or ServiceStartPending) ||
+                        ssp.dwProcessId != pid)
+                    {
+                        return false;
+                    }
+
+                    _ = QueryServiceConfigW(svc, 0, 0, out var bytesNeeded);
+                    if (bytesNeeded == 0) return false;
+
+                    var buf = Marshal.AllocHGlobal((int)bytesNeeded);
+                    try
+                    {
+                        if (!QueryServiceConfigW(svc, buf, bytesNeeded, out _))
+                            return false;
+
+                        var cfg = Marshal.PtrToStructure<QUERY_SERVICE_CONFIG>(buf);
+                        var rawPath = cfg.lpBinaryPathName == 0
+                            ? null
+                            : Marshal.PtrToStringUni(cfg.lpBinaryPathName);
+                        var exePath = ExtractServiceExePath(rawPath);
+                        return !string.IsNullOrEmpty(exePath) && IsTrustedServicePath(exePath);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buf);
+                    }
+                }
+                finally
+                {
+                    CloseServiceHandle(svc);
+                }
+            }
+            finally
+            {
+                CloseServiceHandle(scm);
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    internal static string? ExtractServiceExePath(string? commandLine)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine)) return null;
+        var s = commandLine.Trim();
+        if (s[0] == '"')
+        {
+            var endQuote = s.IndexOf('"', 1);
+            return endQuote > 1 ? s.Substring(1, endQuote - 1) : null;
+        }
+
+        var exeIdx = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        while (exeIdx >= 0)
+        {
+            var end = exeIdx + 4;
+            if (end == s.Length || char.IsWhiteSpace(s[end]))
+                return s.Substring(0, end);
+            exeIdx = s.IndexOf(".exe", end, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var ws = s.IndexOfAny([' ', '\t']);
+        return ws > 0 ? s.Substring(0, ws) : s;
     }
 
     /// <summary>
@@ -250,6 +346,34 @@ public static class ServiceControl
         public uint dwWaitHint;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS_PROCESS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+        public uint dwProcessId;
+        public uint dwServiceFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct QUERY_SERVICE_CONFIG
+    {
+        public uint dwServiceType;
+        public uint dwStartType;
+        public uint dwErrorControl;
+        public nint lpBinaryPathName;
+        public nint lpLoadOrderGroup;
+        public uint dwTagId;
+        public nint lpDependencies;
+        public nint lpServiceStartName;
+        public nint lpDisplayName;
+    }
+
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
 
@@ -258,6 +382,21 @@ public static class ServiceControl
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool QueryServiceStatus(nint hService, out SERVICE_STATUS lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatusEx(
+        nint hService,
+        uint infoLevel,
+        out SERVICE_STATUS_PROCESS lpBuffer,
+        uint cbBufSize,
+        out uint pcbBytesNeeded);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryServiceConfigW(
+        nint hService,
+        nint lpServiceConfig,
+        uint cbBufSize,
+        out uint pcbBytesNeeded);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(nint hSCObject);

@@ -259,6 +259,7 @@ if (-not $PortableOnly) {
 
     & wix build (Join-Path $repo 'installer\Product.wxs') `
         -arch x64 `
+        -pdbtype none `
         -ext WixToolset.Util.wixext `
         -ext WixToolset.UI.wixext `
         -d "ProductVersion=$msiVer" `
@@ -271,6 +272,7 @@ if (-not $PortableOnly) {
 
     & wix build (Join-Path $repo 'installer\Bundle.wxs') `
         -arch x64 `
+        -pdbtype none `
         -ext WixToolset.BootstrapperApplications.wixext `
         -d "ProductVersion=$releaseVer" `
         -d "MsiPath=$msiOut" `

@@ -464,34 +464,59 @@ public sealed class ServiceClient
     }
 
     /// <summary>
-    /// True only when the pipe's server process image is one of the install paths the app launches
-    /// (<see cref="ServiceControl.IsTrustedServicePath"/>), not just a file with the right name. Fails closed: any error
-    /// (access denied, unknown pid, missing API, bad path) rejects the server. The SYSTEM-owner alternative is
-    /// not implemented: reading a SYSTEM process token needs elevation the UI does not have.
+    /// True only when the pipe's server process is verified as the trusted <c>xsecure</c> service.
+    /// <para>
+    /// Installed LocalSystem services deny <c>PROCESS_QUERY_LIMITED_INFORMATION</c> to unelevated
+    /// interactive processes, so this checks Windows SCM (<see cref="ServiceControl.IsTrustedRunningServicePid"/>,
+    /// verifying both the live service PID and trusted binary path) first, and falls back to
+    /// <c>OpenProcess</c> + <c>QueryFullProcessImageNameW</c> for non-SCM <c>--console</c> dev runs.
+    /// Fails closed on any error.
+    /// </para>
     /// </summary>
     private static bool IsServicePipeServer(SafePipeHandle pipe)
     {
         try
         {
-            if (!GetNamedPipeServerProcessId(pipe, out var pid)) return false;
+            if (!GetNamedPipeServerProcessId(pipe, out var pid) || pid == 0)
+            {
+                Log.Warn($"pipe trust check failed: GetNamedPipeServerProcessId error {Marshal.GetLastWin32Error()}");
+                return false;
+            }
+
+            if (ServiceControl.IsTrustedRunningServicePid(pid))
+                return true;
 
             const uint ProcessQueryLimitedInformation = 0x1000;
             var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
-            if (process == 0) return false;
+            if (process == 0)
+            {
+                Log.Warn($"pipe trust check rejected pid={pid}: SCM check did not match and OpenProcess failed with Win32 error {Marshal.GetLastWin32Error()}");
+                return false;
+            }
             try
             {
                 var path = new StringBuilder(1024);
                 var size = (uint)path.Capacity;
-                if (!QueryFullProcessImageNameW(process, 0, path, ref size)) return false;
-                return ServiceControl.IsTrustedServicePath(path.ToString(0, (int)size));
+                if (!QueryFullProcessImageNameW(process, 0, path, ref size))
+                {
+                    Log.Warn($"pipe trust check rejected pid={pid}: QueryFullProcessImageNameW failed with Win32 error {Marshal.GetLastWin32Error()}");
+                    return false;
+                }
+                var imagePath = path.ToString(0, (int)size);
+                if (ServiceControl.IsTrustedServicePath(imagePath))
+                    return true;
+
+                Log.Warn($"pipe trust check rejected pid={pid}: untrusted image path '{imagePath}'");
+                return false;
             }
             finally
             {
                 CloseHandle(process);
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            Log.Warn("pipe trust check failed", ex);
             return false;
         }
     }
