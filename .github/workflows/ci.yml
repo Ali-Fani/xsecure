@@ -17,9 +17,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   rust:
     name: build, clippy, test (Windows)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -66,6 +71,7 @@ jobs:
 
   deny:
     name: cargo-deny (licenses, bans, sources)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -101,6 +107,7 @@ jobs:
 
   desktop-ui:
     name: Tauri desktop UI (typecheck, vitest, clippy, test)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -143,6 +150,7 @@ jobs:
 
   extension:
     name: browser extension (build, tests)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -172,6 +180,7 @@ jobs:
 
   go-helper:
     name: xsecure-awg helper (go vet, go test)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -197,6 +206,7 @@ jobs:
 
   fetch-engines-script:
     name: fetch-engines.ps1 offline tests (Windows)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -211,6 +221,7 @@ jobs:
 
   coverage:
     name: coverage summary (informational, Windows)
+    if: github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v')
     runs-on: windows-latest
     timeout-minutes: 60
     # Informational only: never gates merges and nothing is uploaded.

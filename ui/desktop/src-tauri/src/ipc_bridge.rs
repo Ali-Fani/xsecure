@@ -178,7 +178,7 @@ impl ActorState {
             *guard = None;
         }
         crate::system_proxy::restore();
-        crate::tray::update_status(app, "xsecure — disconnected", false);
+        crate::tray::update_status(app, "XSecure — disconnected", false);
         self.snapshot = DaemonSnapshot::disconnected(Some(reason.to_string()));
         let _ = app.emit("xsecure://connection", &self.snapshot);
         self.next_retry = Instant::now() + self.retry_backoff;
@@ -277,7 +277,7 @@ fn apply_status_side_effects(
         State::Reconnecting => "reconnecting",
         State::Failed => "error",
     };
-    crate::tray::update_status(app, &format!("xsecure — {state_label}"), connected);
+    crate::tray::update_status(app, &format!("XSecure — {state_label}"), connected);
     crate::sentry::add_breadcrumb(
         "state",
         if st.state == State::Failed { "error" } else { "info" },

@@ -101,7 +101,7 @@ git push origin HEAD
 git push origin "v<release>"
 ```
 
-Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../../../.github/workflows/release.yml), runs `verify` + `deny`, packages the signed/unsigned installers and zips in `package`, verifies `SHA256SUMS.txt`, and publishes the GitHub Release.
+Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../../../.github/workflows/release.yml), runs `verify` + `deny`, packages the signed/unsigned installers and zips in `package`, verifies `SHA256SUMS.txt`, and publishes the GitHub Release. Using the `Release v<release>` commit prefix ensures `.github/workflows/ci.yml` skips duplicate runner jobs when pushing `main` and the `v<release>` tag together.
 
 ### 7. Verify published release
 

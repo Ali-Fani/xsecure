@@ -538,7 +538,7 @@ fn ui_settings_set(
     } else if let Some(port) = bridge.active_proxy_port() {
         let _ = system_proxy::apply(port, &saved.proxy_bypass, true);
     }
-    tray::update_status(&app, "xsecure", bridge.is_vpn_active());
+    tray::update_status(&app, "XSecure", bridge.is_vpn_active());
     Ok(saved)
 }
 
