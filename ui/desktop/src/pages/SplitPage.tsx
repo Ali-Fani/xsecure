@@ -1,31 +1,26 @@
 // SPDX-License-Identifier: MIT
 
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AppWindow,
   Check,
   FolderOpen,
-  Globe2,
-  Laptop,
+  LayoutGrid,
   Loader2,
+  Map as MapIcon,
+  Activity,
+  PanelRight,
   Plus,
-  Route,
   Search,
-  Shield,
   Trash2,
-  Wifi,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Dialog,
@@ -46,6 +41,7 @@ import { useI18n } from "@/i18n";
 import {
   ipc,
   type AppRoute,
+  type ConnectionInfo,
   type RouteMatchResult,
   type RouteTarget,
   type RoutingProfile,
@@ -55,6 +51,9 @@ import {
 import {
   APP_PRESETS,
   defaultRouteForMode,
+  followedTarget,
+  withGroup,
+  type GroupKey,
   extractBaseName,
   formatDomainMatch,
   isExactPathMatcher,
@@ -67,27 +66,16 @@ import {
   withAppRoutes,
 } from "@/lib/split-helpers";
 import { formatTemplate } from "@/lib/format";
-
-interface WireGeometry {
-  key: string;
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-  target: RouteTarget;
-  dashed?: boolean;
-}
-
-function bezierPath(x1: number, y1: number, x2: number, y2: number): string {
-  const dx = Math.max(48, Math.abs(x2 - x1) * 0.52);
-  const dir = x2 >= x1 ? 1 : -1;
-  return `M ${x1} ${y1} C ${x1 + dx * dir} ${y1}, ${x2 - dx * dir} ${y2}, ${x2} ${y2}`;
-}
+import { computeRates, type ConnTotals, type Rate } from "@/components/split/layout";
+import { SplitFlowCanvas } from "@/components/split/SplitFlowCanvas";
+import { SplitInspectorDrawer } from "@/components/split/SplitInspectorDrawer";
+import type { InspectorSection } from "@/components/split/context";
 
 export function SplitPage() {
-  const { t, isRtl } = useI18n();
+  const { t } = useI18n();
   const {
     routing,
+    profiles,
     status,
     selectedMode,
     setSelectedMode,
@@ -170,20 +158,21 @@ export function SplitPage() {
   const effectiveMode = status.state === "running" ? status.mode : selectedMode;
   const showTunHint = effectiveMode !== "tun";
 
-  const commitRoutes = (nextRoutes: AppRoute[], nextMode?: SplitMode) => {
-    const mode = nextMode ?? draft.split.mode;
-    const nextDraft: RoutingProfile = {
-      ...draft,
-      split: withAppRoutes({ ...draft.split, mode }, nextRoutes),
-    };
+  // Always read the freshest draft so rapid or deferred commits (e.g. Undo) never apply stale state.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const lastActiveModeRef = useRef<SplitMode>("Exclude");
+  if (draft.split.mode !== "Off") lastActiveModeRef.current = draft.split.mode;
+
+  const commitSplit = (fn: (s: RoutingProfile["split"]) => RoutingProfile["split"]) => {
+    const nextDraft: RoutingProfile = { ...draftRef.current, split: fn(draftRef.current.split) };
+    draftRef.current = nextDraft;
     setDraft(nextDraft);
     scheduleSave(nextDraft);
   };
 
-  const handleToggleSystemDefault = () => {
-    const nextTarget: RouteTarget = systemTarget === "Proxy" ? "Direct" : "Proxy";
-    commitRoutes(appRoutes, modeForDefaultRoute(nextTarget));
-  };
+  const commitRoutes = (nextRoutes: AppRoute[], nextMode?: SplitMode) =>
+    commitSplit((s) => withAppRoutes({ ...s, mode: nextMode ?? s.mode }, nextRoutes));
 
   const handleFlipRoute = (key: string, explicitTarget?: RouteTarget) => {
     const nextRoutes = appRoutes.map((r) =>
@@ -206,13 +195,14 @@ export function SplitPage() {
     commitRoutes(nextRoutes);
   };
 
-  const handleRemoveApp = (key: string) => {
-    commitRoutes(appRoutes.filter((r) => matcherKey(r.matcher) !== key));
+  const removeWithUndo = (remaining: AppRoute[], count: number) => {
+    const previous = appRoutes;
+    commitRoutes(remaining);
+    toast(formatTemplate(t("split_removed_toast"), count), {
+      action: { label: t("split_undo"), onClick: () => commitRoutes(previous) },
+    });
   };
-
-  const handleClearApps = () => {
-    commitRoutes([]);
-  };
+  const handleClearApps = () => removeWithUndo([], appRoutes.length);
 
   const handleAddApps = (entries: Array<{ name: string; path?: string }>) => {
     const existing = new Set(appRoutes.map((r) => matcherKey(r.matcher)));
@@ -268,6 +258,18 @@ export function SplitPage() {
     }
   };
 
+  // Detect installed/running apps once so presets only appear for software that exists on this PC.
+  useEffect(() => {
+    let cancelled = false;
+    ipc
+      .listRunningApps()
+      .then((list) => !cancelled && setPickerApps((prev) => (prev.length ? prev : list)))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const filteredPickerApps = useMemo(() => {
     const q = pickerSearch.trim().toLowerCase();
     return pickerApps.filter(
@@ -278,138 +280,85 @@ export function SplitPage() {
     );
   }, [pickerApps, pickerSearch]);
 
-  // SVG Wire Measurement + Drag-to-Rewire
-  const canvasRef = useRef<HTMLDivElement | null>(null);
-  const sourcePortRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const vpnPortRef = useRef<HTMLDivElement | null>(null);
-  const directPortRef = useRef<HTMLDivElement | null>(null);
-  const [wires, setWires] = useState<WireGeometry[]>([]);
-  const [dragging, setDragging] = useState<{
-    key: string;
-    x1: number;
-    y1: number;
-    x2: number;
-    y2: number;
-    hoverTarget: RouteTarget | null;
-  } | null>(null);
-
-  const measureWires = useCallback(() => {
-    const root = canvasRef.current;
-    if (!root) return;
-    const rootRect = root.getBoundingClientRect();
-    const vpnEl = vpnPortRef.current;
-    const directEl = directPortRef.current;
-    if (!vpnEl || !directEl) return;
-
-    const portCenter = (el: HTMLElement) => {
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2 - rootRect.left, y: r.top + r.height / 2 - rootRect.top };
-    };
-
-    const vpnPt = portCenter(vpnEl);
-    const directPt = portCenter(directEl);
-    const computed: WireGeometry[] = [];
-
-    const sysEl = sourcePortRefs.current["__system__"];
-    if (sysEl) {
-      const s = portCenter(sysEl);
-      const tPt = systemTarget === "Proxy" ? vpnPt : directPt;
-      computed.push({
-        key: "__system__",
-        x1: s.x,
-        y1: s.y,
-        x2: tPt.x,
-        y2: tPt.y,
-        target: systemTarget,
-        dashed: true,
-      });
-    }
-
-    for (const r of appRoutes) {
-      const k = matcherKey(r.matcher);
-      const el = sourcePortRefs.current[k];
-      if (!el) continue;
-      const s = portCenter(el);
-      const tPt = r.target === "Proxy" ? vpnPt : directPt;
-      computed.push({
-        key: k,
-        x1: s.x,
-        y1: s.y,
-        x2: tPt.x,
-        y2: tPt.y,
-        target: r.target,
-      });
-    }
-
-    setWires(computed);
-  }, [appRoutes, systemTarget]);
-
-  useLayoutEffect(() => {
-    measureWires();
-    const ro = new ResizeObserver(() => measureWires());
-    if (canvasRef.current) ro.observe(canvasRef.current);
-    window.addEventListener("resize", measureWires);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", measureWires);
-    };
-  }, [measureWires, isRtl]);
-
-  const startDragWire = (key: string, e: React.PointerEvent<HTMLButtonElement>) => {
-    const root = canvasRef.current;
-    if (!root) return;
-    e.preventDefault();
-    const rootRect = root.getBoundingClientRect();
-    const r = e.currentTarget.getBoundingClientRect();
-    const x1 = r.left + r.width / 2 - rootRect.left;
-    const y1 = r.top + r.height / 2 - rootRect.top;
-    setDragging({ key, x1, y1, x2: x1, y2: y1, hoverTarget: null });
+  // Bulk / graph-driven target changes
+  const handleSetRouteTarget = (keys: string[], target: RouteTarget) => {
+    const set = new Set(keys);
+    commitRoutes(appRoutes.map((r) => (set.has(matcherKey(r.matcher)) ? { ...r, target } : r)));
   };
+  const handleRemoveApps = (keys: string[]) => {
+    const set = new Set(keys);
+    removeWithUndo(
+      appRoutes.filter((r) => !set.has(matcherKey(r.matcher))),
+      keys.length
+    );
+  };
+  const handleSetRouteEnabled = (keys: string[], on: boolean) => {
+    const set = new Set(keys);
+    commitRoutes(appRoutes.map((r) => (set.has(matcherKey(r.matcher)) ? { ...r, enabled: on } : r)));
+  };
+  const handleSetGroupEnabled = (key: GroupKey, on: boolean) =>
+    commitSplit((s) => withGroup(s, key, { enabled: on }));
+  // Pinning to the target the mode already implies just returns the group to "follow My System".
+  const handleSetGroupTarget = (key: GroupKey, target: RouteTarget) =>
+    commitSplit((s) =>
+      withGroup(s, key, { target: target === followedTarget(s.mode) ? null : target })
+    );
+  const handleSetRulesEnabled = (on: boolean) =>
+    commitSplit((s) => ({ ...s, mode: on ? lastActiveModeRef.current : "Off" }));
+
+  // Canvas view state
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorSection, setInspectorSection] = useState<InspectorSection>("domains");
+  const [liveTraffic, setLiveTraffic] = useState(false);
+  const [showMiniMap, setShowMiniMap] = useState(false);
+  const [layoutNonce, setLayoutNonce] = useState(0);
+  const [nodeSearch, setNodeSearch] = useState("");
+  const [connections, setConnections] = useState<ConnectionInfo[]>([]);
+  const isRunning = status.state === "running";
+
+  const [rates, setRates] = useState<Record<string, Rate>>({});
+  const appKeysRef = useRef<string[]>([]);
+  appKeysRef.current = appRoutes.map((r) => matcherKey(r.matcher));
 
   useEffect(() => {
-    if (!dragging) return;
-    const onMove = (e: PointerEvent) => {
-      const root = canvasRef.current;
-      if (!root) return;
-      const rootRect = root.getBoundingClientRect();
-      const x2 = e.clientX - rootRect.left;
-      const y2 = e.clientY - rootRect.top;
-      let hoverTarget: RouteTarget | null = null;
-      const vpnCard = document.getElementById("split-target-vpn");
-      const directCard = document.getElementById("split-target-direct");
-      if (vpnCard) {
-        const vr = vpnCard.getBoundingClientRect();
-        if (e.clientX >= vr.left && e.clientX <= vr.right && e.clientY >= vr.top && e.clientY <= vr.bottom) {
-          hoverTarget = "Proxy";
-        }
-      }
-      if (directCard) {
-        const dr = directCard.getBoundingClientRect();
-        if (e.clientX >= dr.left && e.clientX <= dr.right && e.clientY >= dr.top && e.clientY <= dr.bottom) {
-          hoverTarget = "Direct";
-        }
-      }
-      setDragging((prev) => (prev ? { ...prev, x2, y2, hoverTarget } : null));
-    };
-    const onUp = () => {
-      setDragging((prev) => {
-        if (prev?.hoverTarget) {
-          if (prev.key === "__system__") {
-            commitRoutes(appRoutes, modeForDefaultRoute(prev.hoverTarget));
-          } else {
-            handleFlipRoute(prev.key, prev.hoverTarget);
-          }
-        }
-        return null;
-      });
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    if (!liveTraffic || !isRunning) {
+      setConnections([]);
+      setRates({});
+      return;
+    }
+    let cancelled = false;
+    let prev: ConnTotals = new Map();
+    let last = performance.now();
+    const poll = () =>
+      ipc
+        .listConnections()
+        .then((c) => {
+          if (cancelled) return;
+          const now = performance.now();
+          const { rates: r, next } = computeRates(prev, c, (now - last) / 1000, appKeysRef.current);
+          prev = next;
+          last = now;
+          setConnections(c);
+          setRates(r);
+        })
+        .catch(() => {});
+    void poll();
+    const id = window.setInterval(poll, 1500);
     return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      cancelled = true;
+      window.clearInterval(id);
     };
-  });
+  }, [liveTraffic, isRunning]);
+
+  const openInspector = (s: InspectorSection) => {
+    setInspectorSection(s);
+    setInspectorOpen(true);
+  };
+
+  const serverName = useMemo(
+    () => profiles.find((pr) => pr.id === status.active_profile_id)?.name,
+    [profiles, status.active_profile_id]
+  );
 
   // Domains & IPs save
   const handleSaveDomainsIps = () => {
@@ -483,111 +432,193 @@ export function SplitPage() {
   const handleTestRoute = async () => {
     if (!testHost.trim()) return;
     try {
-      const res = await ipc.matchHost(testHost.trim());
-      setTestResult(res);
+      setTestResult(await ipc.matchHost(testHost.trim()));
     } catch (e) {
       toast.error(String(e));
     }
   };
 
   return (
-    <div className="space-y-4">
-      {/* Header row with profile selector */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            value={draft.id}
-            onValueChange={(id) => {
-              const found = routing.routing.find((r) => r.id === id);
-              if (found) {
-                lastProfileIdRef.current = found.id;
-                setDraft({
-                  ...found,
-                  split: withAppRoutes(found.split, normalizeAppRoutes(found.split)),
-                });
-                void activateRouting(found.id);
-              }
-            }}
-          >
-            <SelectTrigger className="w-52">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {routing.routing.map((r) => (
-                <SelectItem key={r.id} value={r.id}>
-                  {r.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
+    <div className="flex h-full min-h-0 flex-col">
+      {/* Toolbar */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+        <Select
+          value={draft.id}
+          onValueChange={(id) => {
+            const found = routing.routing.find((r) => r.id === id);
+            if (found) {
+              lastProfileIdRef.current = found.id;
+              setDraft({
+                ...found,
+                split: withAppRoutes(found.split, normalizeAppRoutes(found.split)),
+              });
+              void activateRouting(found.id);
+            }
+          }}
+        >
+          <SelectTrigger className="w-48">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {routing.routing.map((r) => (
+              <SelectItem key={r.id} value={r.id}>
+                {r.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            const id = `rt-${Date.now()}`;
+            const created: RoutingProfile = {
+              id,
+              name: t("split_new_name"),
+              split: { mode: "Exclude", apps: [], app_routes: [], ips: [], domains: [], geoip: [], geosite: [] },
+            };
+            lastProfileIdRef.current = id;
+            setDraft(created);
+            void saveRouting(created).then(() => activateRouting(id));
+          }}
+        >
+          <Plus className="h-4 w-4" />
+          {t("btn_new")}
+        </Button>
+        {routing.routing.length > 1 && (
           <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              const id = `rt-${Date.now()}`;
-              const created: RoutingProfile = {
-                id,
-                name: t("split_new_name"),
-                split: {
-                  mode: "Exclude",
-                  apps: [],
-                  app_routes: [],
-                  ips: [],
-                  domains: [],
-                  geoip: [],
-                  geosite: [],
-                },
-              };
-              lastProfileIdRef.current = id;
-              setDraft(created);
-              void saveRouting(created).then(() => activateRouting(id));
-            }}
+            variant="ghost"
+            size="icon"
+            aria-label={t("btn_delete")}
+            onClick={() => void removeRouting(draft.id)}
           >
-            <Plus className="h-4 w-4" />
-            {t("btn_new")}
+            <Trash2 className="h-4 w-4 text-destructive" />
           </Button>
+        )}
+        {saving && (
+          <span className="inline-flex items-center gap-1 text-xs text-primary">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            {t("split_saving")}
+          </span>
+        )}
 
-          {routing.routing.length > 1 && (
+        <span className="mx-1 h-5 w-px bg-border" />
+
+        <Button size="sm" onClick={() => void handleAddExeButton()}>
+          <FolderOpen className="h-4 w-4" />
+          {t("split_add_exe")}
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => void openRunningApps()}>
+          <AppWindow className="h-4 w-4" />
+          {t("split_running_apps")}
+        </Button>
+        {APP_PRESETS.map((preset) => {
+          const key = preset.exeName.toLowerCase();
+          const active = appRoutes.some((r) => matcherKey(r.matcher) === key);
+          const found = pickerApps.find((a) => extractBaseName(a.name).toLowerCase() === key);
+          // Only offer presets for apps actually found on this device (or already routed).
+          if (!active && !found) return null;
+          return (
             <Button
-              variant="ghost"
-              size="icon"
-              aria-label={t("btn_delete")}
-              onClick={() => void removeRouting(draft.id)}
+              key={preset.id}
+              size="sm"
+              variant={active ? "secondary" : "outline"}
+              data-testid={`preset-${preset.id}`}
+              title={found?.path}
+              className={active ? "border-primary/40 bg-primary/10 text-primary" : ""}
+              onClick={() => commitRoutes(togglePresetRoute(appRoutes, preset))}
             >
-              <Trash2 className="h-4 w-4 text-destructive" />
+              {active ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : found?.icon_base64 ? (
+                <img src={`data:image/png;base64,${found.icon_base64}`} alt="" className="h-4 w-4 object-contain" />
+              ) : null}
+              {preset.label}
             </Button>
-          )}
-        </div>
+          );
+        })}
+        {appRoutes.length > 0 && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-destructive hover:text-destructive"
+            onClick={handleClearApps}
+          >
+            <Trash2 className="h-4 w-4" />
+            {formatTemplate(t("split_clear_apps"), appRoutes.length)}
+          </Button>
+        )}
 
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          {saving ? (
-            <span className="inline-flex items-center gap-1 text-primary">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              {t("split_saving")}
-            </span>
-          ) : (
-            <span>{t("split_drag_hint")}</span>
-          )}
+        <span className="mx-1 h-5 w-px bg-border" />
+
+        <Input
+          value={testHost}
+          data-testid="toolbar-test-input"
+          onChange={(e) => setTestHost(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && void handleTestRoute()}
+          placeholder={t("split_tester_placeholder")}
+          className="h-8 w-48 font-mono text-xs"
+        />
+        <Button size="sm" variant="outline" data-testid="toolbar-test-btn" onClick={() => void handleTestRoute()}>
+          {t("split_tester_btn")}
+        </Button>
+        <Input
+          value={nodeSearch}
+          onChange={(e) => setNodeSearch(e.target.value)}
+          placeholder={t("split_search_nodes")}
+          className="h-8 w-36 text-xs"
+        />
+
+        <div className="ms-auto flex items-center gap-1">
+          <Button
+            size="sm"
+            variant={liveTraffic ? "secondary" : "ghost"}
+            aria-pressed={liveTraffic}
+            data-testid="toggle-live-traffic"
+            onClick={() => setLiveTraffic((v) => !v)}
+          >
+            <Activity className="h-4 w-4" />
+            {t("split_live_traffic")}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setLayoutNonce((n) => n + 1)}>
+            <LayoutGrid className="h-4 w-4" />
+            {t("split_auto_layout")}
+          </Button>
+          <Button
+            size="sm"
+            variant={showMiniMap ? "secondary" : "ghost"}
+            aria-pressed={showMiniMap}
+            onClick={() => setShowMiniMap((v) => !v)}
+          >
+            <MapIcon className="h-4 w-4" />
+            {t("split_minimap")}
+          </Button>
+          <Button
+            size="sm"
+            variant={inspectorOpen ? "secondary" : "ghost"}
+            aria-pressed={inspectorOpen}
+            data-testid="toggle-inspector"
+            onClick={() => setInspectorOpen((v) => !v)}
+          >
+            <PanelRight className="h-4 w-4" />
+            {t("split_inspector_title")}
+          </Button>
         </div>
       </div>
 
       {/* TUN-mode Hint Banner */}
       {showTunHint && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/35 bg-warning/10 px-4 py-2.5 text-sm">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-warning/35 bg-warning/10 px-4 py-2 text-sm">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-warning shrink-0" />
+            <AlertTriangle className="h-4 w-4 shrink-0 text-warning" />
             <span>{t("split_tun_hint")}</span>
           </div>
           <Button
             size="sm"
             variant="outline"
             onClick={() => {
-              if (isUserMode) {
-                void upgradeToService();
-              } else {
-                setSelectedMode("tun");
-              }
+              if (isUserMode) void upgradeToService();
+              else setSelectedMode("tun");
             }}
           >
             {isUserMode ? t("hybrid_upgrade_btn") : t("split_switch_tun")}
@@ -595,419 +626,95 @@ export function SplitPage() {
         </div>
       )}
 
-      <Tabs defaultValue="canvas">
-        <TabsList>
-          <TabsTrigger value="canvas">
-            <Route className="h-4 w-4" />
-            {t("split_tab_canvas")}
-          </TabsTrigger>
-          <TabsTrigger value="domains">
-            <Globe2 className="h-4 w-4" />
-            {t("split_tab_domains")}
-          </TabsTrigger>
-          <TabsTrigger value="geo">
-            <Shield className="h-4 w-4" />
-            {t("split_tab_geo")}
-          </TabsTrigger>
-          <TabsTrigger value="tester">
-            <Search className="h-4 w-4" />
-            {t("split_tab_tester")}
-          </TabsTrigger>
-        </TabsList>
-
-        {/* TAB 1: Visual Node-Graph Routing Canvas */}
-        <TabsContent value="canvas" className="space-y-4">
-          {/* Top Action Toolbar */}
-          <Card>
-            <CardContent className="p-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" onClick={() => void handleAddExeButton()}>
-                  <FolderOpen className="h-4 w-4" />
-                  {t("split_add_exe")}
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => void openRunningApps()}>
-                  <AppWindow className="h-4 w-4" />
-                  {t("split_running_apps")}
-                </Button>
-                <span className="hidden sm:inline text-xs text-muted-foreground ps-2">
-                  {t("split_preset_label")}
-                </span>
-                {APP_PRESETS.map((preset) => {
-                  const active = appRoutes.some(
-                    (r) => matcherKey(r.matcher) === preset.exeName.toLowerCase()
-                  );
-                  return (
-                    <Button
-                      key={preset.id}
-                      size="sm"
-                      variant={active ? "secondary" : "outline"}
-                      data-testid={`preset-${preset.id}`}
-                      className={active ? "border-primary/40 bg-primary/10 text-primary" : ""}
-                      onClick={() => commitRoutes(togglePresetRoute(appRoutes, preset))}
-                    >
-                      {active && <Check className="h-3.5 w-3.5" />}
-                      {preset.label}
-                    </Button>
-                  );
-                })}
-              </div>
-
-              {appRoutes.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-destructive hover:text-destructive"
-                  onClick={handleClearApps}
-                >
-                  <Trash2 className="h-4 w-4" />
-                  {formatTemplate(t("split_clear_apps"), appRoutes.length)}
-                </Button>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Interactive Dotted-Grid Canvas */}
-          <div
-            ref={canvasRef}
-            data-testid="split-canvas"
-            className="canvas-dotted-grid relative min-h-[380px] overflow-hidden rounded-2xl border bg-card/60 p-6"
-          >
-            {/* Animated SVG Bezier Wires Overlay */}
-            <svg
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 h-full w-full"
+      {/* Workbench */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="relative min-h-0 min-w-0 flex-1">
+          <SplitFlowCanvas
+            profileId={draft.id}
+            split={draft.split}
+            appRoutes={appRoutes}
+            mode={draft.split.mode}
+            systemTarget={systemTarget}
+            running={isRunning}
+            serverName={serverName}
+            engine={status.engine}
+            delayMs={status.delay_ms}
+            connections={connections}
+            rates={rates}
+            knownApps={pickerApps}
+            liveTraffic={liveTraffic}
+            showMiniMap={showMiniMap}
+            searchQuery={nodeSearch}
+            testResult={testResult}
+            layoutNonce={layoutNonce}
+            onSetSystemTarget={(target) => {
+              if (target === systemTarget || draft.split.mode === "Off") return;
+              commitRoutes(appRoutes, modeForDefaultRoute(target));
+              toast.info(
+                formatTemplate(
+                  t("split_system_flip_toast"),
+                  target === "Proxy" ? t("split_route_vpn") : t("split_route_direct"),
+                  target === "Proxy" ? t("split_route_direct") : t("split_route_vpn")
+                )
+              );
+            }}
+            onSetRouteTarget={handleSetRouteTarget}
+            onFlipRoute={(key) => handleFlipRoute(key)}
+            onSetGroupTarget={handleSetGroupTarget}
+            onSetGroupEnabled={handleSetGroupEnabled}
+            onSetRouteEnabled={handleSetRouteEnabled}
+            onSetRulesEnabled={handleSetRulesEnabled}
+            onRemoveApps={handleRemoveApps}
+            onToggleExact={handleToggleExactPath}
+            onOpenInspector={openInspector}
+          />
+          {appRoutes.length === 0 && (
+            <p className="pointer-events-none absolute inset-x-0 top-3 mx-auto w-fit rounded-lg border border-dashed bg-card/80 px-3 py-1.5 text-xs text-muted-foreground">
+              {t("split_empty_apps")}
+            </p>
+          )}
+          {testResult && (
+            <div
+              data-testid="test-result-pill"
+              className="absolute start-1/2 top-3 flex -translate-x-1/2 items-center gap-2 rounded-full border bg-card px-3 py-1 text-xs shadow-lg rtl:translate-x-1/2"
             >
-              {wires.map((w) => {
-                const stroke = w.target === "Proxy" ? "var(--vpn)" : "var(--direct)";
-                return (
-                  <path
-                    key={w.key}
-                    d={bezierPath(w.x1, w.y1, w.x2, w.y2)}
-                    fill="none"
-                    stroke={stroke}
-                    strokeWidth={w.key === "__system__" ? 2.5 : 2.2}
-                    strokeOpacity={w.key === "__system__" ? 0.7 : 0.9}
-                    className="wire-animated"
-                  />
-                );
-              })}
-              {dragging && (
-                <path
-                  d={bezierPath(dragging.x1, dragging.y1, dragging.x2, dragging.y2)}
-                  fill="none"
-                  stroke={
-                    dragging.hoverTarget === "Proxy"
-                      ? "var(--vpn)"
-                      : dragging.hoverTarget === "Direct"
-                      ? "var(--direct)"
-                      : "var(--warning)"
-                  }
-                  strokeWidth={2.5}
-                  strokeDasharray="5 5"
-                />
-              )}
-            </svg>
-
-            <div className="relative z-10 grid min-h-[320px] grid-cols-1 gap-8 md:grid-cols-[minmax(250px,1.1fr)_minmax(100px,0.7fr)_minmax(220px,0.9fr)] items-center">
-              {/* Source Column: My System + Per-App Nodes */}
-              <div className="space-y-3">
-                {/* My System Default Node */}
-                <div
-                  data-testid="node-my-system"
-                  className="relative flex items-center justify-between gap-3 rounded-xl border-2 bg-card p-3.5 shadow-sm"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted">
-                      <Laptop className="h-5 w-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-semibold text-sm truncate">{t("split_my_system")}</p>
-                      <p className="text-[11px] text-muted-foreground truncate">
-                        {t("split_my_system_desc")}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      data-testid="toggle-my-system"
-                      onClick={handleToggleSystemDefault}
-                      className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors cursor-pointer ${
-                        systemTarget === "Proxy"
-                          ? "bg-vpn/15 text-vpn hover:bg-vpn/25"
-                          : "bg-direct/15 text-direct hover:bg-direct/25"
-                      }`}
-                    >
-                      {systemTarget === "Proxy"
-                        ? t("split_route_vpn")
-                        : t("split_route_direct")}
-                    </button>
-                    <button
-                      type="button"
-                      ref={(el) => {
-                        sourcePortRefs.current["__system__"] = el;
-                      }}
-                      aria-label="Drag default route wire"
-                      onPointerDown={(e) => startDragWire("__system__", e)}
-                      className={`h-3.5 w-3.5 rounded-full border-2 cursor-grab active:cursor-grabbing ${
-                        systemTarget === "Proxy"
-                          ? "border-vpn bg-vpn/40"
-                          : "border-direct bg-direct/40"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* App Cards */}
-                {appRoutes.length === 0 ? (
-                  <div className="rounded-xl border border-dashed bg-muted/20 p-4 text-center text-xs text-muted-foreground">
-                    {t("split_empty_apps")}
-                  </div>
-                ) : (
-                  appRoutes.map((route) => {
-                    const key = matcherKey(route.matcher);
-                    const value = matcherValue(route.matcher);
-                    const base = extractBaseName(value);
-                    const exact = isExactPathMatcher(route.matcher);
-                    return (
-                      <div
-                        key={key}
-                        data-testid={`node-app-${key}`}
-                        className="relative flex items-center justify-between gap-2 rounded-xl border bg-card p-3 shadow-xs hover:border-primary/40 transition-colors"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-secondary">
-                            <AppWindow className="h-4 w-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="font-medium text-sm truncate">{base}</p>
-                            <button
-                              type="button"
-                              onClick={() => handleToggleExactPath(key)}
-                              title={t("split_resilient_hint")}
-                              className="text-[10px] text-muted-foreground hover:text-foreground underline-offset-2 hover:underline cursor-pointer"
-                            >
-                              {exact ? t("split_match_path") : t("split_match_name")}
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            data-testid={`toggle-app-${key}`}
-                            onClick={() => handleFlipRoute(key)}
-                            className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition-colors cursor-pointer ${
-                              route.target === "Proxy"
-                                ? "bg-vpn/15 text-vpn hover:bg-vpn/25"
-                                : "bg-direct/15 text-direct hover:bg-direct/25"
-                            }`}
-                          >
-                            {route.target === "Proxy"
-                              ? t("split_route_vpn")
-                              : t("split_route_direct")}
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={t("btn_remove")}
-                            onClick={() => handleRemoveApp(key)}
-                            className="rounded p-1 text-muted-foreground hover:text-destructive cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            ref={(el) => {
-                              sourcePortRefs.current[key] = el;
-                            }}
-                            aria-label={`Drag wire for ${base}`}
-                            onPointerDown={(e) => startDragWire(key, e)}
-                            className={`h-3.5 w-3.5 rounded-full border-2 cursor-grab active:cursor-grabbing ${
-                              route.target === "Proxy"
-                                ? "border-vpn bg-vpn/40"
-                                : "border-direct bg-direct/40"
-                            }`}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* Center Wire Space */}
-              <div className="hidden md:block" />
-
-              {/* Target Column: VPN Tunnel + Direct Net */}
-              <div className="space-y-6">
-                <div
-                  id="split-target-vpn"
-                  className={`flex items-center gap-3 rounded-2xl border-2 p-4 bg-card shadow-sm transition-all ${
-                    dragging?.hoverTarget === "Proxy"
-                      ? "border-vpn scale-[1.03] bg-vpn/10"
-                      : "border-vpn/40"
-                  }`}
-                >
-                  <div
-                    ref={vpnPortRef}
-                    className="h-4 w-4 shrink-0 rounded-full border-2 border-vpn bg-vpn/30"
-                  />
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-vpn/15 text-vpn">
-                    <Shield className="h-5 w-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="font-semibold text-sm text-vpn">{t("split_vpn_tunnel")}</p>
-                    <p className="text-xs text-muted-foreground">{t("split_vpn_tunnel_desc")}</p>
-                  </div>
-                </div>
-
-                <div
-                  id="split-target-direct"
-                  className={`flex items-center gap-3 rounded-2xl border-2 p-4 bg-card shadow-sm transition-all ${
-                    dragging?.hoverTarget === "Direct"
-                      ? "border-direct scale-[1.03] bg-direct/10"
-                      : "border-direct/40"
-                  }`}
-                >
-                  <div
-                    ref={directPortRef}
-                    className="h-4 w-4 shrink-0 rounded-full border-2 border-direct bg-direct/30"
-                  />
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-direct/15 text-direct">
-                    <Wifi className="h-5 w-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="font-semibold text-sm text-direct">{t("split_direct_net")}</p>
-                    <p className="text-xs text-muted-foreground">{t("split_direct_net_desc")}</p>
-                  </div>
-                </div>
-              </div>
+              <Badge variant={testResult.outbound === "proxy" ? "vpn" : "direct"}>
+                {testResult.outbound.toUpperCase()}
+              </Badge>
+              <span className="font-mono">{testResult.rule ?? t("split_tester_no_rule")}</span>
+              <button
+                type="button"
+                aria-label={t("btn_close")}
+                onClick={() => setTestResult(null)}
+                className="cursor-pointer text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
-          </div>
-
-          <p className="text-xs text-muted-foreground px-1">{t("split_resilient_hint")}</p>
-        </TabsContent>
-
-        {/* TAB 2: Domains & IPs */}
-        <TabsContent value="domains">
-          <Card>
-            <CardContent className="p-5 space-y-4">
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label>{t("split_domains_label")}</Label>
-                  <Textarea
-                    rows={8}
-                    value={domainsText}
-                    onChange={(e) => setDomainsText(e.target.value)}
-                    placeholder="suffix:example.com&#10;exact:localhost&#10;keyword:ads"
-                    className="font-mono text-xs"
-                  />
-                  <p className="text-xs text-muted-foreground">{t("split_domains_hint")}</p>
-                </div>
-                <div className="space-y-1.5">
-                  <Label>{t("split_ips_label")}</Label>
-                  <Textarea
-                    rows={8}
-                    value={ipsText}
-                    onChange={(e) => setIpsText(e.target.value)}
-                    placeholder="192.168.0.0/16&#10;10.0.0.0/8"
-                    className="font-mono text-xs"
-                  />
-                </div>
-              </div>
-              <div className="flex justify-end">
-                <Button onClick={handleSaveDomainsIps}>{t("btn_save_activate")}</Button>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* TAB 3: Geo Presets */}
-        <TabsContent value="geo">
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">{t("split_tab_geo")}</CardTitle>
-              <CardDescription>{t("split_geo_desc")}</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" onClick={() => applyGeoPreset("bypass_lan")}>
-                  {t("split_preset_bypass_lan")}
-                </Button>
-                <Button variant="outline" onClick={() => applyGeoPreset("iran")}>
-                  {t("split_preset_iran")}
-                </Button>
-                <Button variant="outline" onClick={() => applyGeoPreset("browsers")}>
-                  {t("split_preset_browsers")}
-                </Button>
-              </div>
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label>{t("split_geoip_label")}</Label>
-                  <Textarea
-                    rows={5}
-                    value={geoipText}
-                    onChange={(e) => setGeoipText(e.target.value)}
-                    placeholder="private&#10;ir"
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label>{t("split_geosite_label")}</Label>
-                  <Textarea
-                    rows={5}
-                    value={geositeText}
-                    onChange={(e) => setGeositeText(e.target.value)}
-                    placeholder="ir&#10;category-ads-all"
-                    className="font-mono text-xs"
-                  />
-                </div>
-              </div>
-              <div className="flex justify-end">
-                <Button onClick={handleSaveGeo}>{t("btn_save_activate")}</Button>
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        {/* TAB 4: Rule Tester */}
-        <TabsContent value="tester">
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">{t("split_tester_title")}</CardTitle>
-              <CardDescription>{t("split_tester_desc")}</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex gap-2">
-                <Input
-                  value={testHost}
-                  onChange={(e) => setTestHost(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && void handleTestRoute()}
-                  placeholder={t("split_tester_placeholder")}
-                  className="font-mono"
-                />
-                <Button onClick={() => void handleTestRoute()}>{t("split_tester_btn")}</Button>
-              </div>
-              {testResult && (
-                <div className="rounded-xl border bg-muted/30 p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <p className="text-xs text-muted-foreground">{t("split_tester_outbound")}</p>
-                    <Badge variant={testResult.outbound === "proxy" ? "vpn" : "direct"}>
-                      {testResult.outbound.toUpperCase()}
-                    </Badge>
-                  </div>
-                  <div className="space-y-0.5 text-end">
-                    <p className="text-xs text-muted-foreground">{t("split_tester_matched_rule")}</p>
-                    <p className="font-mono text-xs">
-                      {testResult.rule ?? t("split_tester_no_rule")}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </TabsContent>
-      </Tabs>
+          )}
+        </div>
+        <SplitInspectorDrawer
+          open={inspectorOpen}
+          section={inspectorSection}
+          onSectionChange={setInspectorSection}
+          onClose={() => setInspectorOpen(false)}
+          domainsText={domainsText}
+          ipsText={ipsText}
+          geoipText={geoipText}
+          geositeText={geositeText}
+          onDomainsText={setDomainsText}
+          onIpsText={setIpsText}
+          onGeoipText={setGeoipText}
+          onGeositeText={setGeositeText}
+          onSaveDomainsIps={handleSaveDomainsIps}
+          onSaveGeo={handleSaveGeo}
+          onPreset={applyGeoPreset}
+          testHost={testHost}
+          onTestHost={setTestHost}
+          onTest={() => void handleTestRoute()}
+          testResult={testResult}
+        />
+      </div>
 
       {/* Manual .exe Add Dialog */}
       <Dialog open={manualOpen} onOpenChange={setManualOpen}>

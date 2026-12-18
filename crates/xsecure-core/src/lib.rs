@@ -30,4 +30,4 @@ pub use singbox::{
     build_group_config, build_urltest_config, build_user_rule_sets, validate_dns_url,
     validate_rule_set_template, validate_split, validate_tun_stack,
 };
-pub use split_tunnel::{AppMatch, AppRoute, DomainMatch, RouteMatch, RouteTarget, SplitMode, SplitTunnel, match_host};
+pub use split_tunnel::{AppMatch, AppRoute, DomainMatch, RouteMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel, match_host};

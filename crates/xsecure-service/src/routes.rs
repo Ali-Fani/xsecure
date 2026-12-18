@@ -537,6 +537,15 @@ pub fn apply_split_routes(
     if split.mode == SplitMode::Off {
         return Ok((session, None));
     }
+    // Disabled matcher groups contribute no routes.
+    let mut effective = split.clone();
+    if !effective.rule_groups.ips.enabled {
+        effective.ips.clear();
+    }
+    if !effective.rule_groups.domains.enabled {
+        effective.domains.clear();
+    }
+    let split = &effective;
 
     // 1. Gather all IP CIDRs from `split.ips`
     let mut v4_list = Vec::new();

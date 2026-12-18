@@ -968,6 +968,10 @@
           "AppRoute": {
             "description": "Per-app routing override applied independently of the default `SplitMode`.",
             "properties": {
+              "enabled": {
+                "description": "`false` keeps the entry in the profile but emits no rule for it.",
+                "type": "boolean"
+              },
               "matcher": {
                 "$ref": "#/$defs/AppMatch"
               },
@@ -1060,6 +1064,42 @@
             ],
             "type": "object"
           },
+          "RuleGroup": {
+            "description": "Per-group switch and optional explicit target for one family of split matchers.",
+            "properties": {
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "`None` follows the mode (matches go opposite of the system default)."
+              }
+            },
+            "type": "object"
+          },
+          "RuleGroups": {
+            "description": "Independent controls for the domain, IP/CIDR, and GeoIP/GeoSite matcher families.",
+            "properties": {
+              "domains": {
+                "$ref": "#/$defs/RuleGroup"
+              },
+              "geo": {
+                "$ref": "#/$defs/RuleGroup"
+              },
+              "ips": {
+                "$ref": "#/$defs/RuleGroup"
+              }
+            },
+            "type": "object"
+          },
           "SplitMode": {
             "enum": [
               "Off",
@@ -1109,6 +1149,10 @@
               },
               "mode": {
                 "$ref": "#/$defs/SplitMode"
+              },
+              "rule_groups": {
+                "$ref": "#/$defs/RuleGroups",
+                "description": "Per-family enable switch and optional explicit target (defaults: enabled, follow mode)."
               }
             },
             "required": [
@@ -1353,6 +1397,10 @@
           "AppRoute": {
             "description": "Per-app routing override applied independently of the default `SplitMode`.",
             "properties": {
+              "enabled": {
+                "description": "`false` keeps the entry in the profile but emits no rule for it.",
+                "type": "boolean"
+              },
               "matcher": {
                 "$ref": "#/$defs/AppMatch"
               },
@@ -1445,6 +1493,42 @@
             ],
             "type": "object"
           },
+          "RuleGroup": {
+            "description": "Per-group switch and optional explicit target for one family of split matchers.",
+            "properties": {
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "`None` follows the mode (matches go opposite of the system default)."
+              }
+            },
+            "type": "object"
+          },
+          "RuleGroups": {
+            "description": "Independent controls for the domain, IP/CIDR, and GeoIP/GeoSite matcher families.",
+            "properties": {
+              "domains": {
+                "$ref": "#/$defs/RuleGroup"
+              },
+              "geo": {
+                "$ref": "#/$defs/RuleGroup"
+              },
+              "ips": {
+                "$ref": "#/$defs/RuleGroup"
+              }
+            },
+            "type": "object"
+          },
           "SplitMode": {
             "enum": [
               "Off",
@@ -1494,6 +1578,10 @@
               },
               "mode": {
                 "$ref": "#/$defs/SplitMode"
+              },
+              "rule_groups": {
+                "$ref": "#/$defs/RuleGroups",
+                "description": "Per-family enable switch and optional explicit target (defaults: enabled, follow mode)."
               }
             },
             "required": [
@@ -1587,6 +1675,10 @@
           "AppRoute": {
             "description": "Per-app routing override applied independently of the default `SplitMode`.",
             "properties": {
+              "enabled": {
+                "description": "`false` keeps the entry in the profile but emits no rule for it.",
+                "type": "boolean"
+              },
               "matcher": {
                 "$ref": "#/$defs/AppMatch"
               },
@@ -1660,6 +1752,42 @@
             ],
             "type": "string"
           },
+          "RuleGroup": {
+            "description": "Per-group switch and optional explicit target for one family of split matchers.",
+            "properties": {
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RouteTarget"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "`None` follows the mode (matches go opposite of the system default)."
+              }
+            },
+            "type": "object"
+          },
+          "RuleGroups": {
+            "description": "Independent controls for the domain, IP/CIDR, and GeoIP/GeoSite matcher families.",
+            "properties": {
+              "domains": {
+                "$ref": "#/$defs/RuleGroup"
+              },
+              "geo": {
+                "$ref": "#/$defs/RuleGroup"
+              },
+              "ips": {
+                "$ref": "#/$defs/RuleGroup"
+              }
+            },
+            "type": "object"
+          },
           "SplitMode": {
             "enum": [
               "Off",
@@ -1709,6 +1837,10 @@
               },
               "mode": {
                 "$ref": "#/$defs/SplitMode"
+              },
+              "rule_groups": {
+                "$ref": "#/$defs/RuleGroups",
+                "description": "Per-family enable switch and optional explicit target (defaults: enabled, follow mode)."
               }
             },
             "required": [

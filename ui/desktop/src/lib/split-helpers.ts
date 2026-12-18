@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-import type { AppMatch, AppRoute, DomainMatch, RouteTarget, SplitMode, SplitTunnel } from "./ipc-types";
+import type {
+  AppMatch,
+  AppRoute,
+  DomainMatch,
+  RouteTarget,
+  RuleGroup,
+  SplitMode,
+  SplitTunnel,
+} from "./ipc-types";
 
 export interface AppPreset {
   id: string;
@@ -73,7 +81,7 @@ export function normalizeAppRoutes(split: SplitTunnel): AppRoute[] {
 export function withAppRoutes(split: SplitTunnel, routes: AppRoute[]): SplitTunnel {
   const legacyTarget: RouteTarget = split.mode === "Include" ? "Proxy" : "Direct";
   const legacyApps = routes
-    .filter((r) => r.target === legacyTarget)
+    .filter((r) => r.target === legacyTarget && r.enabled !== false)
     .map((r) => r.matcher);
   return {
     ...split,
@@ -112,4 +120,35 @@ export function parseDomainLine(line: string): DomainMatch | null {
   if (t.startsWith("keyword:")) return { Keyword: t.slice(8).trim() };
   if (t.startsWith("regex:")) return { Regex: t.slice(6).trim() };
   return { Exact: t };
+}
+
+export type GroupKey = "domains" | "ips" | "geo";
+
+/** Target a matcher family routes to when it has no explicit target (opposite of My System). */
+export function followedTarget(mode: SplitMode): RouteTarget {
+  return mode === "Exclude" ? "Direct" : "Proxy";
+}
+
+export function groupConfig(split: SplitTunnel, key: GroupKey): Required<Pick<RuleGroup, "enabled">> & {
+  target: RouteTarget | null;
+} {
+  const g = split.rule_groups?.[key];
+  return { enabled: g?.enabled !== false, target: g?.target ?? null };
+}
+
+export function effectiveGroupTarget(split: SplitTunnel, key: GroupKey): RouteTarget {
+  return groupConfig(split, key).target ?? followedTarget(split.mode);
+}
+
+/** Updates one group, dropping default values so legacy profiles stay unchanged on the wire. */
+export function withGroup(split: SplitTunnel, key: GroupKey, patch: Partial<RuleGroup>): SplitTunnel {
+  const cur = groupConfig(split, key);
+  const next: RuleGroup = { enabled: cur.enabled, target: cur.target, ...patch };
+  const groups = { ...(split.rule_groups ?? {}) };
+  if (next.enabled !== false && !next.target) delete groups[key];
+  else groups[key] = { enabled: next.enabled !== false, ...(next.target ? { target: next.target } : {}) };
+  const out = { ...split };
+  if (Object.keys(groups).length) out.rule_groups = groups;
+  else delete out.rule_groups;
+  return out;
 }

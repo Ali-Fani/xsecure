@@ -38,6 +38,7 @@ fn split_off() -> SplitTunnel {
         geoip: vec![],
         geosite: vec![],
         app_routes: vec![],
+        rule_groups: Default::default(),
     }
 }
 

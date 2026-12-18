@@ -7,7 +7,7 @@ use serde_json::Value;
 use xsecure_core::*;
 
 fn split(mode: SplitMode) -> SplitTunnel {
-    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![] }
+    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![], rule_groups: Default::default() }
 }
 
 fn one(d: DomainMatch) -> SplitTunnel {

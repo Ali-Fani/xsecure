@@ -73,11 +73,12 @@ fn app_routes_emit_explicit_proxy_and_direct_rules_before_default_and_dns() {
         geoip: vec![],
         geosite: vec![],
         app_routes: vec![
-            AppRoute { matcher: AppMatch::Name("Discord.exe".into()), target: RouteTarget::Proxy },
-            AppRoute { matcher: AppMatch::Path(r"C:\Apps\Telegram.exe".into()), target: RouteTarget::Proxy },
-            AppRoute { matcher: AppMatch::Name("steam.exe".into()), target: RouteTarget::Direct },
-            AppRoute { matcher: AppMatch::Path(r"C:\Games\Launcher.exe".into()), target: RouteTarget::Direct },
+            AppRoute { matcher: AppMatch::Name("Discord.exe".into()), target: RouteTarget::Proxy, enabled: true },
+            AppRoute { matcher: AppMatch::Path(r"C:\Apps\Telegram.exe".into()), target: RouteTarget::Proxy, enabled: true },
+            AppRoute { matcher: AppMatch::Name("steam.exe".into()), target: RouteTarget::Direct, enabled: true },
+            AppRoute { matcher: AppMatch::Path(r"C:\Games\Launcher.exe".into()), target: RouteTarget::Direct, enabled: true },
         ],
+        rule_groups: Default::default(),
     };
 
     let cfg = build_config(&vless_profile("203.0.113.7", "DE"), &split, &opts(ConnectMode::Tun)).unwrap();
@@ -117,9 +118,10 @@ fn app_routes_work_in_off_mode_and_live_user_rule_sets() {
         geoip: vec![],
         geosite: vec![],
         app_routes: vec![
-            AppRoute { matcher: AppMatch::Name("Discord.exe".into()), target: RouteTarget::Proxy },
-            AppRoute { matcher: AppMatch::Name("steam.exe".into()), target: RouteTarget::Direct },
+            AppRoute { matcher: AppMatch::Name("Discord.exe".into()), target: RouteTarget::Proxy, enabled: true },
+            AppRoute { matcher: AppMatch::Name("steam.exe".into()), target: RouteTarget::Direct, enabled: true },
         ],
+        rule_groups: Default::default(),
     };
 
     let (direct_rs, proxy_rs) = build_user_rule_sets(&split).unwrap();
@@ -140,7 +142,8 @@ fn app_routes_reject_empty_matcher() {
         domains: vec![],
         geoip: vec![],
         geosite: vec![],
-        app_routes: vec![AppRoute { matcher: AppMatch::Name("   ".into()), target: RouteTarget::Direct }],
+        app_routes: vec![AppRoute { matcher: AppMatch::Name("   ".into()), target: RouteTarget::Direct, enabled: true }],
+        rule_groups: Default::default(),
     };
     assert!(build_user_rule_sets(&split).is_err());
 }

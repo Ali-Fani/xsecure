@@ -789,6 +789,7 @@ mod tests {
                 geoip: vec![],
                 geosite: vec![],
                 app_routes: vec![],
+                rule_groups: Default::default(),
             },
         };
         st.upsert_routing(rp.clone()).unwrap();

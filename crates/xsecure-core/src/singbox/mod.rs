@@ -14,7 +14,7 @@ use url::{Host, Url};
 
 use crate::profile::{Profile, Protocol, Transport};
 use crate::protocol::ProtocolKind;
-use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, SplitMode, SplitTunnel};
+use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, RuleGroup, SplitMode, SplitTunnel};
 
 mod outbound;
 use outbound::Proxy;
@@ -271,22 +271,54 @@ pub fn build_user_rule_sets(split: &SplitTunnel) -> Result<(Value, Value), Build
     if !m.names.is_empty() {
         rules.push(json!({"process_name": m.names}));
     }
-    let mut addr = m.domain;
-    if !m.ips.is_empty() {
-        addr.insert("ip_cidr".into(), json!(m.ips));
-    }
-    if !addr.is_empty() {
-        rules.push(Value::Object(addr));
-    }
-    match split.mode {
-        SplitMode::Off => {}
-        SplitMode::Exclude => direct_rules.extend(rules),
-        SplitMode::Include => proxy_rules.extend(rules),
+    let matched = match split.mode {
+        SplitMode::Off => None,
+        SplitMode::Exclude => Some("direct"),
+        SplitMode::Include => Some("proxy"),
+    };
+    if let Some(matched) = matched {
+        let (dout, iout) = (group_out(&split.rule_groups.domains, matched), group_out(&split.rule_groups.ips, matched));
+        let mut push = |out: &str, v: Value| {
+            if out == "proxy" { proxy_rules.push(v) } else { direct_rules.push(v) }
+        };
+        for r in rules {
+            push(matched, r);
+        }
+        let mut domain = m.domain;
+        if dout == iout {
+            if !m.ips.is_empty() {
+                domain.insert("ip_cidr".into(), json!(m.ips));
+            }
+            if !domain.is_empty() {
+                push(dout, Value::Object(domain));
+            }
+        } else {
+            if !domain.is_empty() {
+                push(dout, Value::Object(domain));
+            }
+            if !m.ips.is_empty() {
+                push(iout, json!({"ip_cidr": m.ips}));
+            }
+        }
     }
     Ok((
         json!({ "version": 3, "rules": direct_rules }),
         json!({ "version": 3, "rules": proxy_rules }),
     ))
+}
+
+/// Outbound for one matcher family: its explicit target, else the mode's matched outbound.
+fn group_out(g: &RuleGroup, matched: &'static str) -> &'static str {
+    match g.target {
+        Some(RouteTarget::Proxy) => "proxy",
+        Some(RouteTarget::Direct) => "direct",
+        None => matched,
+    }
+}
+
+/// DNS server tag that mirrors an outbound (`proxy` resolves remotely, `direct` locally).
+fn dns_for(out: &str) -> &'static str {
+    if out == "proxy" { "remote" } else { "local" }
 }
 
 fn rule(fields: Value, outbound: &str) -> Value {
@@ -328,7 +360,7 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
             AppMatch::Name(n) => m.names.push(non_empty(n, "app name")?),
         }
     }
-    for ar in &split.app_routes {
+    for ar in split.app_routes.iter().filter(|ar| ar.enabled) {
         match (&ar.matcher, ar.target) {
             (AppMatch::Path(p), RouteTarget::Proxy) => m.route_proxy_paths.push(non_empty(p, "app path")?),
             (AppMatch::Name(n), RouteTarget::Proxy) => m.route_proxy_names.push(non_empty(n, "app name")?),
@@ -336,13 +368,13 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
             (AppMatch::Name(n), RouteTarget::Direct) => m.route_direct_names.push(non_empty(n, "app name")?),
         }
     }
-    for ip in &split.ips {
+    for ip in split.ips.iter().filter(|_| split.rule_groups.ips.enabled) {
         if !valid_ip_or_cidr(ip) {
             return Err(BuildError::BadIp(ip.clone()));
         }
         m.ips.push(ip);
     }
-    for d in &split.domains {
+    for d in split.domains.iter().filter(|_| split.rule_groups.domains.enabled) {
         let (key, v) = match d {
             DomainMatch::Exact(v) if v.trim().starts_with('.') => return Err(BuildError::LeadingDotExact(v.clone())),
             DomainMatch::Exact(v) => ("domain", v),
@@ -361,7 +393,7 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
         let v = non_empty(v, "domain matcher")?;
         m.domain.entry(key).or_insert_with(|| json!([])).as_array_mut().expect("array").push(json!(v));
     }
-    for g in &split.geoip {
+    for g in split.geoip.iter().filter(|_| split.rule_groups.geo.enabled) {
         if !valid_geo(g) {
             return Err(BuildError::BadGeoName(g.clone()));
         }
@@ -370,7 +402,7 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
             m.geoip.push(g.clone());
         }
     }
-    for g in &split.geosite {
+    for g in split.geosite.iter().filter(|_| split.rule_groups.geo.enabled) {
         if !valid_geo(g) {
             return Err(BuildError::BadGeoName(g.clone()));
         }
@@ -494,25 +526,39 @@ fn build_with_proxies(
         }
     }
     if let Some(out) = matched {
-        let mut push_matched = |fields: Value| {
-            if !udp_proxy && out == "proxy" {
+        let (dout, iout, gout) = (
+            group_out(&split.rule_groups.domains, out),
+            group_out(&split.rule_groups.ips, out),
+            group_out(&split.rule_groups.geo, out),
+        );
+        let mut push_to = |fields: Value, to: &str| {
+            if !udp_proxy && to == "proxy" {
                 rules.push(rule_reject_udp(fields.clone()));
             }
-            rules.push(rule(fields, out));
+            rules.push(rule(fields, to));
         };
         if opts.user_rule_set_paths.is_none() {
             if !m.paths.is_empty() {
-                push_matched(json!({"process_path": m.paths}));
+                push_to(json!({"process_path": m.paths}), out);
             }
             if !m.names.is_empty() {
-                push_matched(json!({"process_name": m.names}));
+                push_to(json!({"process_name": m.names}), out);
             }
-            let mut addr = m.domain.clone();
-            if !m.ips.is_empty() {
-                addr.insert("ip_cidr".into(), json!(m.ips));
-            }
-            if !addr.is_empty() {
-                push_matched(Value::Object(addr));
+            if dout == iout {
+                let mut addr = m.domain.clone();
+                if !m.ips.is_empty() {
+                    addr.insert("ip_cidr".into(), json!(m.ips));
+                }
+                if !addr.is_empty() {
+                    push_to(Value::Object(addr), dout);
+                }
+            } else {
+                if !m.domain.is_empty() {
+                    push_to(Value::Object(m.domain.clone()), dout);
+                }
+                if !m.ips.is_empty() {
+                    push_to(json!({"ip_cidr": m.ips}), iout);
+                }
             }
         }
         let mut seen = BTreeSet::new();
@@ -534,7 +580,7 @@ fn build_with_proxies(
         }
         let all: Vec<&String> = geo_tags.iter().chain(&geosite_tags).collect();
         if !all.is_empty() {
-            push_matched(json!({"rule_set": all}));
+            push_to(json!({"rule_set": all}), gout);
         }
     }
     // After the user rules, so a listed private CIDR wins; unlisted LAN traffic still goes direct.
@@ -595,7 +641,9 @@ fn build_with_proxies(
             dns_act(json!({"process_name": m.route_proxy_names}), "remote");
         }
     }
-    if matched.is_some() {
+    if let Some(out) = matched {
+        let dns_domains = dns_for(group_out(&split.rule_groups.domains, out));
+        let dns_geo = dns_for(group_out(&split.rule_groups.geo, out));
         if opts.user_rule_set_paths.is_none() {
             // ADR 0005 item 4: an app routed through the proxy must also resolve through it, or its DNS leaks.
             // Path and name are separate rules because process_* fields AND.
@@ -606,11 +654,11 @@ fn build_with_proxies(
                 dns_act(json!({"process_name": m.names}), dns_matched);
             }
             if !m.domain.is_empty() {
-                dns_act(Value::Object(m.domain.clone()), dns_matched);
+                dns_act(Value::Object(m.domain.clone()), dns_domains);
             }
         }
         if !geosite_tags.is_empty() {
-            dns_act(json!({"rule_set": geosite_tags}), dns_matched);
+            dns_act(json!({"rule_set": geosite_tags}), dns_geo);
         }
     }
     let mut dns = json!({

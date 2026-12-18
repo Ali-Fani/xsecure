@@ -132,6 +132,20 @@ export type DomainMatch =
 export interface AppRoute {
   matcher: AppMatch;
   target: RouteTarget;
+  /** Omitted/true = active. false keeps the entry but emits no rule. */
+  enabled?: boolean;
+}
+
+export interface RuleGroup {
+  enabled?: boolean;
+  /** Omitted = follow the mode (opposite of My System). */
+  target?: RouteTarget | null;
+}
+
+export interface RuleGroups {
+  domains?: RuleGroup;
+  ips?: RuleGroup;
+  geo?: RuleGroup;
 }
 
 export interface SplitTunnel {
@@ -142,6 +156,7 @@ export interface SplitTunnel {
   domains: DomainMatch[];
   geoip: string[];
   geosite: string[];
+  rule_groups?: RuleGroups;
 }
 
 export interface RoutingProfile {

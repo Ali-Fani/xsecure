@@ -54,7 +54,7 @@ fn synth(n: usize) -> SplitTunnel {
             _ => DomainMatch::Keyword(format!("kw{i}tracker")),
         })
         .collect();
-    SplitTunnel { mode: SplitMode::Include, apps, ips, domains, geoip: vec![], geosite: vec![], app_routes: vec![] }
+    SplitTunnel { mode: SplitMode::Include, apps, ips, domains, geoip: vec![], geosite: vec![], app_routes: vec![], rule_groups: Default::default() }
 }
 
 /// IPv4 host outside every CIDR and domain of `synth`, so each lookup scans the full lists.

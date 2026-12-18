@@ -1281,6 +1281,7 @@ mod tests {
             geoip: vec!["ir".into()],
             geosite: vec!["ir".into()],
             app_routes: vec![],
+            rule_groups: Default::default(),
         }
     }
 

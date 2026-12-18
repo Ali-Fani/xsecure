@@ -127,7 +127,14 @@ export const ipc = {
 
   async listConnections(): Promise<ConnectionInfo[]> {
     if (isTauriRuntime()) return tauriInvoke<ConnectionInfo[]>("ipc_connections_list");
-    return mockBackend.status.state === "running" ? [...mockBackend.connections] : [];
+    if (mockBackend.status.state !== "running") return [];
+    // Mock only: simulate traffic so the live flow meter has something to show.
+    mockBackend.connections = mockBackend.connections.map((c) => ({
+      ...c,
+      upload: c.upload + Math.floor(Math.random() * 40_000),
+      download: c.download + Math.floor(Math.random() * 900_000),
+    }));
+    return [...mockBackend.connections];
   },
 
   async listRouting(): Promise<RoutingSet> {

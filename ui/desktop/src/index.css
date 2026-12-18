@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 @import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -138,3 +139,25 @@
 ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in oklch, var(--muted-foreground) 50%, transparent);
 }
+
+/* React Flow theme integration */
+.react-flow {
+  --xy-background-color: transparent;
+  --xy-edge-stroke-default: var(--muted-foreground);
+  --xy-handle-background-color-default: var(--muted-foreground);
+  --xy-handle-border-color-default: var(--card);
+  --xy-controls-button-background-color-default: var(--card);
+  --xy-controls-button-color-default: var(--foreground);
+  --xy-controls-button-border-color-default: var(--border);
+  --xy-minimap-background-color-default: var(--card);
+  --xy-background-pattern-dots-color-default: color-mix(in oklch, var(--muted-foreground) 35%, transparent);
+}
+.react-flow__node { cursor: grab; }
+.react-flow__handle { width: 12px; height: 12px; border-width: 2px; }
+.react-flow__node-sink, .react-flow__node-system, .react-flow__node-appRule, .react-flow__node-ruleGroup {
+  background: transparent; border: none; padding: 0; box-shadow: none;
+}
+
+.react-flow__handle.connectingto.valid { transform: scale(1.6) translate(0, 0); box-shadow: 0 0 0 4px color-mix(in oklch, var(--primary) 35%, transparent); }
+.react-flow__handle.connectingfrom { box-shadow: 0 0 0 4px color-mix(in oklch, var(--primary) 35%, transparent); }
+.react-flow__node-sink .react-flow__handle { width: 16px; height: 16px; }

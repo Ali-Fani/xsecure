@@ -694,6 +694,7 @@ mod tests {
             geoip: vec![],
             geosite: vec![],
             app_routes: vec![],
+            rule_groups: Default::default(),
         };
 
         let cancel = Arc::new(AtomicBool::new(false));

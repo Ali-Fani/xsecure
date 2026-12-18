@@ -1381,6 +1381,7 @@ fn active_split(store: &Store) -> SplitTunnel {
             geoip: vec![],
             geosite: vec![],
             app_routes: vec![],
+            rule_groups: Default::default(),
         })
 }
 
@@ -2634,6 +2635,7 @@ mod tests {
                 geoip: vec![],
                 geosite: vec![],
                 app_routes: vec![],
+                rule_groups: Default::default(),
             },
         }
     }

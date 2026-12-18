@@ -583,15 +583,18 @@ export class MockIpcBackend {
     }
     const matchedOut = active.split.mode === "Exclude" ? "direct" : "proxy";
     const defaultOut = active.split.mode === "Exclude" ? "proxy" : "direct";
-    for (const d of active.split.domains) {
+    const rg = active.split.rule_groups;
+    const domOut = rg?.domains?.target ? (rg.domains.target === "Proxy" ? "proxy" : "direct") : matchedOut;
+    const domainsOn = rg?.domains?.enabled !== false;
+    for (const d of domainsOn ? active.split.domains : []) {
       if ("Exact" in d && trimmed === d.Exact.toLowerCase()) {
-        return { outbound: matchedOut, rule: `exact:${d.Exact}` };
+        return { outbound: domOut, rule: `exact:${d.Exact}` };
       }
       if ("Suffix" in d && (trimmed === d.Suffix.toLowerCase() || trimmed.endsWith(`.${d.Suffix.toLowerCase()}`))) {
-        return { outbound: matchedOut, rule: `suffix:${d.Suffix}` };
+        return { outbound: domOut, rule: `suffix:${d.Suffix}` };
       }
       if ("Keyword" in d && trimmed.includes(d.Keyword.toLowerCase())) {
-        return { outbound: matchedOut, rule: `keyword:${d.Keyword}` };
+        return { outbound: domOut, rule: `keyword:${d.Keyword}` };
       }
     }
     if (trimmed.endsWith(".ir")) {

@@ -493,6 +493,7 @@ fn killswitch_wiring() {
         geoip: vec![],
         geosite: vec![],
         app_routes: vec![],
+        rule_groups: Default::default(),
     })
     .unwrap();
     c.call("routing.set", json!({ "routing": [{ "id": "all-direct", "name": "d", "split": split }], "active": "all-direct" })).unwrap();

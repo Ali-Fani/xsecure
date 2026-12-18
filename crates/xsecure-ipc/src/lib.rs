@@ -7,7 +7,7 @@
 
 pub mod split;
 
-pub use split::{AppMatch, AppRoute, DomainMatch, RouteTarget, SplitMode, SplitTunnel};
+pub use split::{AppMatch, AppRoute, DomainMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

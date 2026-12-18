@@ -202,6 +202,28 @@ exist in a development build (`engines\bin` in the repo root does). Pass
 
 Resolved. Matcher edits and same-mode/same-geo routing profile switches now rewrite the local `sing-box` rule-set files (`user-direct.json` / `user-proxy.json`) cleanly without restarting (`applied: "live"`). Mode, GeoIP/GeoSite, DNS, rule-set URL, and proxy-port changes trigger an automatic in-place engine restart (`applied: "restarting"`) with kill switch preserved and IPv4 TUN retry skipped when already detected. See *Applying changes while connected* in [ADR 0005](adr/0005-split-tunneling-model.md).
 
+### 17. Split canvas: enable/disable and targets are per group, not per rule line
+
+Open. On the desktop (Tauri) split canvas, the power switch and the VPN/Direct target apply to a whole
+matcher family (Domains, IPs / CIDRs, GeoIP / GeoSite) or to one app, never to a single domain, CIDR or geo entry.
+Per-entry control needs the wire format of `domains` / `ips` / `geoip` / `geosite` to become a list of
+`{ value, enabled }` objects (`crates/xsecure-ipc/src/split.rs`, then `collect` in `crates/xsecure-core/src/singbox/mod.rs`,
+`match_host`, and the canvas Inspector).
+
+### 18. Split canvas: a pinned group target is ignored while the split mode is `Off`
+
+Open. `rule_groups.<group>.target` only takes effect when `SplitMode` is `Include` or `Exclude`; in `Off`
+the builder emits no matcher rules, so the canvas dims the three rule groups and disables the My System pill.
+A future fix could emit pinned groups even in `Off` (build step in `build_with_proxies`) and let the canvas
+show them as active.
+
+### 19. Kernel-tunnel "app split needs a driver" warning counts disabled app routes
+
+Open. `ipc_server.rs` checks `!split.apps.is_empty() || !split.app_routes.is_empty()` before warning that app
+split-tunneling needs the signed driver (and before the conflicting-VPN warning). Entries with `enabled: false`
+still trigger it, so a profile whose only app rules are switched off shows a false warning. Filter on `ar.enabled`
+at both call sites.
+
 ## Reporting a hang or a crash
 
 In the WinUI app, click the bug icon in the top bar (or **Report a bug** on **Logs** / **Settings**) to preview scrubbed diagnostics and submit a bug report directly to Sentry (or copy the scrubbed report to the clipboard for GitHub Issues if Sentry DSN is not embedded).

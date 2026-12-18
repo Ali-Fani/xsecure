@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-pub use xsecure_ipc::{AppMatch, AppRoute, DomainMatch, RouteTarget, SplitMode, SplitTunnel};
+pub use xsecure_ipc::{AppMatch, AppRoute, DomainMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteMatch {
@@ -63,6 +63,9 @@ fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
 }
 
 fn first_cidr_rule(split: &SplitTunnel, ip: IpAddr) -> Option<String> {
+    if !split.rule_groups.ips.enabled {
+        return None;
+    }
     split.ips.iter().find(|c| ip_in_cidr(ip, c)).map(|c| format!("ip:{c}"))
 }
 
@@ -131,11 +134,18 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         ("proxy", "direct")
     };
 
+    let out_for = |g: &RuleGroup| match g.target {
+        Some(RouteTarget::Proxy) => "proxy",
+        Some(RouteTarget::Direct) => "direct",
+        None => matched_out,
+    };
+
     if let Some(rule) = ip.and_then(|a| first_cidr_rule(split, a)) {
-        return RouteMatch { outbound: matched_out.into(), rule: Some(rule) };
+        return RouteMatch { outbound: out_for(&split.rule_groups.ips).into(), rule: Some(rule) };
     }
 
-    if !norm.is_empty() {
+    let matched_out = out_for(&split.rule_groups.domains);
+    if !norm.is_empty() && split.rule_groups.domains.enabled {
         for d in &split.domains {
             match d {
                 DomainMatch::Exact(v) => {
@@ -170,9 +180,10 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
     let parts: Vec<String> = split
         .geoip
         .iter()
+        .filter(|_| split.rule_groups.geo.enabled)
         .filter(|g| g.as_str() != "private")
         .map(|g| format!("geoip:{g}"))
-        .chain(split.geosite.iter().map(|g| format!("geosite:{g}")))
+        .chain(split.geosite.iter().filter(|_| split.rule_groups.geo.enabled).map(|g| format!("geosite:{g}")))
         .collect();
     if !parts.is_empty() {
         return RouteMatch { outbound: "unknown".into(), rule: Some(parts.join(",")) };
@@ -206,6 +217,7 @@ mod tests {
             geoip: vec!["ir".to_string(), "private".to_string()],
             geosite: vec!["category-ads-all".to_string()],
             app_routes: vec![],
+            rule_groups: Default::default(),
         };
 
         let json = serde_json::to_string(&tunnel).expect("serialize");

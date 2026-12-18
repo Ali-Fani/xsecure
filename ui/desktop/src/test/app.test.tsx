@@ -118,7 +118,7 @@ describe("App integration (mock IPC)", () => {
     await waitFor(() => {
       expect(screen.getByTestId("split-canvas")).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByTestId("preset-telegram"));
+    fireEvent.click(await screen.findByTestId("preset-telegram"));
     await waitFor(() => {
       expect(screen.getByTestId("node-app-telegram.exe")).toBeInTheDocument();
     });
@@ -128,6 +128,45 @@ describe("App integration (mock IPC)", () => {
     await waitFor(() => {
       expect(screen.getByTestId("toggle-app-telegram.exe")).toHaveTextContent("DIRECT");
     });
+  });
+
+  it("opens the inspector from a rule group node and runs the toolbar rule tester", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTestId("nav-split"));
+    await waitFor(() => expect(screen.getByTestId("node-rules-domains")).toBeInTheDocument());
+    expect(screen.queryByTestId("split-inspector")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("node-rules-domains"));
+    expect(screen.getByTestId("split-inspector")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("toolbar-test-input"), { target: { value: "localhost" } });
+    fireEvent.click(screen.getByTestId("toolbar-test-btn"));
+    await waitFor(() => expect(screen.getByTestId("test-result-pill")).toBeInTheDocument());
+  });
+
+  it("only offers presets for apps detected on the device", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTestId("nav-split"));
+    await screen.findByTestId("preset-steam");
+    expect(screen.queryByTestId("preset-nonexistent")).not.toBeInTheDocument();
+  });
+
+  it("disables an app rule and pins a rule group independently of My System", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTestId("nav-split"));
+    const toggle = await screen.findByTestId("toggle-enabled-discord.exe");
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId("toggle-enabled-discord.exe")).toHaveAttribute("aria-checked", "false")
+    );
+    const group = screen.getByTestId("toggle-enabled-rules-domains");
+    fireEvent.click(group);
+    await waitFor(() =>
+      expect(screen.getByTestId("toggle-enabled-rules-domains")).toHaveAttribute("aria-checked", "false")
+    );
+    fireEvent.click(screen.getByTestId("toggle-rules"));
+    await waitFor(() => expect(screen.getByTestId("toggle-rules")).toHaveAttribute("aria-checked", "false"));
+    expect(screen.getByTestId("toggle-my-system")).toBeDisabled();
   });
 
   it("renders Statistics page and resets All-Time via confirmation AlertDialog", async () => {
