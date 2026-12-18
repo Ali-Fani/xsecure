@@ -17,6 +17,7 @@
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
       </Grid.ColumnDefinitions>
 
       <ComboBox x:Name="LevelBox" HorizontalAlignment="Stretch"
@@ -44,6 +45,7 @@
       <Button x:Name="CopyButton" Grid.Column="3" Click="OnCopy" />
       <Button x:Name="ClearButton" Grid.Column="4" Click="OnClear" />
       <Button x:Name="OpenFolderButton" Grid.Column="5" Click="OnOpenFolder" />
+      <Button x:Name="ReportBugButton" Grid.Column="6" Style="{StaticResource AccentButtonStyle}" Click="OnReportBug" />
     </Grid>
 
     <Border Grid.Row="1"

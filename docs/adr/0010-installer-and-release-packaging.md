@@ -1,6 +1,6 @@
 # ADR 0010: Custom Windows installer (MSI + themed bootstrapper) and release packaging
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-11-21
 
 ## Context

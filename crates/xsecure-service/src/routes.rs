@@ -14,7 +14,7 @@ use windows_sys::Win32::Foundation::NO_ERROR;
 #[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2,
-    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    InitializeIpForwardEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -263,26 +263,36 @@ pub fn aggregate_ipv6_cidrs(input: &[Ipv6Cidr]) -> Vec<Ipv6Cidr> {
     list
 }
 
-/// Resolves exact hostnames (`DomainMatch::Exact`) to distinct IP addresses.
+/// Resolves exact hostnames (`DomainMatch::Exact`) to distinct IP addresses with a bounded timeout.
 ///
 /// Ignores non-exact domains (suffix/keyword/regex) because kernel route surgery
 /// can only route specific IP destination ranges.
 pub fn resolve_exact_hostnames(domains: &[DomainMatch]) -> Vec<IpAddr> {
+    const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     let mut resolved = BTreeSet::new();
     for d in domains {
         if let DomainMatch::Exact(host) = d {
             let host_trimmed = host.trim().trim_end_matches('.');
+            if host_trimmed.is_empty() {
+                continue;
+            }
             if let Ok(ip) = host_trimmed.parse::<IpAddr>() {
                 resolved.insert(ip);
                 continue;
             }
             let target = format!("{host_trimmed}:80");
-            if let Ok(iter) = target.to_socket_addrs() {
-                for sa in iter {
-                    resolved.insert(sa.ip());
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let ips = target
+                    .to_socket_addrs()
+                    .map(|iter| iter.map(|sa| sa.ip()).collect::<Vec<_>>());
+                let _ = tx.send(ips);
+            });
+            match rx.recv_timeout(DNS_TIMEOUT) {
+                Ok(Ok(ips)) => resolved.extend(ips),
+                Ok(Err(_)) | Err(_) => {
+                    log_debug!("exact hostname resolution skipped or timed out for {host}");
                 }
-            } else {
-                log_debug!("exact hostname resolution skipped or failed for {host}");
             }
         }
     }
@@ -422,6 +432,7 @@ pub fn add_ip_route(
     metric: u32,
 ) -> Result<InstalledRoute, String> {
     let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+    unsafe { InitializeIpForwardEntry(&mut row) };
     populate_forward_row(&mut row, cidr, if_index, next_hop, metric);
 
     let ret = unsafe { CreateIpForwardEntry2(&row) };
@@ -456,6 +467,7 @@ pub fn add_ip_route(
 #[cfg(windows)]
 pub fn delete_ip_route(route: &InstalledRoute) -> Result<(), String> {
     let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
+    unsafe { InitializeIpForwardEntry(&mut row) };
     populate_forward_row(&mut row, &route.cidr, route.if_index, route.next_hop, route.metric);
 
     let ret = unsafe { DeleteIpForwardEntry2(&row) };

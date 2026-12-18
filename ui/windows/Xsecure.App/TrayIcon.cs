@@ -107,10 +107,13 @@ public sealed class TrayIcon : IDisposable
         var client = ServiceClient.Instance;
         client.StatusChanged += OnStatus;
         client.ConnectionChanged += OnConnection;
+        client.RoutingChanged += OnRoutingChanged;
         Strings.LanguageChanged += _onLanguageChanged;
         _ = RefreshRoutingAsync();
         _ = RefreshProfilesAsync();
     }
+
+    private void OnRoutingChanged() => _ = RefreshRoutingAsync();
 
     public async Task RefreshRoutingAsync()
     {
@@ -246,6 +249,9 @@ public sealed class TrayIcon : IDisposable
 
     private void ShowMenu(nint hwnd)
     {
+        var profilesSnap = _profiles.ToList();
+        var routingSnap = _routing.Routing.ToList();
+        var activeRouting = _routing.Active;
         _ = RefreshRoutingAsync();
         _ = RefreshProfilesAsync();
         var menu = CreatePopupMenu();
@@ -274,34 +280,35 @@ public sealed class TrayIcon : IDisposable
             {
                 "starting" => Strings.T("tray_cancel"),
                 "running" or "reconnecting" => Strings.T("tray_disconnect"),
+                "failed" when _status.KillSwitchBlocking => Strings.T("btn_unblock"),
                 _ => Strings.T("tray_connect"),
             };
             var toggleFlags = MfString | (connectedToService ? 0u : MfGrayed);
             AppendMenuW(menu, toggleFlags, 2, toggleText);
 
-            if (connectedToService && _profiles.Count > 0)
+            if (connectedToService && profilesSnap.Count > 0)
             {
-                if (_profiles.Count >= 2)
+                if (profilesSnap.Count >= 2)
                 {
                     var autoFlags = MfString | (_status.ActiveProfileId == "__auto__" ? MfChecked : 0u);
                     AppendMenuW(serverSub, autoFlags, 2000, Strings.T("home_auto_fastest"));
                 }
-                var count = Math.Min(_profiles.Count, 30);
+                var count = Math.Min(profilesSnap.Count, 30);
                 for (var i = 0; i < count; i++)
                 {
-                    var p = _profiles[i];
+                    var p = profilesSnap[i];
                     var flags = MfString | (_status.ActiveProfileId == p.Id ? MfChecked : 0u);
                     AppendMenuW(serverSub, flags, (nuint)(2001 + i), p.Display);
                 }
                 serverSubAttached = AppendMenuW(menu, MfPopup, (nuint)serverSub, Strings.T("tray_server"));
             }
 
-            if (connectedToService && _routing.Routing.Count > 0)
+            if (connectedToService && routingSnap.Count > 0)
             {
-                for (var i = 0; i < _routing.Routing.Count; i++)
+                for (var i = 0; i < routingSnap.Count; i++)
                 {
-                    var rp = _routing.Routing[i];
-                    var flags = MfString | (rp.Id == _routing.Active ? MfChecked : 0u);
+                    var rp = routingSnap[i];
+                    var flags = MfString | (rp.Id == activeRouting ? MfChecked : 0u);
                     AppendMenuW(sub, flags, (nuint)(1000 + i), rp.Name);
                 }
                 subAttached = AppendMenuW(menu, MfPopup, (nuint)sub, Strings.T("tray_routing"));
@@ -322,13 +329,13 @@ public sealed class TrayIcon : IDisposable
             else if (cmd == 3) QuitRequested?.Invoke();
             else if (cmd == 4) StartServiceRequested?.Invoke();
             else if (cmd == 2000) ProfileSelected?.Invoke("__auto__");
-            else if (cmd >= 2001 && cmd - 2001 < _profiles.Count)
+            else if (cmd >= 2001 && cmd - 2001 < profilesSnap.Count)
             {
-                ProfileSelected?.Invoke(_profiles[cmd - 2001].Id);
+                ProfileSelected?.Invoke(profilesSnap[cmd - 2001].Id);
             }
-            else if (cmd >= 1000 && cmd - 1000 < _routing.Routing.Count)
+            else if (cmd >= 1000 && cmd - 1000 < routingSnap.Count)
             {
-                RoutingSelected?.Invoke(_routing.Routing[cmd - 1000].Id);
+                RoutingSelected?.Invoke(routingSnap[cmd - 1000].Id);
             }
         }
         finally
@@ -348,6 +355,7 @@ public sealed class TrayIcon : IDisposable
         var client = ServiceClient.Instance;
         client.StatusChanged -= OnStatus;
         client.ConnectionChanged -= OnConnection;
+        client.RoutingChanged -= OnRoutingChanged;
         Strings.LanguageChanged -= _onLanguageChanged;
         if (_hwnd != 0)
         {

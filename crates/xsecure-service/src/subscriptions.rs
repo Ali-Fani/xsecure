@@ -292,8 +292,12 @@ pub fn fetch(url: &str, opts: &FetchOptions) -> Result<String, FetchError> {
     let mut target = validate_url(url, opts.allow_http)?;
     let session = open_session(&opts.user_agent, opts.timeout, opts.proxy.as_deref())?;
     for _ in 0..=MAX_REDIRECTS {
-        // shortcut: DNS is checked here, then WinHTTP resolves again at connect, so a rebinding window remains; pinning the validated IP breaks SNI/cert validation under WinHTTP, upgrade when WinHTTP can connect to a pinned IP with the original host name.
-        verify_resolved_host(&target.host, target.port)?;
+        // When routing through the active local proxy (e.g. SystemProxy + Kill Switch), local OS
+        // DNS is blocked by WFP and could leak or be poisoned; validate literals in validate_url
+        // and let sing-box resolve through remote DNS. When direct, check OS DNS against SSRF.
+        if opts.proxy.is_none() {
+            verify_resolved_host(&target.host, target.port)?;
+        }
         match fetch_once(&session, &target, opts, deadline)? {
             Hop::Body(b) => return String::from_utf8(b).map_err(|_| FetchError::NotUtf8),
             Hop::Redirect(loc) => {

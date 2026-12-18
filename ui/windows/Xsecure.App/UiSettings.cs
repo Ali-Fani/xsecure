@@ -34,6 +34,9 @@ public sealed class UiSettings
     /// <summary>"system", "light" or "dark".</summary>
     public string Theme { get; set; } = "system";
 
+    /// <summary>Opt-in automatic crash and error log reporting to Sentry (scrubbed before send).</summary>
+    public bool SentryEnabled { get; set; } = false;
+
     public static void Save()
     {
         try

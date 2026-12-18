@@ -21,6 +21,16 @@
                IsOpen="False"
                IsClosable="True" />
 
+      <!-- Kill Switch Blocking Banner -->
+      <InfoBar x:Name="KillSwitchBar"
+               Severity="Error"
+               IsOpen="False"
+               IsClosable="False">
+        <InfoBar.ActionButton>
+          <Button x:Name="UnblockTrafficButton" Click="OnUnblockTrafficClick" />
+        </InfoBar.ActionButton>
+      </InfoBar>
+
       <!-- Hero Status Card -->
       <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"

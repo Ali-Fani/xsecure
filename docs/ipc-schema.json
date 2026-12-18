@@ -140,6 +140,11 @@
             "null"
           ]
         },
+        "kill_switch_blocking": {
+          "default": false,
+          "description": "True when the service failed while the WFP kill switch remains active and blocking traffic.",
+          "type": "boolean"
+        },
         "mode": {
           "anyOf": [
             {
@@ -1310,6 +1315,11 @@
               "string",
               "null"
             ]
+          },
+          "kill_switch_blocking": {
+            "default": false,
+            "description": "True when the service failed while the WFP kill switch remains active and blocking traffic.",
+            "type": "boolean"
           },
           "mode": {
             "anyOf": [

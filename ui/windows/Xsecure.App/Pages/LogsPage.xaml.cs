@@ -71,6 +71,7 @@ public sealed partial class LogsPage : Page
         CopyButton.Content = Strings.T("btn_copy");
         ClearButton.Content = Strings.T("btn_clear");
         OpenFolderButton.Content = Strings.T("btn_open_logs");
+        ReportBugButton.Content = Strings.T("bug_btn_open");
         LevelAllItem.Content = Strings.T("logs_level_all");
         LevelInfoItem.Content = Strings.T("logs_level_info");
         LevelWarnItem.Content = Strings.T("logs_level_warn");
@@ -180,7 +181,19 @@ public sealed partial class LogsPage : Page
         if (SeverityRank(entry.Level) < minRank) return false;
 
         var src = (SourceBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
-        if (src != "all" && !entry.Source.Equals(src, StringComparison.OrdinalIgnoreCase)) return false;
+        if (src == "engine")
+        {
+            if (!entry.Source.Equals("engine", StringComparison.OrdinalIgnoreCase)
+                && !entry.Source.Equals("sidecar", StringComparison.OrdinalIgnoreCase)
+                && !entry.Source.Equals("openvpn", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        else if (src != "all" && !entry.Source.Equals(src, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
 
         var q = SearchBox.Text.Trim();
         return q.Length == 0 || entry.Formatted.Contains(q, StringComparison.OrdinalIgnoreCase);
@@ -229,6 +242,14 @@ public sealed partial class LogsPage : Page
         catch (Exception ex)
         {
             Log.Error("could not open the log folder", ex);
+        }
+    }
+
+    private async void OnReportBug(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot is not null)
+        {
+            await BugReportDialog.ShowAsync(XamlRoot);
         }
     }
 }

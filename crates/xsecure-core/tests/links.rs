@@ -724,7 +724,7 @@ fn openvpn_builder_and_link_round_trip() {
     assert!(cfg.contains("management 127.0.0.1 11194"));
     assert!(cfg.contains("management-query-passwords"));
     assert!(cfg.contains("management-hold"));
-    assert!(cfg.contains(r#"auth-user-pass "C:\ProgramData\xsecure\run\auth.txt""#));
+    assert!(cfg.contains(r#"auth-user-pass "C:\\ProgramData\\xsecure\\run\\auth.txt""#));
     assert!(cfg.contains("route-noexec"));
 }
 

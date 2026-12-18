@@ -129,14 +129,20 @@ fn event_filter_drops_logs_and_throttles_traffic() {
 
     let state_ev = json!({
         "event": "state",
-        "data": { "state": "running", "detail": "ok", "secret_extra": "drop_me" }
+        "data": { "state": "running", "detail": "ok", "kill_switch_blocking": false, "secret_extra": "drop_me" }
     });
     assert_eq!(
         forward_event_filter(&state_ev, &mut last_traffic, interval),
         Some(json!({
             "event": "state",
-            "data": { "state": "running", "detail": "ok" }
+            "data": { "state": "running", "detail": "ok", "kill_switch_blocking": false }
         }))
+    );
+
+    let routing_ev = json!({ "event": "routing", "data": {} });
+    assert_eq!(
+        forward_event_filter(&routing_ev, &mut last_traffic, interval),
+        Some(routing_ev)
     );
 
     let traffic_ev = json!({

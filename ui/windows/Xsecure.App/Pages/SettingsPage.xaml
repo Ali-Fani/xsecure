@@ -158,7 +158,7 @@
       <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="1" CornerRadius="8" Padding="20">
-        <StackPanel Spacing="6">
+        <StackPanel Spacing="10">
           <TextBlock x:Name="LogsHeader" Style="{ThemeResource BodyStrongTextBlockStyle}" />
           <TextBlock x:Name="LogPathText" IsTextSelectionEnabled="True" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -166,7 +166,16 @@
           <TextBlock x:Name="LogsNoteText" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                      Style="{ThemeResource CaptionTextBlockStyle}" />
-          <Button x:Name="OpenLogsButton" Click="OnOpenLogs" />
+          <ToggleSwitch x:Name="SentrySwitch"
+                        AutomationProperties.Name="Automatic error reporting"
+                        OnContent="On" OffContent="Off" Toggled="OnSentryToggled" />
+          <TextBlock x:Name="SentryDesc" TextWrapping="Wrap"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                     Style="{ThemeResource CaptionTextBlockStyle}" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button x:Name="OpenLogsButton" Click="OnOpenLogs" />
+            <Button x:Name="ReportBugButton" Style="{StaticResource AccentButtonStyle}" Click="OnReportBug" />
+          </StackPanel>
         </StackPanel>
       </Border>
 

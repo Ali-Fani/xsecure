@@ -413,6 +413,7 @@ export function createBackgroundController(chromeApi) {
     state.lastError = reason || "service not running";
     state.status = { state: "stopped", detail: state.lastError };
     state.traffic = { up_bps: 0, down_bps: 0 };
+    clearPending(state.lastError);
     updateBadge();
     void syncBrowserPolicies();
     broadcast({
@@ -498,6 +499,8 @@ export function createBackgroundController(chromeApi) {
         down_bps: Number(data.down_bps) || 0,
       };
       broadcast({ type: "xsecure:traffic", traffic: state.traffic });
+    } else if (eventName === "routing") {
+      void refreshRouting();
     }
   }
 
@@ -1000,7 +1003,7 @@ export function createBackgroundController(chromeApi) {
       }
 
       case "callNative": {
-        const timeoutMs = msg.method === "profiles.ping" ? 30000 : 15000;
+        const timeoutMs = msg.method === "connect" ? 90000 : msg.method === "profiles.ping" ? 30000 : 15000;
         const result = await callNative(msg.method, msg.params ?? {}, timeoutMs);
         if (msg.method === "connect" && msg.params) {
           if (typeof msg.params.profile_id === "string") {

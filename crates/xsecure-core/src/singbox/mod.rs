@@ -183,7 +183,7 @@ fn non_empty<'a>(s: &'a str, what: &'static str) -> Result<&'a str, BuildError> 
 }
 
 /// Parses `https://host[:port]/path`, `tls://host[:port]`, `quic://host[:port]`, `udp://host[:port]` or a bare host.
-fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, BuildError> {
+fn dns_server_with_resolver(spec: &str, tag: &str, detour: Option<&str>, domain_resolver: Option<&str>) -> Result<Value, BuildError> {
     let bad = || BuildError::BadDnsUrl(spec.to_string());
     let full = if spec.contains("://") { spec.to_string() } else { format!("udp://{spec}") };
     let url = Url::parse(&full).map_err(|_| bad())?;
@@ -210,14 +210,17 @@ fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, Buil
     if ty == "https" && url.path() != "/" {
         s["path"] = json!(url.path());
     }
-    // Only the remote server (it has a detour) needs `local`; the local server resolves itself.
-    if is_domain && detour.is_some() {
-        s["domain_resolver"] = json!("local");
+    if is_domain && let Some(resolver) = domain_resolver {
+        s["domain_resolver"] = json!(resolver);
     }
     if let Some(d) = detour {
         s["detour"] = json!(d);
     }
     Ok(s)
+}
+
+fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, BuildError> {
+    dns_server_with_resolver(spec, tag, detour, detour.map(|_| "local"))
 }
 
 /// Validate a DNS server URL/host without building a full sing-box config.
@@ -498,9 +501,13 @@ fn build_with_proxies(
 
     // DNS: mirrors the split for domain-based matchers.
     let local = match &opts.local_dns {
-        Some(spec) => dns_server(spec, "local", None)?,
+        Some(spec) => dns_server_with_resolver(spec, "local", None, Some("local-bootstrap"))?,
         None => json!({"type": "local", "tag": "local"}),
     };
+    let mut servers = vec![dns_server(&opts.remote_dns, "remote", Some("proxy"))?, local];
+    if servers[1].get("domain_resolver").is_some() {
+        servers.push(json!({"type": "local", "tag": "local-bootstrap"}));
+    }
     let mut dns_rules = vec![];
     let mut dns_act = |fields: Value, server: &str| {
         let mut r = fields;
@@ -535,7 +542,7 @@ fn build_with_proxies(
         }
     }
     let mut dns = json!({
-        "servers": [dns_server(&opts.remote_dns, "remote", Some("proxy"))?, local],
+        "servers": servers,
         "final": dns_final,
         "independent_cache": true,
     });

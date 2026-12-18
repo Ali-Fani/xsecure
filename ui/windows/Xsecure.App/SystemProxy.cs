@@ -120,7 +120,19 @@ public static class SystemProxy
             if (key is null) return;
 
             // Save the user's original values once. A backup from an older build has no PAC fields yet, so add them now.
-            var saved = File.Exists(BackupPath) ? JsonSerializer.Deserialize<Backup>(File.ReadAllText(BackupPath)) : null;
+            Backup? saved = null;
+            if (File.Exists(BackupPath))
+            {
+                try
+                {
+                    saved = JsonSerializer.Deserialize<Backup>(File.ReadAllText(BackupPath));
+                }
+                catch (JsonException ex)
+                {
+                    Log.Warn("corrupt proxy-backup.json found during Apply; replacing", ex);
+                    try { File.Delete(BackupPath); } catch (Exception) { }
+                }
+            }
             if (saved is null || !saved.PacSaved)
             {
                 var backup = saved ?? new Backup
@@ -134,7 +146,9 @@ public static class SystemProxy
                 backup.AutoDetect = key.GetValue("AutoDetect") as int?;
                 var dir = Path.GetDirectoryName(BackupPath);
                 if (dir is not null) Directory.CreateDirectory(dir);
-                File.WriteAllText(BackupPath, JsonSerializer.Serialize(backup));
+                var tmp = BackupPath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(backup));
+                File.Move(tmp, BackupPath, overwrite: true);
             }
 
             var bypass = string.IsNullOrWhiteSpace(UiSettings.Current.SystemProxyBypass)
@@ -167,7 +181,25 @@ public static class SystemProxy
                 return;
             }
 
-            var backup = JsonSerializer.Deserialize<Backup>(File.ReadAllText(BackupPath)) ?? new Backup();
+            Backup? backup = null;
+            try
+            {
+                backup = JsonSerializer.Deserialize<Backup>(File.ReadAllText(BackupPath));
+            }
+            catch (JsonException ex)
+            {
+                Log.Warn("corrupt proxy-backup.json found during Restore; deleting and clearing local proxy", ex);
+                using var k = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
+                if (k is not null && k.GetValue("ProxyServer") is string srv && srv.StartsWith("127.0.0.1:", StringComparison.Ordinal))
+                {
+                    k.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                    NotifyWinInet();
+                }
+                File.Delete(BackupPath);
+                _appliedPort = 0;
+                return;
+            }
+            backup ??= new Backup();
             using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
             if (key is not null)
             {

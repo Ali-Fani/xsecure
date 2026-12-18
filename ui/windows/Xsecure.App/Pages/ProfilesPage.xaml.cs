@@ -219,7 +219,8 @@ public sealed partial class ProfilesPage : Page
         finally
         {
             _busy = false;
-            ImportButton.IsEnabled = true;
+            ImportButton.IsEnabled = _client.IsConnected;
+            AddTorPsiphonButton.IsEnabled = _client.IsConnected;
         }
     }
 

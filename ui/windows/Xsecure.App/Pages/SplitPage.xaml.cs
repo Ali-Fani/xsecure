@@ -242,9 +242,19 @@ public sealed partial class SplitPage : Page
         }
     }
 
+    private void ClearRuleBoxes()
+    {
+        AppsBox.Text = "";
+        IpsBox.Text = "";
+        DomainsBox.Text = "";
+        GeoIpBox.Text = "";
+        GeoSiteBox.Text = "";
+    }
+
     private void OnPresetBypassLan(object sender, RoutedEventArgs e)
     {
         if (RoutingList.SelectedItem is null) OnNew(sender, e);
+        ClearRuleBoxes();
         NameBox.Text = Strings.T("split_preset_bypass_lan");
         ModeBox.SelectedIndex = 2; // Exclude
         IpsBox.Text = "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\nfc00::/7\nfe80::/10";
@@ -255,6 +265,7 @@ public sealed partial class SplitPage : Page
     private void OnPresetIranDirect(object sender, RoutedEventArgs e)
     {
         if (RoutingList.SelectedItem is null) OnNew(sender, e);
+        ClearRuleBoxes();
         NameBox.Text = Strings.T("split_preset_iran");
         ModeBox.SelectedIndex = 2; // Exclude
         DomainsBox.Text = "suffix:ir";
@@ -265,6 +276,7 @@ public sealed partial class SplitPage : Page
     private void OnPresetOnlyBrowsers(object sender, RoutedEventArgs e)
     {
         if (RoutingList.SelectedItem is null) OnNew(sender, e);
+        ClearRuleBoxes();
         NameBox.Text = Strings.T("split_preset_browsers");
         ModeBox.SelectedIndex = 1; // Include
         AppsBox.Text = "chrome.exe\nmsedge.exe\nfirefox.exe\nbrave.exe\nopera.exe";

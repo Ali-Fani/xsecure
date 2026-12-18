@@ -194,7 +194,7 @@ public sealed partial class SubscriptionsPage : Page
         finally
         {
             _busy = false;
-            RefreshAllButton.IsEnabled = true;
+            RefreshAllButton.IsEnabled = _client.IsConnected && _count > 0;
         }
     }
 

@@ -15,6 +15,7 @@ public sealed partial class SettingsPage : Page
     // Handlers ignore their events then, so a finishing load cannot re-open the gate for another one.
     private int _suppressDepth;
     private bool _svcBusy;
+    private bool _hooked;
 
     private bool EventsSuppressed => Volatile.Read(ref _suppressDepth) > 0;
 
@@ -25,14 +26,20 @@ public sealed partial class SettingsPage : Page
         Loaded += async (_, _) =>
         {
             LogPathText.Text = Log.FilePath;
-            _client.ConnectionChanged += OnConnection;
-            _client.StatusChanged += OnStatusChanged;
-            Strings.LanguageChanged += ApplyLanguage;
+            if (!_hooked)
+            {
+                _hooked = true;
+                _client.ConnectionChanged += OnConnection;
+                _client.StatusChanged += OnStatusChanged;
+                Strings.LanguageChanged += ApplyLanguage;
+            }
             ApplyLanguage();
             await LoadAsync();
         };
         Unloaded += (_, _) =>
         {
+            if (!_hooked) return;
+            _hooked = false;
             _client.ConnectionChanged -= OnConnection;
             _client.StatusChanged -= OnStatusChanged;
             Strings.LanguageChanged -= ApplyLanguage;
@@ -82,7 +89,12 @@ public sealed partial class SettingsPage : Page
         PipeNoteText.Text = Strings.T("settings_pipe_note");
         LogsHeader.Text = Strings.T("settings_logs_header");
         LogsNoteText.Text = Strings.T("settings_logs_note");
+        SentrySwitch.Header = Strings.T("settings_sentry_header");
+        SentryDesc.Text = SentryReporter.IsConfigured
+            ? Strings.T("settings_sentry_desc")
+            : Strings.T("settings_sentry_desc_unconfigured");
         OpenLogsButton.Content = Strings.T("btn_open_logs");
+        ReportBugButton.Content = Strings.T("bug_btn_open");
         ProxyStatusText.Text = SystemProxy.StatusSummary();
         _ = RefreshServiceControlsAsync();
     }
@@ -101,6 +113,8 @@ public sealed partial class SettingsPage : Page
             StartWithWindowsSwitch.IsOn = Startup.IsEnabled();
             NotificationsSwitch.IsOn = ui.NotificationsEnabled;
             AutoSystemProxySwitch.IsOn = ui.AutoSetSystemProxy;
+            SentrySwitch.IsOn = ui.SentryEnabled;
+            SentrySwitch.IsEnabled = SentryReporter.IsConfigured;
             ProxyBypassBox.Text = ui.SystemProxyBypass;
             ProxyStatusText.Text = SystemProxy.StatusSummary();
             LanguageBox.SelectedIndex = Strings.Language == "fa" ? 1 : 0;
@@ -294,7 +308,7 @@ public sealed partial class SettingsPage : Page
     private async void OnSaveDns(object sender, RoutedEventArgs e)
     {
         if (!_ready || EventsSuppressed || !_client.IsConnected) return;
-        await SaveServiceSettingsAsync();
+        await SaveServiceSettingsAsync(includeDnsFields: true);
     }
 
     private async void OnTunStackChanged(object sender, SelectionChangedEventArgs e)
@@ -306,7 +320,8 @@ public sealed partial class SettingsPage : Page
     private async Task SaveServiceSettingsAsync(
         ushort? proxyPort = null,
         bool overrideProxyPort = false,
-        string? actionLabel = null)
+        string? actionLabel = null,
+        bool includeDnsFields = false)
     {
         actionLabel ??= Strings.T("settings_saved");
         var next = new Settings
@@ -315,10 +330,16 @@ public sealed partial class SettingsPage : Page
             AllowLan = AllowLanSwitch.IsOn,
             AutoConnect = AutoConnectSwitch.IsOn,
             ProxyPort = overrideProxyPort ? proxyPort : _current.ProxyPort,
-            RemoteDns = RemoteDnsBox.Text.Trim(),
-            LocalDns = string.IsNullOrWhiteSpace(LocalDnsBox.Text) ? null : LocalDnsBox.Text.Trim(),
-            GeoipUrl = string.IsNullOrWhiteSpace(GeoIpUrlBox.Text) ? null : GeoIpUrlBox.Text.Trim(),
-            GeositeUrl = string.IsNullOrWhiteSpace(GeositeUrlBox.Text) ? null : GeositeUrlBox.Text.Trim(),
+            RemoteDns = includeDnsFields ? RemoteDnsBox.Text.Trim() : _current.RemoteDns,
+            LocalDns = includeDnsFields
+                ? (string.IsNullOrWhiteSpace(LocalDnsBox.Text) ? null : LocalDnsBox.Text.Trim())
+                : _current.LocalDns,
+            GeoipUrl = includeDnsFields
+                ? (string.IsNullOrWhiteSpace(GeoIpUrlBox.Text) ? null : GeoIpUrlBox.Text.Trim())
+                : _current.GeoipUrl,
+            GeositeUrl = includeDnsFields
+                ? (string.IsNullOrWhiteSpace(GeositeUrlBox.Text) ? null : GeositeUrlBox.Text.Trim())
+                : _current.GeositeUrl,
             TunStack = (TunStackBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "mixed",
             LastProfileId = _current.LastProfileId,
             LastMode = _current.LastMode,
@@ -368,6 +389,22 @@ public sealed partial class SettingsPage : Page
         if (LanguageBox.SelectedItem is ComboBoxItem { Tag: string lang })
         {
             Strings.Language = lang;
+        }
+    }
+
+    private void OnSentryToggled(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || EventsSuppressed) return;
+        UiSettings.Current.SentryEnabled = SentrySwitch.IsOn;
+        UiSettings.Save();
+        Status(true, Strings.T(SentrySwitch.IsOn ? "settings_sentry_on" : "settings_sentry_off"));
+    }
+
+    private async void OnReportBug(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot is not null)
+        {
+            await BugReportDialog.ShowAsync(XamlRoot);
         }
     }
 

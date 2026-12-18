@@ -86,17 +86,22 @@ enum Scanned {
 fn scan_line(raw: &str, block: &mut Option<String>) -> Result<Scanned, String> {
     let trimmed = raw.trim();
     if let Some(tag) = block.as_deref() {
-        if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+        if trimmed == format!("</{tag}>") {
             *block = None;
+            return Ok(Scanned::Pass);
+        }
+        // Reject angle brackets (which OpenVPN could treat as an inline tag or prefix-close
+        // such as `</ca> #`) and unexpected control characters inside inline blocks.
+        if trimmed.contains(['<', '>']) || raw.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(tag.to_string());
         }
         return Ok(Scanned::Pass);
     }
     if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-        let name = inner.to_ascii_lowercase();
-        if name.starts_with('/') || !INLINE_BLOCK_TAGS.contains(&name.as_str()) {
-            return Err(name.trim_start_matches('/').to_string());
+        if inner.starts_with('/') || !INLINE_BLOCK_TAGS.contains(&inner) {
+            return Err(inner.trim_start_matches('/').to_ascii_lowercase());
         }
-        *block = Some(name);
+        *block = Some(inner.to_string());
         return Ok(Scanned::Pass);
     }
 
@@ -173,6 +178,9 @@ pub fn parse_openvpn_conf(text: &str, fallback_name: &str) -> Res<Profile> {
             }
         }
     }
+    if let Some(unclosed) = block {
+        return Err(LinkError::DisallowedDirective(unclosed));
+    }
 
     let server = remote_host.ok_or(LinkError::Missing("remote"))?;
     let port = remote_port.unwrap_or(1194);
@@ -194,6 +202,11 @@ pub fn parse_openvpn_conf(text: &str, fallback_name: &str) -> Res<Profile> {
             prefer_dco: true,
         },
     })
+}
+
+/// Escapes backslashes and quotes for OpenVPN double-quoted option values.
+fn escape_ovpn_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Build a complete, sanitized OpenVPN config file for process execution.
@@ -226,7 +239,7 @@ pub fn build_openvpn_config(profile: &Profile, opts: &OpenVpnBuildOptions) -> Re
     // Management interface; the password file path is quoted in case it contains spaces.
     if let Some(port) = opts.management_port {
         if let Some(ref pass) = opts.management_pass_file {
-            out.push(format!("management 127.0.0.1 {port} \"{pass}\""));
+            out.push(format!("management 127.0.0.1 {port} \"{}\"", escape_ovpn_quoted(pass)));
         } else {
             out.push(format!("management 127.0.0.1 {port}"));
         }
@@ -236,7 +249,7 @@ pub fn build_openvpn_config(profile: &Profile, opts: &OpenVpnBuildOptions) -> Re
 
     // Auth user pass.
     if let Some(ref file) = opts.auth_user_pass_file {
-        out.push(format!("auth-user-pass \"{file}\""));
+        out.push(format!("auth-user-pass \"{}\"", escape_ovpn_quoted(file)));
     } else if username.is_some() || password.is_some() {
         out.push("auth-user-pass".to_string());
     }
@@ -275,6 +288,9 @@ pub fn build_openvpn_config(profile: &Profile, opts: &OpenVpnBuildOptions) -> Re
                 }
             }
         }
+    }
+    if let Some(unclosed) = block {
+        return Err(BuildError::DisallowedDirective(unclosed));
     }
 
     out.push(String::new());
@@ -349,5 +365,40 @@ mod tests {
         }
         let err = build_openvpn_config(&p, &OpenVpnBuildOptions::default()).unwrap_err();
         assert!(matches!(err, BuildError::DisallowedDirective(ref n) if n == "up"), "{err:?}");
+    }
+
+    #[test]
+    fn inline_block_prefix_close_and_unclosed_and_uppercase_are_rejected() {
+        let bypass = "client\nremote 1.2.3.4 1194\n<ca>\n</ca> #\nscript-security 2\nup evil\n</ca>\n";
+        assert_eq!(reject_name(bypass), "ca");
+
+        let unclosed = "client\nremote 1.2.3.4 1194\n<ca>\nMIIB\n";
+        assert_eq!(reject_name(unclosed), "ca");
+
+        let uppercase = "client\nremote 1.2.3.4 1194\n<CA>\nMIIB\n</CA>\n";
+        assert_eq!(reject_name(uppercase), "ca");
+
+        let mut p = parse_openvpn_conf(CLIENT, "T").unwrap();
+        if let Protocol::OpenVpn { ovpn_config, .. } = &mut p.protocol {
+            *ovpn_config = "client\nremote 1.2.3.4 1194\n<ca>\nMIIB\n".to_string();
+        }
+        assert!(matches!(
+            build_openvpn_config(&p, &OpenVpnBuildOptions::default()),
+            Err(BuildError::DisallowedDirective(ref n)) if n == "ca"
+        ));
+    }
+
+    #[test]
+    fn windows_paths_in_quoted_options_are_escaped() {
+        let p = parse_openvpn_conf(CLIENT, "T").unwrap();
+        let opts = OpenVpnBuildOptions {
+            management_port: Some(11194),
+            management_pass_file: Some(r"C:\ProgramData\xsecure\run\mgmt.pw".to_string()),
+            auth_user_pass_file: Some(r"C:\ProgramData\xsecure\run\auth.txt".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_openvpn_config(&p, &opts).unwrap();
+        assert!(cfg.contains(r#"management 127.0.0.1 11194 "C:\\ProgramData\\xsecure\\run\\mgmt.pw""#));
+        assert!(cfg.contains(r#"auth-user-pass "C:\\ProgramData\\xsecure\\run\\auth.txt""#));
     }
 }

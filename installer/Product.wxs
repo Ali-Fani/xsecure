@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="xsecure"
+           Manufacturer="xsecure"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="A8F27D3E-4B1C-4E9A-9D6B-1C2E3F4A5B6C"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+                  AllowSameVersionUpgrades="yes"
+                  Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="XsecureIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="XsecureIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ali-Fani/xsecure" />
+
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="xsecure">
+        <Directory Id="EnginesFolder" Name="engines" />
+        <Directory Id="LicensesFolder" Name="licenses" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="xsecure" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Close any tray-minimized UI cleanly before file replacement or removal -->
+    <util:CloseApplication Id="CloseXsecureApp"
+                           Target="Xsecure.App.exe"
+                           CloseMessage="no"
+                           RebootPrompt="no" />
+
+    <SetProperty Id="QtExecCmdLine"
+                 Value="&quot;[INSTALLFOLDER]Xsecure.App.exe&quot; --quit"
+                 Before="QuitXsecureApp"
+                 Sequence="execute" />
+    <CustomAction Id="QuitXsecureApp"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <!-- Never leave persistent WFP kill-switch filters active on full uninstall -->
+    <CustomAction Id="CleanupKillSwitch.SetProperty"
+                  Property="CleanupKillSwitch"
+                  Value="&quot;[INSTALLFOLDER]xsecure-service.exe&quot; --cleanup-killswitch"
+                  Execute="immediate" />
+    <CustomAction Id="CleanupKillSwitch"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="QuitXsecureApp"
+              Before="InstallValidate"
+              Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom Action="CleanupKillSwitch.SetProperty"
+              After="StopServices"
+              Condition="(NOT UPGRADINGPRODUCTCODE) AND (REMOVE=&quot;ALL&quot;)" />
+      <Custom Action="CleanupKillSwitch"
+              Before="RemoveFiles"
+              Condition="(NOT UPGRADINGPRODUCTCODE) AND (REMOVE=&quot;ALL&quot;)" />
+    </InstallExecuteSequence>
+
+    <Feature Id="MainFeature" Title="xsecure" Level="1">
+      <ComponentRef Id="XsecureServiceComp" />
+      <ComponentRef Id="XsecureCliComp" />
+      <ComponentRef Id="XsecureNativeHostComp" />
+      <ComponentRef Id="XsecureAppMainComp" />
+      <ComponentRef Id="NoticeComp" />
+      <ComponentGroupRef Id="UiRuntimeGroup" />
+      <ComponentGroupRef Id="EnginesGroup" />
+      <ComponentGroupRef Id="LicensesGroup" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <Component Id="XsecureServiceComp" Directory="INSTALLFOLDER" Guid="C1A9D3F0-2E4B-4D7A-8C12-9A0B1C2D3E4F">
+      <File Id="XsecureServiceExe" Source="$(var.StageDir)\xsecure-service.exe" KeyPath="yes" />
+      <ServiceInstall Id="XsecureServiceInstall"
+                      Name="xsecure"
+                      DisplayName="xsecure VPN Service"
+                      Description="Privileged proxy/VPN service for xsecure"
+                      Type="ownProcess"
+                      Start="auto"
+                      DelayedAutoStart="yes"
+                      Account="LocalSystem"
+                      ErrorControl="normal"
+                      Vital="yes">
+        <util:ServiceConfig FirstFailureActionType="restart"
+                            SecondFailureActionType="restart"
+                            ThirdFailureActionType="restart"
+                            RestartServiceDelayInSeconds="5"
+                            ResetPeriodInDays="1" />
+      </ServiceInstall>
+      <ServiceControl Id="XsecureServiceControl"
+                      Name="xsecure"
+                      Start="install"
+                      Stop="both"
+                      Remove="uninstall"
+                      Wait="yes" />
+    </Component>
+
+    <Component Id="XsecureCliComp" Directory="INSTALLFOLDER" Guid="D2B0E4A1-3F5C-4E8B-9D23-0B1C2D3E4F5A">
+      <File Id="XsecureCliExe" Source="$(var.StageDir)\xsecure.exe" KeyPath="yes" />
+      <Environment Id="XsecurePathEnv"
+                   Name="PATH"
+                   Value="[INSTALLFOLDER]"
+                   Permanent="no"
+                   Part="last"
+                   Action="set"
+                   System="yes" />
+    </Component>
+
+    <Component Id="XsecureNativeHostComp" Directory="INSTALLFOLDER" Guid="E3C1F5B2-4A6D-4F9C-AE34-1C2D3E4F5A6B">
+      <File Id="XsecureNativeHostExe" Source="$(var.StageDir)\xsecure-native-host.exe" KeyPath="yes" />
+      <File Id="NativeManifestChromium" Source="$(var.StageDir)\com.xsecure.native.chromium.json" />
+      <File Id="NativeManifestFirefox" Source="$(var.StageDir)\com.xsecure.native.firefox.json" />
+
+      <RegistryValue Root="HKLM"
+                     Key="SOFTWARE\Google\Chrome\NativeMessagingHosts\com.xsecure.native"
+                     Type="string"
+                     Value="[INSTALLFOLDER]com.xsecure.native.chromium.json" />
+      <RegistryValue Root="HKLM"
+                     Key="SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.xsecure.native"
+                     Type="string"
+                     Value="[INSTALLFOLDER]com.xsecure.native.chromium.json" />
+      <RegistryValue Root="HKLM"
+                     Key="SOFTWARE\Mozilla\NativeMessagingHosts\com.xsecure.native"
+                     Type="string"
+                     Value="[INSTALLFOLDER]com.xsecure.native.firefox.json" />
+    </Component>
+
+    <Component Id="XsecureAppMainComp" Directory="INSTALLFOLDER" Guid="F4D2A6C3-5B7E-40AD-BF45-2D3E4F5A6B7C">
+      <File Id="XsecureAppExe" Source="$(var.StageDir)\Xsecure.App.exe" KeyPath="yes" />
+      <Shortcut Id="StartMenuShortcut"
+                Directory="AppMenuFolder"
+                Name="xsecure"
+                Description="xsecure proxy and VPN client"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="XsecureIcon.ico"
+                Advertise="no"
+                Target="[INSTALLFOLDER]Xsecure.App.exe" />
+      <Shortcut Id="DesktopShortcut"
+                Directory="DesktopFolder"
+                Name="xsecure"
+                Description="xsecure proxy and VPN client"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="XsecureIcon.ico"
+                Advertise="no"
+                Target="[INSTALLFOLDER]Xsecure.App.exe" />
+      <RemoveFolder Id="RemoveAppMenuFolder" Directory="AppMenuFolder" On="uninstall" />
+    </Component>
+
+    <Component Id="NoticeComp" Directory="INSTALLFOLDER" Guid="A5E3B7D4-6C8F-41BE-8056-3E4F5A6B7C8D">
+      <File Id="NoticeFile" Source="$(var.StageDir)\NOTICE" KeyPath="yes" />
+    </Component>
+
+    <ComponentGroup Id="UiRuntimeGroup" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\ui-runtime\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="EnginesGroup" Directory="EnginesFolder">
+      <Files Include="$(var.StageDir)\engines\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="LicensesGroup" Directory="LicensesFolder">
+      <Files Include="$(var.StageDir)\licenses\**" />
+    </ComponentGroup>
+  </Fragment>
+</Wix>

@@ -733,6 +733,8 @@ impl Supervisor {
         let child = Arc::new(Mutex::new(child));
         let cell = Arc::new(StateCell { state: Mutex::new(EngineState::Starting), cv: Condvar::new() });
         let stopped = Arc::new(AtomicBool::new(false));
+        let secs = if start_opts.mode == ConnectMode::Tun { 20 } else { 10 };
+        let start_timeout = Duration::from_secs(secs);
         let w = Watcher {
             child: child.clone(),
             sidecar: sidecar.clone(),
@@ -746,6 +748,8 @@ impl Supervisor {
             port: clash_port,
             secret: secret.clone(),
             stopped: stopped.clone(),
+            start_timeout,
+            tun_name: matches!(start_opts.mode, ConnectMode::Tun).then(|| tun_name.to_string()),
         };
         std::thread::spawn(move || w.run());
 
@@ -767,8 +771,7 @@ impl Supervisor {
             _exe_lock: exe_lock,
             _job: job,
         };
-        let secs = if start_opts.mode == ConnectMode::Tun { 20 } else { 10 };
-        let deadline = Instant::now() + Duration::from_secs(secs);
+        let deadline = Instant::now() + start_timeout;
         let mut adapter_seen = start_opts.mode != ConnectMode::Tun;
         loop {
             if start_opts.cancel.load(Ordering::SeqCst) {
@@ -972,6 +975,8 @@ struct Watcher {
     port: u16,
     secret: String,
     stopped: Arc<AtomicBool>,
+    start_timeout: Duration,
+    tun_name: Option<String>,
 }
 
 impl Watcher {
@@ -1054,6 +1059,15 @@ impl Watcher {
                 return;
             }
             drop(g);
+            if let Some(ref name) = self.tun_name {
+                let wait_until = Instant::now() + Duration::from_secs(5);
+                while !self.stopped() && Instant::now() < wait_until && netif::luid_by_alias(name).is_some() {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                if self.stopped() {
+                    return;
+                }
+            }
             let respawn = spawn_unless_stopped(&self.stopped, &self.child, || {
                 let c = spawn_engine(&self.exe, &self.run_dir, &self.job, &self.lines)?;
                 self.pid.store(c.id(), Ordering::SeqCst);
@@ -1067,7 +1081,7 @@ impl Watcher {
                     return;
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + self.start_timeout;
             while !self.stopped() && Instant::now() < deadline && !health_ok(self.port, &self.secret) {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -1080,7 +1094,8 @@ impl Watcher {
                 healthy_since = Instant::now();
             } else {
                 self.set(EngineState::Failed(format!(
-                    "sing-box restart did not become healthy in 10s:\n{}",
+                    "sing-box restart did not become healthy in {}s:\n{}",
+                    self.start_timeout.as_secs(),
                     engine_output(&self.lines, &self.run_dir)
                 )));
                 let _ = lock_or_recover(&self.child).kill();

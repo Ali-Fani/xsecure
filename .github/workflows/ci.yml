@@ -32,6 +32,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check component versions
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bump-version.ps1 -Check
+
       - name: Install Rust (stable, clippy, rustfmt)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (no version tags)
         with:

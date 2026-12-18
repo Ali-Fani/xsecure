@@ -256,6 +256,29 @@ function ipInCidr(host, cidr) {
   return false;
 }
 
+function isPrivateIp(host) {
+  const v4 = parseIpv4(host);
+  if (v4 !== null) {
+    const a = (v4 >>> 24) & 0xff;
+    const b = (v4 >>> 16) & 0xff;
+    return (
+      a === 10 ||
+      a === 127 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254)
+    );
+  }
+  const v6 = parseIpv6(host);
+  if (v6 !== null) {
+    if (v6 === 1n) return true; // ::1
+    const top16 = Number((v6 >> 112n) & 0xffffn);
+    if ((top16 & 0xfe00) === 0xfc00) return true; // fc00::/7
+    if ((top16 & 0xffc0) === 0xfe80) return true; // fe80::/10
+  }
+  return false;
+}
+
 /**
  * Return true if the normalized host is an IPv4 or IPv6 literal.
  * @param {string} host
@@ -617,7 +640,9 @@ export function matchHostLocally(activeProfile, host) {
     return { outbound: "unknown", rule: `regex:${firstRegex}` };
   }
 
-  const geoip = Array.isArray(activeProfile.split?.geoip) ? activeProfile.split.geoip : [];
+  const geoip = (Array.isArray(activeProfile.split?.geoip) ? activeProfile.split.geoip : []).filter(
+    (g) => g !== "private"
+  );
   const geosite = Array.isArray(activeProfile.split?.geosite) ? activeProfile.split.geosite : [];
   if (geoip.length > 0 || geosite.length > 0) {
     const parts = [
@@ -625,6 +650,10 @@ export function matchHostLocally(activeProfile, host) {
       ...geosite.map((g) => `geosite:${g}`),
     ];
     return { outbound: "unknown", rule: parts.join(",") };
+  }
+
+  if (isIpLiteral(norm) && isPrivateIp(norm)) {
+    return { outbound: "direct", rule: "private" };
   }
 
   return { outbound: defaultOut, rule: null };

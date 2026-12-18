@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    IP_ADAPTER_ADDRESSES_LH,
+    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
@@ -31,6 +31,15 @@ pub fn luid_by_alias(name: &str) -> Option<u64> {
     let mut l = NET_LUID_LH { Value: 0 };
     // SAFETY: alias is NUL-terminated; l is a valid out-pointer.
     (unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut l) } == 0).then_some(unsafe { l.Value })
+}
+
+/// Converts a `NET_LUID` value to its Windows `NET_IFINDEX`.
+pub fn if_index_from_luid(luid: u64) -> Option<u32> {
+    let l = NET_LUID_LH { Value: luid };
+    let mut idx: u32 = 0;
+    // SAFETY: l is a valid value-type LUID; idx receives the interface index.
+    let rc = unsafe { ConvertInterfaceLuidToIndex(&l, &mut idx) };
+    (rc == 0 && idx > 0).then_some(idx)
 }
 
 fn pwstr(p: *const u16) -> String {

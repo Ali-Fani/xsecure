@@ -206,8 +206,9 @@ function renderStatus() {
   }
 
   const isBusy = st === "running" || st === "starting" || st === "reconnecting";
+  const ksBlocking = st === "failed" && Boolean(snapshot?.status?.kill_switch_blocking);
   ui.connectBtn.disabled = !pipeConnected;
-  if (st === "running") {
+  if (st === "running" || ksBlocking) {
     ui.connectBtn.textContent = t(lang, "disconnect");
   } else if (st === "starting" || st === "reconnecting") {
     ui.connectBtn.textContent = t(lang, "cancel");
@@ -853,7 +854,8 @@ ui.langBtn.addEventListener("click", async () => {
 
 ui.connectBtn.addEventListener("click", async () => {
   const st = snapshot?.status?.state || "stopped";
-  if (st === "running" || st === "starting" || st === "reconnecting") {
+  const ksBlocking = st === "failed" && Boolean(snapshot?.status?.kill_switch_blocking);
+  if (st === "running" || st === "starting" || st === "reconnecting" || ksBlocking) {
     const res = await sendBg({ type: "callNative", method: "disconnect", params: {} });
     if (res.snapshot) snapshot = res.snapshot;
   } else {

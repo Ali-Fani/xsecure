@@ -19,6 +19,8 @@ public sealed partial class MainWindow : Window
     public static event Action<bool>? WindowVisibilityToggled;
 
     private readonly TrayIcon _tray;
+    private readonly EventWaitHandle? _quitEvent;
+    private readonly RegisteredWaitHandle? _quitWaitHandle;
     private bool _exiting;
 
     public MainWindow()
@@ -65,9 +67,26 @@ public sealed partial class MainWindow : Window
             client.TrafficChanged -= OnTraffic;
             client.ConnectionChanged -= OnConnection;
             Strings.LanguageChanged -= ApplyLanguage;
+            _quitWaitHandle?.Unregister(null);
+            _quitEvent?.Dispose();
             SystemProxy.Restore();
             _tray.Dispose();
         };
+
+        try
+        {
+            _quitEvent = new EventWaitHandle(initialState: false, EventResetMode.ManualReset, App.QuitEventName);
+            _quitWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+                _quitEvent,
+                (_, _) => DispatcherQueue.TryEnqueue(QuitApp),
+                state: null,
+                millisecondsTimeOutInterval: Timeout.Infinite,
+                executeOnlyOnce: true);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("could not register UI quit event", ex);
+        }
 
         RootGrid.RequestedTheme = ParseTheme(UiSettings.Current.Theme);
         Theme.Current = RootGrid.RequestedTheme;
@@ -155,17 +174,19 @@ public sealed partial class MainWindow : Window
         try
         {
             var status = await client.StatusAsync();
-            if (status.IsActive || status.State is "starting" or "reconnecting")
+            if (status.IsActive || status.State is "starting" or "reconnecting" || (status.State == "failed" && status.KillSwitchBlocking))
             {
                 await client.CallAsync("disconnect");
                 return;
             }
 
             var settings = await client.CallAsync<Settings>("settings.get");
+            var profiles = await client.CallAsync<List<ProfileSummary>>("profiles.list");
             var profileId = settings.LastProfileId;
-            if (string.IsNullOrEmpty(profileId))
+            var validLast = !string.IsNullOrEmpty(profileId)
+                && ((profileId == "__auto__" && profiles.Count > 1) || profiles.Any(p => p.Id == profileId));
+            if (!validLast)
             {
-                var profiles = await client.CallAsync<List<ProfileSummary>>("profiles.list");
                 profileId = profiles.Count > 1 ? "__auto__" : profiles.FirstOrDefault()?.Id;
             }
             if (string.IsNullOrEmpty(profileId))
@@ -212,6 +233,14 @@ public sealed partial class MainWindow : Window
         {
             Log.Error("tray server switch failed", ex);
             ShowTrayError("tray_error_server");
+        }
+    }
+
+    private async void OnBugReportClick(object sender, RoutedEventArgs e)
+    {
+        if (RootGrid.XamlRoot is not null)
+        {
+            await BugReportDialog.ShowAsync(RootGrid.XamlRoot);
         }
     }
 
@@ -276,17 +305,19 @@ public sealed partial class MainWindow : Window
         try
         {
             var status = await client.StatusAsync();
-            if (status.IsActive || status.State is "starting" or "reconnecting")
+            if (status.IsActive || status.State is "starting" or "reconnecting" || (status.State == "failed" && status.KillSwitchBlocking))
             {
                 await client.CallAsync("disconnect");
             }
             else
             {
                 var settings = await client.CallAsync<Settings>("settings.get");
+                var profiles = await client.CallAsync<List<ProfileSummary>>("profiles.list");
                 var profileId = settings.LastProfileId;
-                if (string.IsNullOrEmpty(profileId))
+                var validLast = !string.IsNullOrEmpty(profileId)
+                    && ((profileId == "__auto__" && profiles.Count > 1) || profiles.Any(p => p.Id == profileId));
+                if (!validLast)
                 {
-                    var profiles = await client.CallAsync<List<ProfileSummary>>("profiles.list");
                     profileId = profiles.Count > 1 ? "__auto__" : profiles.FirstOrDefault()?.Id;
                 }
                 if (string.IsNullOrEmpty(profileId))
@@ -333,6 +364,8 @@ public sealed partial class MainWindow : Window
         AutomationProperties.SetName(NavSettings, Strings.T("nav_settings"));
 
         SidebarSubtitle.Text = Strings.T("nav_brand_subtitle");
+        ToolTipService.SetToolTip(BugReportButton, Strings.T("bug_btn_tooltip"));
+        AutomationProperties.SetName(BugReportButton, Strings.T("bug_btn_tooltip"));
         ToolTipService.SetToolTip(ThemeToggleButton, Strings.T("theme_toggle"));
         AutomationProperties.SetName(ThemeToggleButton, Strings.T("theme_toggle"));
 
@@ -416,8 +449,16 @@ public sealed partial class MainWindow : Window
         else if (isFailed)
         {
             TopStatusPillText.Text = Strings.T("state_failed");
-            TopQuickConnectText.Text = Strings.T("btn_connect");
-            TopQuickConnectIcon.Glyph = "\uE768"; // Play
+            if (status.KillSwitchBlocking)
+            {
+                TopQuickConnectText.Text = Strings.T("btn_unblock");
+                TopQuickConnectIcon.Glyph = "\uE71A"; // Stop
+            }
+            else
+            {
+                TopQuickConnectText.Text = Strings.T("btn_connect");
+                TopQuickConnectIcon.Glyph = "\uE768"; // Play
+            }
         }
         else
         {

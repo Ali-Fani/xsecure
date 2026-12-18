@@ -1,0 +1,12 @@
+xsecure
+Copyright (c) 2026 xsecure contributors
+
+Component Licensing Summary (see docs/adr/0008-license-gpl-2.md):
+- Rust core, service, CLI, and native-messaging host (`crates/`): GNU General Public License v2.0 or later (GPL-2.0-or-later). See LICENSE / licenses/xsecure-GPL-2.0.txt.
+  (Any files ported from Windscribe Desktop-App carry GPL-2.0-only headers with upstream origin and commit details.)
+- WinUI 3 desktop UI (`ui/windows/`), browser extension (`extensions/browser/`), and WiX installer (`installer/`): MIT License. See ui/windows/LICENSE / licenses/xsecure-UI-MIT.txt.
+- AmneziaWG SOCKS5 helper (`helpers/xsecure-awg/`): GNU General Public License v3.0 or later (GPL-3.0-or-later). See helpers/xsecure-awg/LICENSE / licenses/xsecure-awg-GPL-3.0.txt.
+
+Third-Party Engines & Runtime Terms:
+- Bundled third-party engine executables (`engines/`) run as separate unmodified processes and carry their own licenses and source offers in `licenses/THIRD-PARTY-NOTICES.md`.
+- The Windows App SDK runtime redistributed with `Xsecure.App.exe` is governed by the Microsoft Software License Terms — Windows App SDK, summarized in `licenses/THIRD-PARTY-NOTICES.md` and `licenses/EULA.rtf`.

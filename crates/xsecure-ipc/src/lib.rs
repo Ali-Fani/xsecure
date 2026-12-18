@@ -238,6 +238,9 @@ pub struct Status {
     pub tcp_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// True when the service failed while the WFP kill switch remains active and blocking traffic.
+    #[serde(default)]
+    pub kill_switch_blocking: bool,
 }
 
 /// Subscription as shown to clients. The URL is a credential: only its host is ever returned.

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+
+  <Bundle Name="xsecure"
+          Version="$(var.ProductVersion)"
+          Manufacturer="xsecure"
+          UpgradeCode="B9E38E4F-5C2D-4F0B-8E7C-2D3F4A5B6C7D"
+          IconSourceFile="$(var.IconPath)">
+
+    <Variable Name="LaunchTarget"
+              Value="[ProgramFiles64Folder]xsecure\Xsecure.App.exe"
+              Type="formatted" />
+
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication
+        Theme="rtfLicense"
+        LicenseFile="$(var.LicenseRtf)"
+        LaunchTarget="[LaunchTarget]"
+        SuppressOptionsUI="yes" />
+    </BootstrapperApplication>
+
+    <Chain>
+      <MsiPackage Id="XsecureMsi"
+                  SourceFile="$(var.MsiPath)"
+                  Compressed="yes"
+                  Vital="yes"
+                  Visible="no" />
+    </Chain>
+  </Bundle>
+</Wix>

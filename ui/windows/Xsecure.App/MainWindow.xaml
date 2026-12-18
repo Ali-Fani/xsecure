@@ -157,6 +157,15 @@
               </StackPanel>
             </Border>
 
+            <!-- Report a bug -->
+            <Button x:Name="BugReportButton"
+                    ToolTipService.ToolTip="Report a bug"
+                    AutomationProperties.Name="Report a bug"
+                    Padding="8" CornerRadius="6"
+                    Click="OnBugReportClick">
+              <FontIcon Glyph="&#xEBE8;" FontSize="13" />
+            </Button>
+
             <!-- Light/Dark Theme Quick Toggle -->
             <Button x:Name="ThemeToggleButton"
                     ToolTipService.ToolTip="Toggle theme"

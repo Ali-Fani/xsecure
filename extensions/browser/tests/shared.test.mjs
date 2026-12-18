@@ -430,6 +430,26 @@ test("matchHostLocally mirrors Rust split_tunnel::match_host including IPs, Rege
   assert.equal(matchHostLocally(includeProfile, "example.com").outbound, "direct");
   assert.equal(matchHostLocally(null, "example.com").outbound, "proxy");
 
+  // Built-in Bypass LAN preset uses geoip: ["private"], which must not force "unknown" for domains.
+  const bypassLanPreset = {
+    id: "bypass-lan",
+    split: {
+      mode: "Exclude",
+      ips: ["10.0.0.0/8", "192.168.0.0/16"],
+      domains: [{ Suffix: "local" }],
+      geoip: ["private"],
+      geosite: [],
+    },
+  };
+  assert.deepEqual(matchHostLocally(bypassLanPreset, "example.com"), {
+    outbound: "proxy",
+    rule: null,
+  });
+  assert.deepEqual(matchHostLocally(bypassLanPreset, "172.16.0.5"), {
+    outbound: "direct",
+    rule: "private",
+  });
+
   assert.equal(isBenignWebRequestError("net::ERR_BLOCKED_BY_CLIENT", "https://ads.example.com"), true);
   assert.equal(isBenignWebRequestError("net::ERR_CONNECTION_RESET", "chrome://settings"), true);
   assert.equal(isBenignWebRequestError("net::ERR_CONNECTION_RESET", "http://127.0.0.1:8080"), true);

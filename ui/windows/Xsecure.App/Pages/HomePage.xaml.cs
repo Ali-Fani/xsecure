@@ -24,6 +24,7 @@ public sealed partial class HomePage : Page
     private bool _refreshing;
     private bool _windowVisible = true;
     private bool _initialized;
+    private bool _syncingServer;
     private string? _lastProfileId;
     private int _pollBusy;
 
@@ -125,6 +126,9 @@ public sealed partial class HomePage : Page
         RoutingSectionTitle.Text = Strings.T("home_section_routing");
         ConnectionsHeader.Text = Strings.T("home_connections");
         NoConnectionsText.Text = Strings.T("home_no_connections");
+        KillSwitchBar.Title = Strings.T("ks_blocking_title");
+        KillSwitchBar.Message = Strings.T("ks_blocking_message");
+        UnblockTrafficButton.Content = Strings.T("btn_unblock");
 
         _ = UpdateServiceBannerAsync();
         if (_client.LastStatus is { } st) Apply(st);
@@ -247,7 +251,7 @@ public sealed partial class HomePage : Page
 
     private void OnServerChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_ready) return;
+        if (!_ready || _syncingServer) return;
         UpdateProfileBadges(_client.LastStatus);
     }
 
@@ -455,6 +459,27 @@ public sealed partial class HomePage : Page
             WarningBar.IsOpen = false;
         }
 
+        KillSwitchBar.IsOpen = status.State == "failed" && status.KillSwitchBlocking;
+
+        if (!string.IsNullOrEmpty(status.ActiveProfileId)
+            && ServerBox.ItemsSource is IEnumerable<ProfileSummary> items
+            && (ServerBox.SelectedItem as ProfileSummary)?.Id != status.ActiveProfileId)
+        {
+            var match = items.FirstOrDefault(p => p.Id == status.ActiveProfileId);
+            if (match is not null)
+            {
+                _syncingServer = true;
+                try
+                {
+                    ServerBox.SelectedItem = match;
+                }
+                finally
+                {
+                    _syncingServer = false;
+                }
+            }
+        }
+
         if (status.State == "running" && status.Mode == "system_proxy" && status.ProxyPort is > 0)
         {
             ProxyChipText.Text = $"127.0.0.1:{status.ProxyPort}";
@@ -474,6 +499,11 @@ public sealed partial class HomePage : Page
         {
             ConnectButton.Content = Strings.T("btn_cancel");
             ConnectButton.IsEnabled = _client.IsConnected && !_cancelling;
+        }
+        else if (status.State == "failed" && status.KillSwitchBlocking)
+        {
+            ConnectButton.Content = Strings.T("btn_unblock");
+            ConnectButton.IsEnabled = _client.IsConnected && !_connecting && !_cancelling;
         }
         else
         {
@@ -549,7 +579,7 @@ public sealed partial class HomePage : Page
             var current = await _client.StatusAsync();
             Apply(current);
 
-            if (current.IsActive)
+            if (current.IsActive || (current.State == "failed" && current.KillSwitchBlocking))
             {
                 Log.Info("user asked to disconnect");
                 await _client.CallAsync("disconnect");
@@ -584,6 +614,27 @@ public sealed partial class HomePage : Page
             _connecting = false;
             if (_client.LastStatus is { } st) Apply(st);
             else ConnectButton.IsEnabled = _client.IsConnected;
+        }
+    }
+
+    private async void OnUnblockTrafficClick(object sender, RoutedEventArgs e)
+    {
+        if (!_client.IsConnected || _cancelling) return;
+        UnblockTrafficButton.IsEnabled = false;
+        try
+        {
+            Log.Info("user asked to unblock traffic after failed kill-switch state");
+            await _client.CallAsync("disconnect");
+            Apply(await _client.StatusAsync());
+        }
+        catch (Exception ex)
+        {
+            Log.Error("unblock disconnect failed", ex);
+            Error(ex.Message);
+        }
+        finally
+        {
+            UnblockTrafficButton.IsEnabled = _client.IsConnected;
         }
     }
 

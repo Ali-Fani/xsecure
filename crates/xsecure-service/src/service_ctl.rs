@@ -446,7 +446,10 @@ fn copy_engines(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !ext.eq_ignore_ascii_case("exe") && !ext.eq_ignore_ascii_case("sha256") {
+        if !ext.eq_ignore_ascii_case("exe")
+            && !ext.eq_ignore_ascii_case("sha256")
+            && !ext.eq_ignore_ascii_case("dll")
+        {
             continue;
         }
         let dest = dest_dir.join(entry.file_name());
@@ -611,6 +614,12 @@ fn uninstall(opts: UninstallOpts) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if let Err(e) = native_host_reg::unregister_hklm() {
         eprintln!("warning: failed to unregister native messaging host from HKLM: {e}");
+    }
+
+    // Never leave persistent WFP kill-switch filters active after uninstalling the service.
+    match crate::killswitch::KillSwitch::cleanup_stale() {
+        Ok(()) => println!("cleaned up kill switch filters"),
+        Err(e) => eprintln!("warning: kill switch cleanup during uninstall failed: {e}"),
     }
 
     let target_dir = match opts.install_dir {

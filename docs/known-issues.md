@@ -204,7 +204,11 @@ Resolved. Matcher edits and same-mode/same-geo routing profile switches now rewr
 
 ## Reporting a hang or a crash
 
-Attach:
+In the WinUI app, click the bug icon in the top bar (or **Report a bug** on **Logs** / **Settings**) to preview scrubbed diagnostics and submit a bug report directly to Sentry (or copy the scrubbed report to the clipboard for GitHub Issues if Sentry DSN is not embedded).
+
+Automatic crash/error reporting to Sentry is **opt-in** under **Settings → Automatic error reporting (Sentry)**. All share links, credentials, UUIDs, user paths, and non-loopback IPv4 addresses are scrubbed before sending. For local/release builds, Sentry DSN is configured via `-p:SentryDsn=...` (or the `SENTRY_DSN` GitHub Actions secret) or overridden at runtime with `XSECURE_SENTRY_DSN`.
+
+Or attach manually:
 
 1. The UI log for the day, and the service log for the same window (both are plain text).
 2. What was clicked just before it froze, and whether the process died or only stopped repainting.

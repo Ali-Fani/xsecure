@@ -54,6 +54,7 @@ const ALLOWED_STATE_FIELDS: &[&str] = &[
     "proxy_port",
     "active_profile_id",
     "warning",
+    "kill_switch_blocking",
 ];
 
 /// Read one native-messaging frame (4-byte little-endian length + UTF-8 JSON bytes).
@@ -227,6 +228,7 @@ pub fn forward_event_filter(
             *last_traffic = Some(now);
             Some(ev.clone())
         }
+        "routing" => Some(ev.clone()),
         _ => None,
     }
 }

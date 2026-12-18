@@ -52,6 +52,7 @@ public sealed class Status
     public string? Warning { get; set; }
     public bool TcpOnly { get; set; }
     public string? Engine { get; set; }
+    public bool KillSwitchBlocking { get; set; }
 
     [JsonIgnore]
     public bool IsActive => State is "running" or "starting" or "reconnecting";

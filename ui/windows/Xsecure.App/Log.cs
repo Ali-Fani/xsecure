@@ -62,18 +62,27 @@ public static class Log
         }
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            Error($"AppDomain unhandled exception (terminating: {e.IsTerminating})", e.ExceptionObject as Exception);
+        {
+            var ex = e.ExceptionObject as Exception;
+            Error($"AppDomain unhandled exception (terminating: {e.IsTerminating})", ex);
+            if (ex is not null) SentryReporter.CaptureException(ex, "AppDomain.UnhandledException", fatal: e.IsTerminating);
+        };
 
         TaskScheduler.UnobservedTaskException += (_, e) =>
         {
             Error("Unobserved task exception", e.Exception);
+            SentryReporter.CaptureException(e.Exception, "TaskScheduler.UnobservedTaskException", fatal: false);
             e.SetObserved();
         };
 
         if (Application.Current is { } app)
         {
             // Log and let it crash: swallowing it here would only hide the bug.
-            app.UnhandledException += (_, e) => Error("WinUI unhandled exception", e.Exception);
+            app.UnhandledException += (_, e) =>
+            {
+                Error("WinUI unhandled exception", e.Exception);
+                SentryReporter.CaptureException(e.Exception, "Application.UnhandledException", fatal: true);
+            };
         }
 
         Info($"--- xsecure app started, {Environment.OSVersion} ---");

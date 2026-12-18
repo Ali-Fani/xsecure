@@ -2,11 +2,15 @@
 param(
     [switch]$Show,
     [switch]$Check,
-    [ValidateSet('service', 'ui', 'extension', 'all')]
+    [string]$Tag = '',
+    [ValidateSet('release', 'service', 'ui', 'extension', 'all')]
     [string]$Component,
     [string]$Version,
     [ValidateSet('patch', 'minor', 'major')]
-    [string]$Bump
+    [string]$Bump,
+    [ValidateSet('', 'alpha', 'beta', 'rc')]
+    [string]$PreRelease = '',
+    [switch]$Promote
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,12 +48,25 @@ function Read-VersionsToml {
             $versions[$section] = $Matches[1]
         }
     }
-    foreach ($key in @('service', 'ui', 'extension')) {
+    foreach ($key in @('release', 'service', 'ui', 'extension')) {
         if (-not $versions.ContainsKey($key)) {
             throw "Missing [$key] version in $VersionsFile"
         }
     }
     return $versions
+}
+
+function Test-ReleaseSemVer([string]$Ver) {
+    if ($Ver -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') {
+        return "Invalid release version '$Ver'. Expected semantic version X.Y.Z or X.Y.Z-prerelease."
+    }
+    $maj = [int]$Matches[1]
+    $min = [int]$Matches[2]
+    $pat = [int]$Matches[3]
+    if ($maj -gt 255 -or $min -gt 255 -or $pat -gt 65535) {
+        return "Release version '$Ver' exceeds Windows Installer MSI bounds (Major<=255, Minor<=255, Patch<=65535)."
+    }
+    return $null
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -58,6 +75,7 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
 
 if ($Show) {
     $v = Read-VersionsToml
+    Write-Output ("release   {0}" -f $v['release'])
     Write-Output ("service   {0}" -f $v['service'])
     Write-Output ("ui        {0}" -f $v['ui'])
     Write-Output ("extension {0}" -f $v['extension'])
@@ -67,6 +85,17 @@ if ($Show) {
 if ($Check) {
     $v = Read-VersionsToml
     $mismatches = @()
+
+    $releaseErr = Test-ReleaseSemVer $v['release']
+    if ($releaseErr) {
+        $mismatches += "versions.toml [release]: $releaseErr"
+    }
+    if ($Tag.Trim() -ne '') {
+        $normTag = $Tag.Trim() -replace '^v', ''
+        if ($normTag -ne $v['release']) {
+            $mismatches += "Tag '$Tag' does not match [release] version '$($v['release'])' in versions.toml"
+        }
+    }
 
     $expectedService = $v['service']
     foreach ($rel in $ServiceCargoFiles) {
@@ -86,19 +115,19 @@ if ($Check) {
     $expectedUi4 = "$expectedUi.0"
     $csprojFull = Join-Path $RepoRoot $UiCsproj
     $csprojText = [System.IO.File]::ReadAllText($csprojFull, $Utf8NoBom)
-    foreach ($tag in @(
+    foreach ($tagSpec in @(
         @{ Name = 'Version'; Expected = $expectedUi },
         @{ Name = 'InformationalVersion'; Expected = $expectedUi },
         @{ Name = 'AssemblyVersion'; Expected = $expectedUi4 },
         @{ Name = 'FileVersion'; Expected = $expectedUi4 }
     )) {
-        if ($csprojText -match "<$($tag.Name)>([^<]+)</$($tag.Name)>") {
+        if ($csprojText -match "<$($tagSpec.Name)>([^<]+)</$($tagSpec.Name)>") {
             $actual = $Matches[1].Trim()
-            if ($actual -ne $tag.Expected) {
-                $mismatches += "${UiCsproj} <$($tag.Name)>: expected '$($tag.Expected)', found '$actual'"
+            if ($actual -ne $tagSpec.Expected) {
+                $mismatches += "${UiCsproj} <$($tagSpec.Name)>: expected '$($tagSpec.Expected)', found '$actual'"
             }
         } else {
-            $mismatches += "${UiCsproj}: missing <$($tag.Name)> tag"
+            $mismatches += "${UiCsproj}: missing <$($tagSpec.Name)> tag"
         }
     }
 
@@ -121,23 +150,41 @@ if ($Check) {
     exit 0
 }
 
-if (-not $Component -or (-not $Version -and -not $Bump)) {
-    Write-Error "Specify -Show, -Check, or -Component <service|ui|extension|all> with -Version <X.Y.Z> or -Bump <patch|minor|major>."
+if (-not $Component -or (-not $Version -and -not $Bump -and -not $PreRelease -and -not $Promote)) {
+    Write-Error "Specify -Show, -Check [-Tag vX.Y.Z], or -Component <release|service|ui|extension|all> with -Version, -Bump <patch|minor|major>, -PreRelease <alpha|beta|rc>, or -Promote."
     exit 1
 }
 
-if ($Version -and $Bump) {
-    Write-Error "Pass either -Version or -Bump, not both."
+if (($PreRelease -or $Promote) -and $Component -ne 'release') {
+    Write-Error "-PreRelease and -Promote are only supported for -Component release."
     exit 1
 }
 
-if ($Version -and $Version -notmatch '^\d+\.\d+\.\d+$') {
-    Write-Error "Invalid version '$Version'. Expected semantic version X.Y.Z (e.g. 0.2.0)."
+if ($Promote -and ($Version -or $Bump -or $PreRelease)) {
+    Write-Error "-Promote cannot be combined with -Version, -Bump, or -PreRelease."
     exit 1
+}
+
+if ($Version -and ($Bump -or $PreRelease)) {
+    Write-Error "-Version cannot be combined with -Bump or -PreRelease."
+    exit 1
+}
+
+if ($Version) {
+    if ($Component -eq 'release') {
+        $releaseErr = Test-ReleaseSemVer $Version
+        if ($releaseErr) {
+            Write-Error $releaseErr
+            exit 1
+        }
+    } elseif ($Version -notmatch '^\d+\.\d+\.\d+$') {
+        Write-Error "Invalid version '$Version'. Expected semantic version X.Y.Z (e.g. 0.2.0)."
+        exit 1
+    }
 }
 
 function Step-SemVer([string]$Current, [string]$Part) {
-    if ($Current -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+    if ($Current -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$') {
         throw "Cannot bump non-semver '$Current'"
     }
     $maj = [int]$Matches[1]
@@ -150,11 +197,57 @@ function Step-SemVer([string]$Current, [string]$Part) {
     }
 }
 
+function Step-PreRelease([string]$Current, [string]$Channel, [string]$BumpPart) {
+    if ($Current -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+)(?:\.(\d+))?(?:.*))?$') {
+        throw "Cannot step pre-release from non-semver '$Current'"
+    }
+    $maj = [int]$Matches[1]
+    $min = [int]$Matches[2]
+    $pat = [int]$Matches[3]
+    $curChannel = $Matches[4]
+    $curNum = $Matches[5]
+
+    if ($BumpPart) {
+        $base = Step-SemVer $Current $BumpPart
+        return "$base-$Channel.1"
+    }
+    if (-not $curChannel) {
+        $base = Step-SemVer $Current 'patch'
+        return "$base-$Channel.1"
+    }
+    if ($curChannel.Equals($Channel, [System.StringComparison]::OrdinalIgnoreCase) -and $curNum) {
+        return "$maj.$min.$pat-$Channel.$([int]$curNum + 1)"
+    }
+    return "$maj.$min.$pat-$Channel.1"
+}
+
+function Promote-Release([string]$Current) {
+    if ($Current -match '^(\d+\.\d+\.\d+)-[0-9A-Za-z.-]+$') {
+        return $Matches[1]
+    }
+    throw "Release version '$Current' is already stable (no pre-release suffix to promote)."
+}
+
 $targets = if ($Component -eq 'all') { @('service', 'ui', 'extension') } else { @($Component) }
 $currentVersions = Read-VersionsToml
 $nextVersions = @{}
 foreach ($t in $targets) {
-    $nextVersions[$t] = if ($Version) { $Version } else { Step-SemVer $currentVersions[$t] $Bump }
+    $next = if ($Promote) {
+        Promote-Release $currentVersions[$t]
+    } elseif ($PreRelease) {
+        Step-PreRelease $currentVersions[$t] $PreRelease $Bump
+    } elseif ($Version) {
+        $Version
+    } else {
+        Step-SemVer $currentVersions[$t] $Bump
+    }
+    if ($t -eq 'release') {
+        $releaseErr = Test-ReleaseSemVer $next
+        if ($releaseErr) {
+            throw $releaseErr
+        }
+    }
+    $nextVersions[$t] = $next
 }
 
 $versionsText = [System.IO.File]::ReadAllText($VersionsFile, $Utf8NoBom)

@@ -212,9 +212,6 @@ mod win {
     }
 
     fn run_service() -> Result<(), Box<dyn std::error::Error>> {
-        log::init(&log::default_dir(), false);
-        log_info!("xsecure-service {} starting as a Windows service", env!("CARGO_PKG_VERSION"));
-
         let slot: Arc<OnceLock<ServerHandle>> = Arc::new(OnceLock::new());
         let early_stop = Arc::new(AtomicBool::new(false));
         let slot2 = slot.clone();
@@ -244,7 +241,12 @@ mod win {
         };
         set(ServiceState::StartPending, ServiceControlAccept::empty(), 0);
         let started = (|| -> Result<Server, Box<dyn std::error::Error>> {
+            // Harden/open %ProgramData%\xsecure BEFORE initializing the file logger so `logs\`
+            // inherits the protected SYSTEM + Administrators DACL and no open log handle blocks
+            // wiping an untrusted pre-created directory.
             let store = Store::open_default()?;
+            log::init(&store.dir().join("logs"), false);
+            log_info!("xsecure-service {} starting as a Windows service", env!("CARGO_PKG_VERSION"));
             log_info!("state dir: {}", store.dir().display());
             startup_killswitch(&store);
             let engine_dir = exe_engine_dir()?;

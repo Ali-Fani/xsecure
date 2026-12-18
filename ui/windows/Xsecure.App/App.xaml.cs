@@ -12,11 +12,13 @@ public partial class App : Application
 
     // Held for the process lifetime; releasing it would let a second copy start.
     private static Mutex? _singleInstanceMutex;
+    private const string SingleInstanceMutexName = @"Local\xsecure-ui-single-instance";
+    internal const string QuitEventName = @"Local\xsecure-ui-quit";
 
     // Per-session name, so one copy runs per logged-on user. Returns false when another copy owns it.
     private static bool AcquireSingleInstance()
     {
-        _singleInstanceMutex = new Mutex(initiallyOwned: false, name: @"Local\xsecure-ui-single-instance");
+        _singleInstanceMutex = new Mutex(initiallyOwned: false, name: SingleInstanceMutexName);
         try
         {
             return _singleInstanceMutex.WaitOne(0);
@@ -28,16 +30,46 @@ public partial class App : Application
         }
     }
 
+    private static void SignalRunningInstanceToQuit()
+    {
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(QuitEventName, out var quitEvent))
+            {
+                using (quitEvent) quitEvent.Set();
+                using var m = new Mutex(initiallyOwned: false, name: SingleInstanceMutexName);
+                try
+                {
+                    if (m.WaitOne(TimeSpan.FromSeconds(3))) m.ReleaseMutex();
+                }
+                catch (AbandonedMutexException)
+                {
+                    m.ReleaseMutex();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("failed to signal running instance to quit", ex);
+        }
+    }
+
     public App()
     {
         InitializeComponent();
         // Before anything else, so a failure while building the window still reaches the log.
         Log.Initialize();
+        SentryReporter.Initialize();
     }
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         var cmdArgs = Environment.GetCommandLineArgs();
+        if (cmdArgs.Contains("--quit", StringComparer.OrdinalIgnoreCase))
+        {
+            SignalRunningInstanceToQuit();
+            Environment.Exit(0);
+        }
         // Runs before the proxy restore and tray icon, so a second copy cannot undo the first one's proxy.
 #if DEBUG
         // Debug harnesses never take the guard, so they still run next to a live copy.

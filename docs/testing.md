@@ -84,6 +84,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-fetch-engines.p
 
 The elevated tests run only if the runner is elevated (GitHub's Windows runners are). Run the same checks locally before shipping changes to them.
 
+## Release packaging & Sentry
+
+- Local staging & packaging: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1` (pass `-PortableOnly` if WiX v5 is not installed locally, `-IncludePsiphon` to build `psiphon-tunnel-core.exe` from its pinned commit, and `-SyncLocalPins` before building `xsecure-service` if local Go helpers changed).
+- Automated release workflow: [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on `v*` tags or `workflow_dispatch`.
+- Optional GitHub Actions secrets: `SENTRY_DSN` (embedded at build time into `Xsecure.App.exe`; runtime override `XSECURE_SENTRY_DSN`), `WINDOWS_SIGN_PFX_BASE64`, and `WINDOWS_SIGN_PASSWORD`.
+
 ## Before shipping runtime changes
 
 Bump the changed component's patch version (service, ui or extension) and check it:

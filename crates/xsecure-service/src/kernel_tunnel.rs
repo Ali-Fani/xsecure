@@ -7,7 +7,7 @@
 //! lifecycle management for IKEv2 tunnels.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -21,8 +21,19 @@ use xsecure_core::SplitTunnel;
 
 use crate::routes::{RouteSession, apply_split_routes};
 use crate::sidecar::open_verified_exe_with;
-use crate::supervisor::{EnginePins, Job, RunSecretsGuard, new_job, remove_run_secrets, spawn_in_job};
+use crate::supervisor::{EnginePins, Job, RunSecretsGuard, new_job, remove_run_secrets, spawn_in_job, strip_ansi};
 use crate::{log_info, log_warn};
+
+fn pump_ovpn(src: impl Read + Send + 'static) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(src).lines().map_while(Result::ok) {
+            let clean = strip_ansi(&line);
+            if !clean.trim().is_empty() {
+                crate::log::write_source(crate::log::Level::Info, "openvpn", format_args!("{clean}"));
+            }
+        }
+    });
+}
 
 /// Status of an active or stopped kernel tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +149,13 @@ impl OpenVpnSession {
         cmd.arg("--config").arg(&config_path);
         cmd.current_dir(run_dir);
 
-        let child = spawn_in_job(&mut cmd, &job, "openvpn")?;
+        let mut child = spawn_in_job(&mut cmd, &job, "openvpn")?;
+        if let Some(out) = child.stdout.take() {
+            pump_ovpn(out);
+        }
+        if let Some(err) = child.stderr.take() {
+            pump_ovpn(err);
+        }
 
         let mut session = Self {
             child,
@@ -164,7 +181,13 @@ impl OpenVpnSession {
         }
 
         // Wait for connection or exit
-        let status = session.wait_connected(Duration::from_secs(15))?;
+        let status = match session.wait_connected(Duration::from_secs(15)) {
+            Ok(st) => st,
+            Err(e) => {
+                session.stop();
+                return Err(e);
+            }
+        };
         log_info!("OpenVPN tunnel connected: {status:?}");
 
         // If split tunneling is active, apply route surgery
@@ -242,26 +265,34 @@ impl OpenVpnSession {
         Ok(KernelTunnelState::Connecting)
     }
 
-    fn wait_connected(&self, timeout: Duration) -> Result<KernelTunnelState, String> {
+    fn wait_connected(&mut self, timeout: Duration) -> Result<KernelTunnelState, String> {
         let start = Instant::now();
         while start.elapsed() < timeout {
             if self.cancel.load(Ordering::SeqCst) {
                 return Err("connection cancelled".into());
             }
+            if self.has_exited() {
+                return Err("openvpn.exe exited before connecting".into());
+            }
             if let Ok(st) = self.query_state() {
-                if let KernelTunnelState::Connected { .. } = st {
-                    return Ok(st);
+                match st {
+                    KernelTunnelState::Connected { .. } => return Ok(st),
+                    KernelTunnelState::Disconnected => {
+                        return Err("OpenVPN disconnected during handshake".into());
+                    }
+                    KernelTunnelState::Failed(msg) => return Err(msg),
+                    KernelTunnelState::Connecting => {}
                 }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        Ok(KernelTunnelState::Connecting)
+        Err(format!("OpenVPN tunnel did not connect within {}s", timeout.as_secs()))
     }
 
     fn find_tun_if_index(&self) -> Option<u32> {
         crate::netif::luid_by_alias("OpenVPN")
             .or_else(crate::netif::tun_luid)
-            .map(|luid| (luid & 0x00FFFFFF) as u32)
+            .and_then(crate::netif::if_index_from_luid)
     }
 
     /// Non-blocking: true once the `openvpn.exe` child has exited on its own.
@@ -304,7 +335,7 @@ impl Drop for OpenVpnSession {
 // ---------------------------------------------------------------------------
 
 #[allow(non_snake_case, dead_code)]
-#[repr(C)]
+#[repr(C, packed(4))]
 pub struct RASDIALPARAMSW {
     pub dwSize: u32,
     pub szEntryName: [u16; 257],
@@ -318,7 +349,7 @@ pub struct RASDIALPARAMSW {
 }
 
 #[allow(non_snake_case, dead_code)]
-#[repr(C)]
+#[repr(C, packed(4))]
 pub struct RASCONNSTATUSW {
     pub dwSize: u32,
     pub rasconnstate: u32,
@@ -363,9 +394,16 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 fn copy_to_wide_buf(dest: &mut [u16], src: &str) {
-    for (d, s) in dest.iter_mut().zip(src.encode_utf16()) {
-        *d = s;
+    if dest.is_empty() {
+        return;
     }
+    let max = dest.len() - 1;
+    let mut written = 0;
+    for (d, s) in dest[..max].iter_mut().zip(src.encode_utf16()) {
+        *d = s;
+        written += 1;
+    }
+    dest[written] = 0;
 }
 
 /// Controller for Windows RAS IKEv2 connections.
@@ -404,20 +442,28 @@ impl IkeV2Session {
             remote_id.as_deref(),
             auth_method,
             split.mode == xsecure_core::SplitMode::Off,
-        );
+        )?;
         fs::write(&pbk_path, pbk_content)
             .map_err(|e| format!("failed to write IKEv2 phonebook {}: {e}", pbk_path.display()))?;
 
         let mut dial_params: RASDIALPARAMSW = unsafe { std::mem::zeroed() };
         dial_params.dwSize = std::mem::size_of::<RASDIALPARAMSW>() as u32;
-        copy_to_wide_buf(&mut dial_params.szEntryName, &entry_name);
-        copy_to_wide_buf(&mut dial_params.szPhoneNumber, &profile.server);
+        let mut entry_buf = [0u16; 257];
+        let mut phone_buf = [0u16; 129];
+        let mut user_buf = [0u16; 257];
+        let mut pass_buf = [0u16; 257];
+        copy_to_wide_buf(&mut entry_buf, &entry_name);
+        copy_to_wide_buf(&mut phone_buf, &profile.server);
         if let Some(ref u) = username {
-            copy_to_wide_buf(&mut dial_params.szUserName, u);
+            copy_to_wide_buf(&mut user_buf, u);
         }
         if let Some(ref p) = password {
-            copy_to_wide_buf(&mut dial_params.szPassword, p);
+            copy_to_wide_buf(&mut pass_buf, p);
         }
+        dial_params.szEntryName = entry_buf;
+        dial_params.szPhoneNumber = phone_buf;
+        dial_params.szUserName = user_buf;
+        dial_params.szPassword = pass_buf;
 
         let pbk_wide = to_wide_null(&pbk_path.to_string_lossy());
         let mut hrasconn: usize = 0;
@@ -493,7 +539,7 @@ impl IkeV2Session {
     fn find_ikev2_if_index(&self) -> Option<u32> {
         crate::netif::luid_by_alias(&self.entry_name)
             .or_else(|| crate::netif::luid_by_alias("WAN Miniport (IKEv2)"))
-            .map(|luid| (luid & 0x00FFFFFF) as u32)
+            .and_then(crate::netif::if_index_from_luid)
     }
 
     pub fn stop(&mut self) {
@@ -523,6 +569,13 @@ impl Drop for IkeV2Session {
     }
 }
 
+fn ensure_single_line_pbk(s: &str, field: &str) -> Result<(), String> {
+    if s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(format!("invalid control characters in IKEv2 {field}"));
+    }
+    Ok(())
+}
+
 /// Generates the standard Windows RAS phonebook (`.pbk`) content for an IKEv2 connection.
 pub fn generate_ikev2_pbk(
     entry_name: &str,
@@ -530,7 +583,12 @@ pub fn generate_ikev2_pbk(
     remote_id: Option<&str>,
     auth_method: IkeV2AuthMethod,
     default_gateway: bool,
-) -> String {
+) -> Result<String, String> {
+    ensure_single_line_pbk(entry_name, "entry name")?;
+    ensure_single_line_pbk(server, "server")?;
+    if let Some(id) = remote_id {
+        ensure_single_line_pbk(id, "remote_id")?;
+    }
     let mut out = String::new();
     out.push_str(&format!("[{entry_name}]\n"));
     out.push_str("Encoding=1\n");
@@ -573,7 +631,7 @@ pub fn generate_ikev2_pbk(
         out.push_str(&format!("NumCustomAuthKey=1\nCustomAuthKey={id}\n"));
     }
 
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -583,7 +641,7 @@ mod tests {
 
     #[test]
     fn ikev2_pbk_format_valid() {
-        let pbk = generate_ikev2_pbk("TestEntry", "vpn.example.com", Some("server.id"), IkeV2AuthMethod::EapMschapv2, true);
+        let pbk = generate_ikev2_pbk("TestEntry", "vpn.example.com", Some("server.id"), IkeV2AuthMethod::EapMschapv2, true).unwrap();
         assert!(pbk.contains("[TestEntry]"));
         assert!(pbk.contains("PhoneNumber=vpn.example.com"));
         assert!(pbk.contains("VpnStrategy=7"));
@@ -593,8 +651,21 @@ mod tests {
 
     #[test]
     fn ikev2_pbk_split_disables_prioritize_remote() {
-        let pbk = generate_ikev2_pbk("TestSplit", "vpn.example.com", None, IkeV2AuthMethod::Mschapv2, false);
+        let pbk = generate_ikev2_pbk("TestSplit", "vpn.example.com", None, IkeV2AuthMethod::Mschapv2, false).unwrap();
         assert!(pbk.contains("IpPrioritizeRemote=0"));
+    }
+
+    #[test]
+    fn ikev2_pbk_rejects_ini_newline_injection() {
+        assert!(generate_ikev2_pbk("ok", "vpn.example.com\nCustom=1", None, IkeV2AuthMethod::EapMschapv2, true).is_err());
+        assert!(generate_ikev2_pbk("ok", "vpn.example.com", Some("id\r\n[Evil]"), IkeV2AuthMethod::EapMschapv2, true).is_err());
+    }
+
+    #[test]
+    fn ras_structs_match_windows_pack4_sizes() {
+        assert_eq!(std::mem::size_of::<RASCONNSTATUSW>(), 564);
+        let expected_dial = if cfg!(target_pointer_width = "64") { 2108 } else { 2104 };
+        assert_eq!(std::mem::size_of::<RASDIALPARAMSW>(), expected_dial);
     }
 
     #[test]

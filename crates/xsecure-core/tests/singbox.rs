@@ -715,3 +715,23 @@ fn split_rejects_control_chars_and_emits_quic_reject() {
     assert!(has_quic_reject(SplitMode::Exclude));
     assert!(has_quic_reject(SplitMode::Include));
 }
+
+#[test]
+fn local_dns_domain_uses_bootstrap_resolver() {
+    let p = profile("203.0.113.7", Protocol::ShadowTls { version: 3, password: Some("pw".into()), security: tls() });
+    let mut o = opts(ConnectMode::Tun);
+    o.local_dns = Some("https://dns.google/dns-query".into());
+    let cfg = build_config(&p, &split(SplitMode::Off), &o).unwrap();
+    let servers = cfg["dns"]["servers"].as_array().unwrap();
+    let local = servers.iter().find(|s| s["tag"] == "local").unwrap();
+    assert_eq!(local["domain_resolver"], "local-bootstrap");
+    assert!(servers.iter().any(|s| s["tag"] == "local-bootstrap" && s["type"] == "local"));
+
+    if let Some(bin) = singbox_bin() {
+        let tmp = std::env::temp_dir().join("xsecure-check-local-dns-domain.json");
+        std::fs::write(&tmp, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "local_dns domain: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

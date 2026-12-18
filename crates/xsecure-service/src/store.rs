@@ -358,6 +358,9 @@ impl Store {
             for sub in &mut s.subscriptions {
                 sub.profile_ids.retain(|p| p != id);
             }
+            if s.settings.last_profile_id.as_deref() == Some(id) {
+                s.settings.last_profile_id = None;
+            }
             s.profiles.len() != n
         })
     }

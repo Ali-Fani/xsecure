@@ -166,6 +166,7 @@ fn empty_status() -> ipc::Status {
         warning: None,
         tcp_only: false,
         engine: None,
+        kill_switch_blocking: false,
     }
 }
 
@@ -314,6 +315,7 @@ impl Shared {
         warning: Option<String>,
         tcp_only: bool,
         engine: Option<String>,
+        kill_switch_blocking: bool,
     ) {
         let st = ipc::Status {
             state,
@@ -325,6 +327,7 @@ impl Shared {
             warning,
             tcp_only,
             engine,
+            kill_switch_blocking,
         };
         *lock_or_recover(&self.status) = st.clone();
         self.push("state", serde_json::to_value(st).unwrap());
@@ -473,7 +476,7 @@ fn monitor(sh: &Shared) {
                 detail = format!("{detail} | {KS_BLOCKING}");
             }
             log_error!("kernel tunnel exited unexpectedly");
-            sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None, false, None);
+            sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None, false, None, ks);
             continue;
         }
 
@@ -561,11 +564,11 @@ fn monitor(sh: &Shared) {
                     detail = format!("{detail} | {KS_BLOCKING}");
                 }
                 log_error!("engine failed: {msg}");
-                sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None, false, None);
+                sh.set_status_ex(ipc::State::Failed, detail, None, None, None, None, false, None, ks);
             }
             1 => {
                 log_warn!("engine restarting ({msg})");
-                sh.set_status_ex(ipc::State::Reconnecting, msg, mode, mixed_port, active_profile_id, warn, tcp_only, engine);
+                sh.set_status_ex(ipc::State::Reconnecting, msg, mode, mixed_port, active_profile_id, warn, tcp_only, engine, false);
             }
             2 => {
                 let mut detail = warn.clone().unwrap_or_default();
@@ -576,7 +579,7 @@ fn monitor(sh: &Shared) {
                     detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
                 }
                 log_info!("engine running again after a restart");
-                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn, tcp_only, engine);
+                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn, tcp_only, engine, false);
             }
             _ => {}
         }
@@ -668,15 +671,16 @@ fn refresh(sh: &Shared, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, Strin
         if let Some(u) = user_agent.filter(|s| !s.trim().is_empty()) {
             opts.user_agent = u;
         }
-        let res = subscriptions::fetch(&url, &opts).map_err(|e| e.to_string()).and_then(|body| {
-            let (ok, bad) = subscriptions::parse_subscription(&body);
-            if ok.is_empty() { Err(format!("no profiles found ({} entries rejected)", bad.len())) } else { Ok(ok) }
-        });
+        let res = subscriptions::fetch(&url, &opts)
+            .map_err(|e| e.to_string().replace(&url, "<subscription-url>"))
+            .and_then(|body| {
+                let (ok, bad) = subscriptions::parse_subscription(&body);
+                if ok.is_empty() { Err(format!("no profiles found ({} entries rejected)", bad.len())) } else { Ok(ok) }
+            });
         let error = res.as_ref().err().cloned();
         let n = lock_or_recover(&sh.inner).store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
         match &error {
-            // The URL is a credential: never let it reach the log.
-            Some(e) => log_warn!("subscription {id}: refresh failed: {}", e.replace(&url, "<subscription-url>")),
+            Some(e) => log_warn!("subscription {id}: refresh failed: {e}"),
             None => log_info!("subscription {id}: refreshed, {} profile(s)", n.unwrap_or(0)),
         }
         out.push(ipc::RefreshItem { id, profiles: n.unwrap_or(0), error });
@@ -1051,6 +1055,8 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                 // try_lock: never stall `status` behind any long lock.
                 let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
                 st.delay_ms = clash.and_then(|c| proxy_delay(&c));
+            } else if st.state == ipc::State::Failed && !st.kill_switch_blocking && KillSwitch::is_enabled() {
+                st.kill_switch_blocking = true;
             }
             json(st)
         }
@@ -1115,10 +1121,17 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         "routing.upsert" => {
             let p: ipc::RoutingProfile = params(p)?;
             validate_routing_profile(&p)?;
-            lock_or_recover(&sh.inner)
-                .store
-                .upsert_routing(store::RoutingProfile { id: p.id, name: p.name, split: p.split })
-                .map_err(io_err)?;
+            {
+                let mut inner = lock_or_recover(&sh.inner);
+                let (existing, _) = inner.store.routing();
+                if !existing.iter().any(|r| r.id == p.id) && existing.len() >= 100 {
+                    return Err("too many routing profiles".into());
+                }
+                inner
+                    .store
+                    .upsert_routing(store::RoutingProfile { id: p.id, name: p.name, split: p.split })
+                    .map_err(io_err)?;
+            }
             json(ipc::ApplyResult { applied: apply_routing_change(sh, &[])? })
         }
         "routing.remove" => {
@@ -1488,6 +1501,24 @@ fn start_engine_lifecycle(
         return Err("connection cancelled".into());
     }
 
+    if let Target::Single(ref prof) = target
+        && prof.engine() == EngineKind::KernelTunnel
+        && p.mode == ipc::Mode::SystemProxy
+    {
+        let detail = "kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".to_string();
+        let mut inner = lock_or_recover(&sh.inner);
+        if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+            inner.active_profile_id = None;
+            inner.connected_target = None;
+            inner.tcp_only = false;
+            inner.engine = None;
+            inner.sidecar_bins.clear();
+        }
+        drop(inner);
+        sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
+        return Err(detail);
+    }
+
     let (tcp_only, engine, sidecar_bins) = target_meta(sh, &target);
     let ks = settings.kill_switch;
     if ks && enable_ks_before {
@@ -1504,7 +1535,7 @@ fn start_engine_lifecycle(
                 inner.sidecar_bins.clear();
             }
             drop(inner);
-            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None);
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
             return Err(detail);
         }
     }
@@ -1518,6 +1549,7 @@ fn start_engine_lifecycle(
         None,
         tcp_only,
         engine.clone(),
+        false,
     );
     let t = Instant::now();
     log_info!(
@@ -1551,12 +1583,6 @@ fn start_engine_lifecycle(
     if let Target::Single(ref prof) = target
         && prof.engine() == EngineKind::KernelTunnel
     {
-        if p.mode == ipc::Mode::SystemProxy {
-            let detail = "kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".to_string();
-            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None);
-            return Err(detail);
-        }
-
         let mut warnings = Vec::new();
         if !split.apps.is_empty() {
             let driver_st = crate::split_driver::detect_driver_status(&sh.engine_dir);
@@ -1622,6 +1648,7 @@ fn start_engine_lifecycle(
                             warning,
                             tcp_only,
                             engine,
+                            false,
                         );
                         return Ok(());
                     }
@@ -1630,12 +1657,25 @@ fn start_engine_lifecycle(
                         if cancelled {
                             return Err("connection cancelled".into());
                         }
+                        {
+                            let mut inner = lock_or_recover(&sh.inner);
+                            if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+                                inner.active_profile_id = None;
+                                inner.connected_target = None;
+                                inner.mode = None;
+                                inner.mixed_port = None;
+                                inner.warning = None;
+                                inner.tcp_only = false;
+                                inner.engine = None;
+                                inner.sidecar_bins.clear();
+                            }
+                        }
                         log_error!("OpenVPN connect failed after {:?}: {e}", t.elapsed());
                         let mut det = sh.scrub(&e);
                         if ks {
                             det = format!("{det} | {KS_BLOCKING}");
                         }
-                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None);
+                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None, ks);
                         return Err(det);
                     }
                 }
@@ -1687,6 +1727,7 @@ fn start_engine_lifecycle(
                             warning,
                             tcp_only,
                             engine,
+                            false,
                         );
                         return Ok(());
                     }
@@ -1695,12 +1736,25 @@ fn start_engine_lifecycle(
                         if cancelled {
                             return Err("connection cancelled".into());
                         }
+                        {
+                            let mut inner = lock_or_recover(&sh.inner);
+                            if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+                                inner.active_profile_id = None;
+                                inner.connected_target = None;
+                                inner.mode = None;
+                                inner.mixed_port = None;
+                                inner.warning = None;
+                                inner.tcp_only = false;
+                                inner.engine = None;
+                                inner.sidecar_bins.clear();
+                            }
+                        }
                         log_error!("IKEv2 connect failed after {:?}: {e}", t.elapsed());
                         let mut det = sh.scrub(&e);
                         if ks {
                             det = format!("{det} | {KS_BLOCKING}");
                         }
-                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None);
+                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None, ks);
                         return Err(det);
                     }
                 }
@@ -1779,6 +1833,7 @@ fn start_engine_lifecycle(
                 warning,
                 tcp_only,
                 engine,
+                false,
             );
             Ok(())
         }
@@ -1806,7 +1861,7 @@ fn start_engine_lifecycle(
                 // Fail-closed: the engine-only kill switch stays up until `disconnect`.
                 detail = format!("{detail} | {KS_BLOCKING}");
             }
-            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None);
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, ks);
             Err(detail)
         }
     }
@@ -1834,11 +1889,11 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
     let _op = lock_or_recover(&sh.connect_op);
     let ks = lock_or_recover(&sh.inner).store.settings().kill_switch;
     let mut warning = None;
-    if ks && let Err(e) = KillSwitch::disable() {
+    if (ks || KillSwitch::is_enabled()) && let Err(e) = KillSwitch::disable() {
         log_error!("kill switch disable failed: {e}");
         warning = Some("kill switch could not be removed (administrator rights needed); traffic may stay blocked".to_string());
     }
-    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, warning, false, None);
+    sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, warning, false, None, false);
     Ok(Value::Null)
 }
 
@@ -1907,13 +1962,20 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         );
         let connected = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
         let tun = inner.mode == Some(ipc::Mode::Tun);
-        let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
+        let tun_name = if inner.kernel_ovpn.is_some() {
+            "OpenVPN".to_string()
+        } else if inner.kernel_ikev2.is_some() {
+            "WAN Miniport (IKEv2)".to_string()
+        } else {
+            inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string())
+        };
         let sidecar_bins = inner.sidecar_bins.clone();
         let need_enable = connected && next.kill_switch && (!prev.kill_switch || prev.allow_lan != next.allow_lan);
         let engine_changed = prev.remote_dns != next.remote_dns
             || prev.local_dns != next.local_dns
             || prev.geoip_url != next.geoip_url
             || prev.geosite_url != next.geosite_url
+            || (inner.mode == Some(ipc::Mode::Tun) && prev.tun_stack != next.tun_stack)
             || (inner.mode == Some(ipc::Mode::SystemProxy) && prev.proxy_port != next.proxy_port);
         let restarted = if connected && engine_changed {
             if let Some(target_params) = inner.connected_target.clone() {
