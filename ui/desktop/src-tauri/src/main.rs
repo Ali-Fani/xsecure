@@ -4,6 +4,7 @@
 
 mod app_picker;
 mod autostart;
+mod clipboard;
 mod daemon;
 mod ipc_bridge;
 mod log;
@@ -107,6 +108,13 @@ fn percent_encode_component(input: &str) -> String {
     out
 }
 
+/// Characters that must never reach a Tor link: control characters, quotes and
+/// backslashes. Error messages built from this must not echo the rejected value.
+fn has_forbidden_tor_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '\\'))
+}
+
 fn build_custom_profile_link(params: &CustomEngineProfileParams) -> Result<String, String> {
     match params {
         CustomEngineProfileParams::Tor {
@@ -114,6 +122,12 @@ fn build_custom_profile_link(params: &CustomEngineProfileParams) -> Result<Strin
             use_bridges,
             bridges,
         } => {
+            if bridges.iter().any(|b| has_forbidden_tor_chars(b)) {
+                return Err("Tor bridge line contains disallowed characters.".into());
+            }
+            if name.as_deref().is_some_and(has_forbidden_tor_chars) {
+                return Err("Tor profile name contains disallowed characters.".into());
+            }
             let mut query = Vec::new();
             if *use_bridges {
                 for b in bridges {
@@ -196,8 +210,16 @@ fn build_custom_profile_link(params: &CustomEngineProfileParams) -> Result<Strin
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(host_clean);
+            // A bare IPv6 literal must be bracketed to form a valid authority.
+            let host_authority = if host_clean.contains(':')
+                && !(host_clean.starts_with('[') && host_clean.ends_with(']'))
+            {
+                format!("[{host_clean}]")
+            } else {
+                host_clean.to_string()
+            };
             Ok(format!(
-                "openconnect://{auth}{host_clean}:{port}?{}#{}",
+                "openconnect://{auth}{host_authority}:{port}?{}#{}",
                 query.join("&"),
                 percent_encode_component(label)
             ))
@@ -840,6 +862,7 @@ fn main() {
             send_bug_report,
             ui_logs_tail,
             app_quit,
+            clipboard::read_clipboard_text,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build xsecure-ui Tauri application");
@@ -910,5 +933,89 @@ mod tests {
             oc,
             "openconnect://alice:p%40ss@vpn.example.com:443?protocol=anyconnect&authgroup=corp#Work%20VPN"
         );
+    }
+
+    #[test]
+    fn openconnect_ipv6_host_is_bracketed() {
+        let bare = build_custom_profile_link(&CustomEngineProfileParams::Openconnect {
+            name: Some("v6".into()),
+            host: "2001:db8::1".into(),
+            port: 443,
+            protocol: "anyconnect".into(),
+            username: None,
+            password: None,
+            authgroup: None,
+            servercert: None,
+        })
+        .unwrap();
+        assert_eq!(bare, "openconnect://[2001:db8::1]:443?protocol=anyconnect#v6");
+
+        let with_user = build_custom_profile_link(&CustomEngineProfileParams::Openconnect {
+            name: Some("v6".into()),
+            host: "2001:db8::1".into(),
+            port: 443,
+            protocol: "anyconnect".into(),
+            username: Some("alice".into()),
+            password: None,
+            authgroup: None,
+            servercert: None,
+        })
+        .unwrap();
+        assert_eq!(
+            with_user,
+            "openconnect://alice@[2001:db8::1]:443?protocol=anyconnect#v6"
+        );
+
+        let already_wrapped = build_custom_profile_link(&CustomEngineProfileParams::Openconnect {
+            name: Some("v6".into()),
+            host: "[2001:db8::1]".into(),
+            port: 443,
+            protocol: "anyconnect".into(),
+            username: None,
+            password: None,
+            authgroup: None,
+            servercert: None,
+        })
+        .unwrap();
+        assert_eq!(
+            already_wrapped,
+            "openconnect://[2001:db8::1]:443?protocol=anyconnect#v6"
+        );
+    }
+
+    #[test]
+    fn tor_rejects_control_chars_quotes_and_backslashes() {
+        let bad_bridges = [
+            "obfs4 1.2.3.4:443 FP\nBridge evil",
+            "obfs4 1.2.3.4:443 FP\u{7}",
+            "obfs4 \"1.2.3.4\":443 FP",
+            "obfs4 1.2.3.4:443 FP'",
+            "obfs4 1.2.3.4:443\\FP",
+        ];
+        for bridge in bad_bridges {
+            let err = build_custom_profile_link(&CustomEngineProfileParams::Tor {
+                name: None,
+                use_bridges: true,
+                bridges: vec![bridge.into()],
+            })
+            .unwrap_err();
+            assert!(!err.contains(bridge));
+            assert!(!err.contains("1.2.3.4"));
+        }
+
+        let err = build_custom_profile_link(&CustomEngineProfileParams::Tor {
+            name: Some("bad\"name".into()),
+            use_bridges: false,
+            bridges: vec![],
+        })
+        .unwrap_err();
+        assert!(!err.contains("bad"));
+
+        let err = build_custom_profile_link(&CustomEngineProfileParams::Tor {
+            name: Some("tab\tname".into()),
+            use_bridges: false,
+            bridges: vec![],
+        });
+        assert!(err.is_err());
     }
 }

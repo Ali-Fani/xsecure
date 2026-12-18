@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-import { useState } from "react";
-import { Loader2, Plus, RefreshCw, Rss, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ChevronDown, ClipboardPaste, Eye, Loader2, Plus, RefreshCw, Rss, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -21,30 +21,69 @@ import {
 import { useApp } from "@/state/app-state";
 import { useI18n } from "@/i18n";
 import { ipc, type SubscriptionSummary } from "@/lib/ipc";
+import { classifyClipboardText, hostFromUrl } from "@/lib/clipboard-import";
 import { formatTemplate, formatUnixTime } from "@/lib/format";
 
-export function SubscriptionsPage() {
+export interface SubscriptionDraft {
+  url: string;
+  name: string;
+}
+
+interface Props {
+  /** URL detected from the clipboard; shown as a banner awaiting explicit confirmation. */
+  draft: SubscriptionDraft | null;
+  onDraftConsumed: () => void;
+  onViewServers: (sub: SubscriptionSummary) => void;
+}
+
+export function SubscriptionsTab({ draft, onDraftConsumed, onViewServers }: Props) {
   const { t } = useI18n();
   const { subscriptions, refreshSubscriptions, refreshProfiles } = useApp();
 
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [userAgent, setUserAgent] = useState("");
+  const [advanced, setAdvanced] = useState(false);
   const [adding, setAdding] = useState(false);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<SubscriptionSummary | null>(null);
 
+  useEffect(() => {
+    if (draft) {
+      setUrl(draft.url);
+      setName(draft.name);
+    }
+  }, [draft]);
+
+  const handlePaste = async () => {
+    try {
+      const res = classifyClipboardText(await ipc.readClipboardText());
+      if (res.kind === "subscription_url") {
+        setUrl(res.url);
+        if (!name.trim()) setName(res.suggestedName);
+      } else if (res.kind === "empty") {
+        toast.error(t("profiles_clipboard_empty"));
+      } else {
+        toast.error(t("clip_not_subscription"));
+      }
+    } catch {
+      toast.error(t("clip_read_failed"));
+    }
+  };
+
   const handleAdd = async () => {
-    if (!name.trim() || !url.trim().toLowerCase().startsWith("https://")) {
+    const trimmedUrl = url.trim();
+    if (!name.trim() || !trimmedUrl.toLowerCase().startsWith("https://")) {
       toast.error(t("subs_err_fields"));
       return;
     }
     setAdding(true);
     try {
-      const id = await ipc.addSubscription(name.trim(), url.trim(), userAgent.trim() || undefined);
+      const id = await ipc.addSubscription(name.trim(), trimmedUrl, userAgent.trim() || undefined);
       setName("");
       setUrl("");
       setUserAgent("");
+      onDraftConsumed();
       const items = await ipc.refreshSubscriptions(id);
       await Promise.all([refreshSubscriptions(), refreshProfiles()]);
       const first = items[0];
@@ -68,8 +107,7 @@ export function SubscriptionsPage() {
       const failed = items.filter((i) => i.error);
       if (failed.length > 0) {
         toast.warning(
-          formatTemplate(t("subs_some_failed"), failed.length, items.length) +
-            (failed[0].error ?? "")
+          formatTemplate(t("subs_some_failed"), failed.length, items.length) + (failed[0].error ?? "")
         );
       } else if (id) {
         toast.success(formatTemplate(t("subs_fetched"), items[0]?.profiles ?? 0));
@@ -95,14 +133,24 @@ export function SubscriptionsPage() {
     }
   };
 
+  const draftHost = draft ? hostFromUrl(draft.url) : "";
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <Card>
         <CardHeader>
           <CardTitle className="text-base">{t("subs_add_title")}</CardTitle>
           <CardDescription>{t("subs_add_desc")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
+          {draft && (
+            <div
+              data-testid="subs-draft-banner"
+              className="rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-sm"
+            >
+              {formatTemplate(t("subs_draft_banner"), draftHost)}
+            </div>
+          )}
           <div className="grid gap-3 md:grid-cols-3">
             <div className="space-y-1.5">
               <Label>{t("subs_name_label")}</Label>
@@ -114,16 +162,26 @@ export function SubscriptionsPage() {
             </div>
             <div className="space-y-1.5 md:col-span-2">
               <Label>{t("subs_url_label")}</Label>
-              <Input
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://example.com/sub"
-                className="font-mono"
-              />
+              <div className="flex gap-2">
+                <Input
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://example.com/sub"
+                  className="font-mono"
+                />
+                <Button
+                  variant="outline"
+                  size="icon"
+                  aria-label={t("btn_paste")}
+                  onClick={() => void handlePaste()}
+                >
+                  <ClipboardPaste className="h-4 w-4" />
+                </Button>
+              </div>
             </div>
           </div>
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="space-y-1.5 flex-1 min-w-[200px] max-w-sm">
+          {advanced && (
+            <div className="space-y-1.5 max-w-sm">
               <Label>{t("subs_ua_label")}</Label>
               <Input
                 value={userAgent}
@@ -131,8 +189,23 @@ export function SubscriptionsPage() {
                 placeholder={t("subs_aut_ua")}
               />
             </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+              aria-expanded={advanced}
+              onClick={() => setAdvanced((v) => !v)}
+            >
+              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${advanced ? "rotate-180" : ""}`} />
+              {t("subs_advanced")}
+            </button>
             <div className="flex gap-2">
-              <Button variant="outline" disabled={refreshingId !== null} onClick={() => void handleRefresh()}>
+              <Button
+                variant="outline"
+                disabled={refreshingId !== null || subscriptions.length === 0}
+                onClick={() => void handleRefresh()}
+              >
                 {refreshingId === "__all__" ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
@@ -140,9 +213,15 @@ export function SubscriptionsPage() {
                 )}
                 {t("btn_refresh_all")}
               </Button>
-              <Button disabled={adding} onClick={() => void handleAdd()}>
+              <Button
+                data-testid="subs-add-fetch"
+                variant={draft ? "default" : "default"}
+                className={draft ? "ring-2 ring-primary/50" : ""}
+                disabled={adding}
+                onClick={() => void handleAdd()}
+              >
                 {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-                {t("btn_add")}
+                {t("subs_add_fetch")}
               </Button>
             </div>
           </div>
@@ -156,36 +235,34 @@ export function SubscriptionsPage() {
           </CardContent>
         </Card>
       ) : (
-        <div className="space-y-2.5">
+        <div className="grid gap-2.5 xl:grid-cols-2">
           {subscriptions.map((sub) => {
             const updated = formatUnixTime(sub.last_updated_unix) || t("wire_never");
-            const summary = sub.user_agent
-              ? formatTemplate(
-                  t("wire_sub_summary_ua"),
-                  sub.host,
-                  sub.profile_count,
-                  sub.user_agent,
-                  updated
-                )
-              : formatTemplate(t("wire_sub_summary"), sub.host, sub.profile_count, updated);
-
             return (
-              <Card key={sub.id}>
-                <CardContent className="p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <Rss className="h-4 w-4 text-primary shrink-0" />
-                      <p className="font-semibold truncate">{sub.name}</p>
-                      <Badge variant="secondary" className="tabular-nums">
-                        {sub.profile_count}
-                      </Badge>
+              <Card key={sub.id} data-testid={`sub-card-${sub.id}`}>
+                <CardContent className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <Rss className="h-4 w-4 text-primary shrink-0" />
+                        <p className="font-semibold truncate">{sub.name}</p>
+                        <Badge variant="secondary" className="tabular-nums">
+                          {formatTemplate(t("subs_servers_count"), sub.profile_count)}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground font-mono truncate">{sub.host}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {t("subs_updated")}: {updated}
+                      </p>
                     </div>
-                    <p className="text-xs text-muted-foreground font-mono truncate">{summary}</p>
-                    {sub.last_error && (
-                      <p className="text-xs text-destructive">{sub.last_error}</p>
-                    )}
+                    {sub.last_error && <Badge variant="destructive">{t("subs_error_badge")}</Badge>}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  {sub.last_error && <p className="text-xs text-destructive break-words">{sub.last_error}</p>}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button variant="secondary" size="sm" onClick={() => onViewServers(sub)}>
+                      <Eye className="h-3.5 w-3.5" />
+                      {t("subs_view_servers")}
+                    </Button>
                     <Button
                       variant="outline"
                       size="sm"
@@ -215,10 +292,7 @@ export function SubscriptionsPage() {
         </div>
       )}
 
-      <AlertDialog
-        open={removeTarget !== null}
-        onOpenChange={(open) => !open && setRemoveTarget(null)}
-      >
+      <AlertDialog open={removeTarget !== null} onOpenChange={(open) => !open && setRemoveTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("subs_remove_title")}</AlertDialogTitle>
@@ -232,9 +306,7 @@ export function SubscriptionsPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("btn_cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void handleRemove()}>
-              {t("btn_remove")}
-            </AlertDialogAction>
+            <AlertDialogAction onClick={() => void handleRemove()}>{t("btn_remove")}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

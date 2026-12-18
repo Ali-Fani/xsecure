@@ -27,18 +27,21 @@ import { useI18n } from "@/i18n";
 import { useTheme } from "@/lib/theme";
 import { formatTemplate } from "@/lib/format";
 
+export type ServersTab = "servers" | "subscriptions" | "add";
+
 export type PageId =
   | "home"
   | "servers"
   | "split"
   | "stats"
-  | "subscriptions"
   | "logs"
   | "settings";
 
 interface AppContextValue {
   page: PageId;
   setPage: (p: PageId) => void;
+  serversTab: ServersTab;
+  setServersTab: (tab: ServersTab) => void;
   hello: HelloResult | null;
   status: Status;
   traffic: Traffic;
@@ -113,6 +116,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const { setTheme } = useTheme();
 
   const [page, setPage] = useState<PageId>("home");
+  const [serversTab, setServersTabState] = useState<ServersTab>("servers");
+  const setServersTab = useCallback((tab: ServersTab) => {
+    setServersTabState(tab);
+    setPage("servers");
+  }, []);
   const [hello, setHello] = useState<HelloResult | null>(null);
   const [status, setStatus] = useState<Status>(DEFAULT_STATUS);
   const [traffic, setTraffic] = useState<Traffic>(DEFAULT_TRAFFIC);
@@ -476,6 +484,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       value={{
         page,
         setPage,
+        serversTab,
+        setServersTab,
         hello,
         status,
         traffic,
