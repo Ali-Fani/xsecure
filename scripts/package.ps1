@@ -190,7 +190,7 @@ Get-ChildItem -LiteralPath $enginesBin -File | Where-Object {
 
 # Stage licenses + NOTICE.
 Copy-Item -LiteralPath (Join-Path $repo 'NOTICE') -Destination (Join-Path $stageDir 'NOTICE') -Force
-Copy-Item -LiteralPath (Join-Path $repo 'licenses\*') -Destination $stageLic -Recurse -Force
+Get-ChildItem -LiteralPath (Join-Path $repo 'licenses') | Copy-Item -Destination $stageLic -Recurse -Force
 
 # Generate MSI-installed native messaging manifests pointing to Program Files.
 $installHostPath = 'C:\Program Files\xsecure\xsecure-native-host.exe'
@@ -229,7 +229,7 @@ Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure-service.exe') -Destination 
 Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure.exe') -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure-native-host.exe') -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $stageDir 'NOTICE') -Destination $portableDir -Force
-Copy-Item -LiteralPath (Join-Path $runtimeDir '*') -Destination $portableDir -Recurse -Force
+Get-ChildItem -LiteralPath $runtimeDir | Copy-Item -Destination $portableDir -Recurse -Force
 Copy-Item -LiteralPath $stageEng -Destination (Join-Path $portableDir 'engines') -Recurse -Force
 Copy-Item -LiteralPath $stageLic -Destination (Join-Path $portableDir 'licenses') -Recurse -Force
 $portableScripts = Join-Path $portableDir 'scripts'

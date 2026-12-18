@@ -102,9 +102,6 @@
                       Account="LocalSystem"
                       ErrorControl="normal"
                       Vital="yes">
-        <ServiceConfig DelayedAutoStart="yes"
-                       OnInstall="yes"
-                       OnReinstall="yes" />
         <util:ServiceConfig FirstFailureActionType="restart"
                             SecondFailureActionType="restart"
                             ThirdFailureActionType="restart"
