@@ -317,7 +317,7 @@ jobs:
 
           : > release-notes.md
           if [ -f CHANGELOG.md ]; then
-            tr -d '\r' < CHANGELOG.md | awk -v hdr="## [" ver "]" '
+            tr -d '\r' < CHANGELOG.md | awk -v hdr="## [${VER}]" '
               index($0, hdr) == 1 { capture=1 }
               capture && /^## \[/ && index($0, hdr) != 1 { exit }
               capture { print }
