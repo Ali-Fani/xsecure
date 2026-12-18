@@ -17,7 +17,6 @@
       <bal:WixStandardBootstrapperApplication
         Theme="rtfLicense"
         LicenseFile="$(var.LicenseRtf)"
-        LaunchTarget="[LaunchTarget]"
         SuppressOptionsUI="yes" />
     </BootstrapperApplication>
 

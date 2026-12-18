@@ -44,12 +44,12 @@
                            CloseMessage="no"
                            RebootPrompt="no" />
 
-    <SetProperty Id="QtExecCmdLine"
+    <SetProperty Id="WixQuietExecCmdLine"
                  Value="&quot;[INSTALLFOLDER]Xsecure.App.exe&quot; --quit"
                  Before="QuitXsecureApp"
                  Sequence="execute" />
     <CustomAction Id="QuitXsecureApp"
-                  BinaryRef="Wix4UtilCA_X64"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec"
                   Execute="immediate"
                   Return="ignore" />
@@ -60,7 +60,7 @@
                   Value="&quot;[INSTALLFOLDER]xsecure-service.exe&quot; --cleanup-killswitch"
                   Execute="immediate" />
     <CustomAction Id="CleanupKillSwitch"
-                  BinaryRef="Wix4UtilCA_X64"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec"
                   Execute="deferred"
                   Impersonate="no"
@@ -99,10 +99,12 @@
                       Description="Privileged proxy/VPN service for xsecure"
                       Type="ownProcess"
                       Start="auto"
-                      DelayedAutoStart="yes"
                       Account="LocalSystem"
                       ErrorControl="normal"
                       Vital="yes">
+        <ServiceConfig DelayedAutoStart="yes"
+                       OnInstall="yes"
+                       OnReinstall="yes" />
         <util:ServiceConfig FirstFailureActionType="restart"
                             SecondFailureActionType="restart"
                             ThirdFailureActionType="restart"
