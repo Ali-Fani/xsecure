@@ -103,6 +103,8 @@ struct Shared {
     run_dir: PathBuf,
     stop: AtomicBool,
     conns: AtomicUsize,
+    /// True when this server instance raised (or adopted at production startup) WFP kill-switch filters.
+    ks_active: AtomicBool,
     /// Held for a whole subscription refresh so refreshes never overlap.
     refresh_lock: Mutex<()>,
 }
@@ -191,6 +193,7 @@ impl Server {
                 None
             }
         };
+        let ks_adopted = cfg.pipe_name == DEFAULT_PIPE && KillSwitch::is_enabled();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 store,
@@ -217,6 +220,7 @@ impl Server {
             run_dir,
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
+            ks_active: AtomicBool::new(ks_adopted),
             refresh_lock: Mutex::new(()),
         });
         let weak = Arc::downgrade(&shared);
@@ -413,10 +417,16 @@ fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: boo
             return Err("tunnel adapter not found".to_string());
         }
     };
-    KillSwitch::enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)).map_err(|e| {
-        log_error!("kill switch update failed: {e}");
-        "kill switch update failed".to_string()
-    })
+    match KillSwitch::enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)) {
+        Ok(()) => {
+            sh.ks_active.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        Err(e) => {
+            log_error!("kill switch update failed: {e}");
+            Err("kill switch update failed".to_string())
+        }
+    }
 }
 
 /// Every session kind that a connect or in-place restart must tear down first. Dropping them stops them.
@@ -1055,7 +1065,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                 // try_lock: never stall `status` behind any long lock.
                 let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
                 st.delay_ms = clash.and_then(|c| proxy_delay(&c));
-            } else if st.state == ipc::State::Failed && !st.kill_switch_blocking && KillSwitch::is_enabled() {
+            } else if st.state == ipc::State::Failed && !st.kill_switch_blocking && sh.ks_active.load(Ordering::SeqCst) {
                 st.kill_switch_blocking = true;
             }
             json(st)
@@ -1523,20 +1533,23 @@ fn start_engine_lifecycle(
     let ks = settings.kill_switch;
     if ks && enable_ks_before {
         // Up BEFORE the engine starts, allowing only the engine (and sidecar) exes; fail closed if it cannot be raised.
-        if let Err(e) = KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
-            log_error!("kill switch enable failed: {e}");
-            let detail = "kill switch could not be enabled; not connecting".to_string();
-            let mut inner = lock_or_recover(&sh.inner);
-            if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
-                inner.active_profile_id = None;
-                inner.connected_target = None;
-                inner.tcp_only = false;
-                inner.engine = None;
-                inner.sidecar_bins.clear();
+        match KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
+            Ok(()) => sh.ks_active.store(true, Ordering::SeqCst),
+            Err(e) => {
+                log_error!("kill switch enable failed: {e}");
+                let detail = "kill switch could not be enabled; not connecting".to_string();
+                let mut inner = lock_or_recover(&sh.inner);
+                if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+                    inner.active_profile_id = None;
+                    inner.connected_target = None;
+                    inner.tcp_only = false;
+                    inner.engine = None;
+                    inner.sidecar_bins.clear();
+                }
+                drop(inner);
+                sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
+                return Err(detail);
             }
-            drop(inner);
-            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
-            return Err(detail);
         }
     }
 
@@ -1889,9 +1902,14 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
     let _op = lock_or_recover(&sh.connect_op);
     let ks = lock_or_recover(&sh.inner).store.settings().kill_switch;
     let mut warning = None;
-    if (ks || KillSwitch::is_enabled()) && let Err(e) = KillSwitch::disable() {
-        log_error!("kill switch disable failed: {e}");
-        warning = Some("kill switch could not be removed (administrator rights needed); traffic may stay blocked".to_string());
+    if ks || sh.ks_active.load(Ordering::SeqCst) {
+        match KillSwitch::disable() {
+            Ok(()) => sh.ks_active.store(false, Ordering::SeqCst),
+            Err(e) => {
+                log_error!("kill switch disable failed: {e}");
+                warning = Some("kill switch could not be removed (administrator rights needed); traffic may stay blocked".to_string());
+            }
+        }
     }
     sh.set_status_ex(ipc::State::Stopped, String::new(), None, None, None, warning, false, None, false);
     Ok(Value::Null)
@@ -1945,13 +1963,16 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             tun_stack,
         };
         inner.store.set_settings(next.clone()).map_err(io_err)?;
-        if !next.kill_switch && KillSwitch::is_enabled() {
-            // Also when disconnected: clears filters left behind by a crash.
-            if let Err(e) = KillSwitch::disable() {
-                log_error!("kill switch disable failed: {e}");
-                // Roll the save back so the stored setting matches the kill switch that is still on.
-                let _ = inner.store.set_settings(rollback);
-                return Err("could not remove the kill switch (administrator rights needed)".into());
+        if !next.kill_switch && sh.ks_active.load(Ordering::SeqCst) {
+            // Also when disconnected: clears filters left behind by a crash in production.
+            match KillSwitch::disable() {
+                Ok(()) => sh.ks_active.store(false, Ordering::SeqCst),
+                Err(e) => {
+                    log_error!("kill switch disable failed: {e}");
+                    // Roll the save back so the stored setting matches the kill switch that is still on.
+                    let _ = inner.store.set_settings(rollback);
+                    return Err("could not remove the kill switch (administrator rights needed)".into());
+                }
             }
         }
         log_info!(
@@ -2000,6 +2021,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             ks_enable_tun(sh, &tun_name, &sidecar_bins, p.allow_lan)
         } else {
             KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
+                .map(|()| sh.ks_active.store(true, Ordering::SeqCst))
                 .map_err(|_| "kill switch enable failed".to_string())
         };
         r.map_err(|e| format!("{e}; setting saved"))?;
