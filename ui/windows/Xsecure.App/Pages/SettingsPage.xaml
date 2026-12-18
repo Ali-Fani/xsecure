@@ -113,6 +113,9 @@
           </ComboBox>
           <TextBlock x:Name="TunStackDesc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          <ToggleSwitch x:Name="TunIpv6Switch" Toggled="OnSettingToggled" />
+          <TextBlock x:Name="TunIpv6Desc" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
       </Border>
 

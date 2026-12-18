@@ -316,10 +316,13 @@ fn subscriptions_settings_ping() {
 
     // settings (kill switch is only persisted here: nothing is connected, no filters touched)
     assert_eq!(c.call("settings.get", json!({})).unwrap()["kill_switch"], false);
-    c.call("settings.set", json!({ "kill_switch": true })).unwrap();
+    assert_eq!(c.call("settings.get", json!({})).unwrap()["tun_ipv6"], false);
+    c.call("settings.set", json!({ "kill_switch": true, "tun_ipv6": true })).unwrap();
     assert_eq!(c.call("settings.get", json!({})).unwrap()["kill_switch"], true);
-    c.call("settings.set", json!({ "kill_switch": false })).unwrap();
+    assert_eq!(c.call("settings.get", json!({})).unwrap()["tun_ipv6"], true);
+    c.call("settings.set", json!({ "kill_switch": false, "tun_ipv6": false })).unwrap();
     assert_eq!(c.call("settings.get", json!({})).unwrap()["kill_switch"], false);
+    assert_eq!(c.call("settings.get", json!({})).unwrap()["tun_ipv6"], false);
     assert!(c.call("settings.set", json!({ "kill_switch": "yes" })).is_err());
 
     // ping: 127.0.0.1:9 refuses; unknown ids report an error; bad ids and too many are rejected.

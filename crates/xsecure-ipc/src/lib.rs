@@ -309,6 +309,8 @@ pub struct Settings {
     pub last_mode: Option<Mode>,
     #[serde(default = "default_tun_stack")]
     pub tun_stack: String,
+    #[serde(default)]
+    pub tun_ipv6: bool,
 }
 
 impl Default for Settings {
@@ -325,6 +327,7 @@ impl Default for Settings {
             last_profile_id: None,
             last_mode: None,
             tun_stack: default_tun_stack(),
+            tun_ipv6: false,
         }
     }
 }

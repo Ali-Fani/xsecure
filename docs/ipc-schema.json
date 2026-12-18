@@ -1135,6 +1135,10 @@
             "default": "https://1.1.1.1/dns-query",
             "type": "string"
           },
+          "tun_ipv6": {
+            "default": false,
+            "type": "boolean"
+          },
           "tun_stack": {
             "default": "mixed",
             "type": "string"
@@ -1218,6 +1222,10 @@
           "remote_dns": {
             "default": "https://1.1.1.1/dns-query",
             "type": "string"
+          },
+          "tun_ipv6": {
+            "default": false,
+            "type": "boolean"
           },
           "tun_stack": {
             "default": "mixed",

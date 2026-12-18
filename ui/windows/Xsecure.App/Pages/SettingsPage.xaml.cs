@@ -84,6 +84,8 @@ public sealed partial class SettingsPage : Page
         TunStackSystemItem.Content = Strings.T("tun_stack_system");
         TunStackGvisorItem.Content = Strings.T("tun_stack_gvisor");
         TunStackDesc.Text = Strings.T("settings_tun_stack_desc");
+        TunIpv6Switch.Header = Strings.T("settings_tun_ipv6");
+        TunIpv6Desc.Text = Strings.T("settings_tun_ipv6_desc");
         LanguageBox.Header = Strings.T("settings_language");
         ServiceHeader.Text = Strings.T("settings_service_header");
         PipeNoteText.Text = Strings.T("settings_pipe_note");
@@ -141,6 +143,7 @@ public sealed partial class SettingsPage : Page
                 "gvisor" => 2,
                 _ => 0, // default "mixed"
             };
+            TunIpv6Switch.IsOn = _current.TunIpv6;
             SetServiceControlsEnabled(true);
             ServiceText.Text = Strings.T("settings_connected_note");
         }
@@ -250,6 +253,7 @@ public sealed partial class SettingsPage : Page
         GeositeUrlBox.IsEnabled = enabled;
         SaveDnsButton.IsEnabled = enabled;
         TunStackBox.IsEnabled = enabled;
+        TunIpv6Switch.IsEnabled = enabled;
     }
 
     private void OnUiSettingToggled(object sender, RoutedEventArgs e)
@@ -341,6 +345,7 @@ public sealed partial class SettingsPage : Page
                 ? (string.IsNullOrWhiteSpace(GeositeUrlBox.Text) ? null : GeositeUrlBox.Text.Trim())
                 : _current.GeositeUrl,
             TunStack = (TunStackBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "mixed",
+            TunIpv6 = TunIpv6Switch.IsOn,
             LastProfileId = _current.LastProfileId,
             LastMode = _current.LastMode,
         };

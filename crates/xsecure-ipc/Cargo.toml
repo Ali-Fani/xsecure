@@ -1,6 +1,6 @@
 [package]
 name = "xsecure-ipc"
-version = "0.1.8"
+version = "0.1.9"
 description = "Newline-delimited JSON IPC envelopes for xsecure"
 edition.workspace = true
 license.workspace = true

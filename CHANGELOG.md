@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.9-alpha.1] - 2026-12-18
+
+Component versions: `service 0.1.9`, `ui 0.1.9`, `extension 0.1.9`.
+
+### Added
+- Opt-in **Enable IPv6 in TUN mode** (`tun_ipv6`) toggle in Settings (EN/FA) and `xsecure tun-ipv6 [on|off]` CLI command, restarting TUN live when toggled while connected.
+
+### Fixed
+- Defaulted TUN mode to IPv4-only (`dns.strategy = "ipv4_only"`, IPv6 blocked via `strict_route`) so dual-stack / Cloudflare sites (such as `myip.com` and `whatismyipaddress.com`) no longer fail TLS handshakes on IPv4-only proxy servers.
+
 ## [0.1.8-alpha.1] - 2026-12-18
 
 Component versions: `service 0.1.8`, `ui 0.1.8`, `extension 0.1.8`.

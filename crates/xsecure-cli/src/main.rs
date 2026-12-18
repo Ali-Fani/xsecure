@@ -26,7 +26,7 @@ const USAGE: &str = "usage: xsecure status | list | import <file> | export <id> 
        xsecure add-openconnect <host[:port]> [--protocol anyconnect|gp|fortinet|pulse|nc|f5|array] [--user <u>] [--pass <p>] [--authgroup <g>] [--servercert <pin>] [--name <n>]
        xsecure subs add <name> <url> [user-agent] | subs list | subs remove <id> | subs refresh [id]
        xsecure ping [id...] | urltest [id...] | killswitch on|off|status | proxy-port [auto|<1024-65535>]
-       xsecure tun-stack [mixed|system|gvisor]
+       xsecure tun-stack [mixed|system|gvisor] | tun-ipv6 [on|off]
        xsecure match <host> | route-add <exact|suffix|keyword> <domain> | connections | logs [limit]
        xsecure version | --version | -V";
 
@@ -605,6 +605,20 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         ["tun-stack", other] => {
             return Err(format!("unknown tun stack '{other}': expected 'mixed', 'system', or 'gvisor'"));
+        }
+        ["tun-ipv6"] => {
+            let s: ipc::Settings = parse(Client::open()?.call("settings.get", json!({}))?)?;
+            println!("tun ipv6: {}", if s.tun_ipv6 { "on" } else { "off" });
+        }
+        ["tun-ipv6", v @ ("on" | "off")] => {
+            let mut c = Client::open()?;
+            let mut s: ipc::Settings = parse(c.call("settings.get", json!({}))?)?;
+            s.tun_ipv6 = *v == "on";
+            c.call("settings.set", serde_json::to_value(s).unwrap())?;
+            println!("tun ipv6: {v}");
+        }
+        ["tun-ipv6", other] => {
+            return Err(format!("unknown tun-ipv6 value '{other}': expected 'on' or 'off'"));
         }
         ["match", host] => {
             let r: ipc::RouteMatchResult = parse(Client::open()?.call("routing.match", json!({ "host": host }))?)?;

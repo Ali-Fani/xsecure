@@ -293,6 +293,7 @@ public sealed class Settings
     public string? LastProfileId { get; set; }
     public string? LastMode { get; set; }
     public string? TunStack { get; set; }
+    public bool TunIpv6 { get; set; }
 }
 
 public sealed class ConnectionInfo

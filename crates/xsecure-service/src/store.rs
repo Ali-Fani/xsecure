@@ -74,6 +74,8 @@ pub struct Settings {
     pub last_mode: Option<xsecure_ipc::Mode>,
     #[serde(default = "xsecure_ipc::default_tun_stack")]
     pub tun_stack: String,
+    #[serde(default)]
+    pub tun_ipv6: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +92,7 @@ impl Default for Settings {
             last_profile_id: None,
             last_mode: None,
             tun_stack: xsecure_ipc::default_tun_stack(),
+            tun_ipv6: false,
         }
     }
 }
@@ -108,6 +111,7 @@ impl From<&Settings> for xsecure_ipc::Settings {
             last_profile_id: s.last_profile_id.clone(),
             last_mode: s.last_mode,
             tun_stack: s.tun_stack.clone(),
+            tun_ipv6: s.tun_ipv6,
         }
     }
 }

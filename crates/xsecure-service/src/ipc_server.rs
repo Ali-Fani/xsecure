@@ -536,12 +536,17 @@ fn monitor(sh: &Shared) {
                     let settings = inner.store.settings();
                     let ks = settings.kill_switch;
                     let allow_lan = settings.allow_lan;
+                    let tun_ipv6_wanted = settings.tun_ipv6;
                     let mode = inner.mode;
                     let mixed_port = inner.mixed_port;
                     let active_profile_id = inner.active_profile_id.clone();
                     let tun_ipv6 = inner.sup.as_ref().is_some_and(Supervisor::tun_ipv6);
                     let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
-                    let warn = if !tun_ipv6 { Some(ipv6_unavailable_warning().to_string()) } else { inner.warning.clone() };
+                    let warn = if mode == Some(ipc::Mode::Tun) && tun_ipv6_wanted && !tun_ipv6 {
+                        Some(ipv6_unavailable_warning().to_string())
+                    } else {
+                        inner.warning.clone()
+                    };
                     inner.warning = warn.clone();
                     Some((
                         2u8,
@@ -1656,7 +1661,7 @@ fn start_engine_lifecycle(
         local_dns: settings.local_dns.clone(),
         rule_set_urls,
         cancel: my_cancel.clone(),
-        prefer_ipv4_tun: sh.ipv6_tun_failed.load(Ordering::SeqCst) || netif::windows_ipv6_disabled(),
+        prefer_ipv4_tun: !settings.tun_ipv6 || sh.ipv6_tun_failed.load(Ordering::SeqCst) || netif::windows_ipv6_disabled(),
         tun_stack: settings.tun_stack.parse().unwrap_or_default(),
     };
 
@@ -1852,13 +1857,13 @@ fn start_engine_lifecycle(
                 return Err("connection cancelled".into());
             }
             let tun_ipv6 = s.tun_ipv6();
-            if p.mode == ipc::Mode::Tun {
+            if p.mode == ipc::Mode::Tun && settings.tun_ipv6 {
                 sh.ipv6_tun_failed.store(!tun_ipv6, Ordering::SeqCst);
             }
             let tun_name = s.tun_name().to_string();
             let mixed_port = s.mixed_port();
             let mut warnings = Vec::new();
-            if !tun_ipv6 {
+            if p.mode == ipc::Mode::Tun && settings.tun_ipv6 && !tun_ipv6 {
                 warnings.push(ipv6_unavailable_warning().to_string());
             }
             if p.mode == ipc::Mode::Tun && !split.apps.is_empty() {
@@ -2028,8 +2033,12 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             last_profile_id: p.last_profile_id.or(prev.last_profile_id),
             last_mode: p.last_mode.or(prev.last_mode),
             tun_stack,
+            tun_ipv6: p.tun_ipv6,
         };
         inner.store.set_settings(next.clone()).map_err(io_err)?;
+        if next.tun_ipv6 && !prev.tun_ipv6 {
+            sh.ipv6_tun_failed.store(false, Ordering::SeqCst);
+        }
         if !next.kill_switch && sh.ks_active.load(Ordering::SeqCst) {
             // Also when disconnected: clears filters left behind by a crash in production.
             match KillSwitch::disable() {
@@ -2043,10 +2052,11 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             }
         }
         log_info!(
-            "settings saved (kill_switch={}, allow_lan={}, proxy_port={:?})",
+            "settings saved (kill_switch={}, allow_lan={}, proxy_port={:?}, tun_ipv6={})",
             next.kill_switch,
             next.allow_lan,
-            next.proxy_port
+            next.proxy_port,
+            next.tun_ipv6
         );
         let connected = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
         let tun = inner.mode == Some(ipc::Mode::Tun);
@@ -2063,7 +2073,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             || prev.local_dns != next.local_dns
             || prev.geoip_url != next.geoip_url
             || prev.geosite_url != next.geosite_url
-            || (inner.mode == Some(ipc::Mode::Tun) && prev.tun_stack != next.tun_stack)
+            || (inner.mode == Some(ipc::Mode::Tun) && (prev.tun_stack != next.tun_stack || prev.tun_ipv6 != next.tun_ipv6))
             || (inner.mode == Some(ipc::Mode::SystemProxy) && prev.proxy_port != next.proxy_port);
         let restarted = if connected && engine_changed {
             if let Some(target_params) = inner.connected_target.clone() {
