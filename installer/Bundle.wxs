@@ -1,21 +1,48 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: MIT -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
-  <Bundle Name="xsecure"
+  <Bundle Name="XSecure"
           Version="$(var.ProductVersion)"
-          Manufacturer="xsecure"
+          Manufacturer="XSecure"
           UpgradeCode="B9E38E4F-5C2D-4F0B-8E7C-2D3F4A5B6C7D"
           IconSourceFile="$(var.IconPath)">
 
-    <!-- Launch through explorer.exe so Xsecure.App runs unelevated even after an elevated setup -->
+    <!-- Launch through explorer.exe so xsecure-ui runs unelevated even after an elevated setup -->
     <Variable Name="LaunchTarget"
               Value="[WindowsFolder]explorer.exe"
               Type="formatted" />
     <Variable Name="LaunchArguments"
-              Value="&quot;[ProgramFiles64Folder]xsecure\Xsecure.App.exe&quot;"
+              Value="&quot;[ProgramFiles64Folder]xsecure\xsecure-ui.exe&quot;"
               Type="formatted" />
+
+    <!-- Detect Evergreen WebView2 Runtime without inflating offline setup.exe size -->
+    <util:RegistrySearch Id="WebView2Wow64Version"
+                         Root="HKLM"
+                         Key="SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                         Value="pv"
+                         Bitness="always64"
+                         Variable="WebView2Wow64Version"
+                         Result="value" />
+    <util:RegistrySearch Id="WebView2NativeVersion"
+                         Root="HKLM"
+                         Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                         Value="pv"
+                         Bitness="always64"
+                         Variable="WebView2NativeVersion"
+                         Result="value" />
+    <util:RegistrySearch Id="WebView2UserVersion"
+                         Root="HKCU"
+                         Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                         Value="pv"
+                         Variable="WebView2UserVersion"
+                         Result="value" />
+
+    <bal:Condition Message="Microsoft Edge WebView2 Runtime is required to run XSecure. Install the Evergreen WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and run this installer again.">
+      (WebView2Wow64Version AND WebView2Wow64Version &lt;&gt; "0.0.0.0") OR (WebView2NativeVersion AND WebView2NativeVersion &lt;&gt; "0.0.0.0") OR (WebView2UserVersion AND WebView2UserVersion &lt;&gt; "0.0.0.0")
+    </bal:Condition>
 
     <BootstrapperApplication>
       <bal:WixStandardBootstrapperApplication

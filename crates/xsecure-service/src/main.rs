@@ -45,13 +45,13 @@ mod win {
     use windows_service::{define_windows_service, service_dispatcher};
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use xsecure_service::ipc_server::{Config, DEFAULT_PIPE, Server, ServerHandle};
-    use xsecure_service::killswitch::KillSwitch;
+    use xsecure_service::platform::{host, killswitch, secrets, transport};
     use xsecure_service::service_ctl;
     use xsecure_service::store::Store;
     use xsecure_service::{log, log_error, log_info, log_warn};
 
     const NAME: &str = "xsecure";
-    const USAGE: &str = "usage: xsecure-service [--version | -V | --console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --install [--start] [--auto] [--engine-dir <path>] [--install-dir <path>] | --start | --stop | --uninstall [--install-dir <path>] | --status | --cleanup-killswitch | --killswitch-status]";
+    const USAGE: &str = "usage: xsecure-service [--version | -V | --console [--engine-dir <path>] [--state-dir <path>] [--log-dir <path>] | --user-mode [--pipe <name>] [--state-dir <path>] [--engine-dir <path>] [--log-dir <path>] [--parent-pid <pid>] | --install [--start] [--auto] [--engine-dir <path>] [--install-dir <path>] | --start | --stop | --uninstall [--install-dir <path>] | --status | --cleanup-killswitch | --killswitch-status]";
 
     define_windows_service!(ffi_service_main, service_main);
 
@@ -73,6 +73,15 @@ mod win {
                     1
                 }
             });
+        } else if args[0] == "--user-mode" {
+            std::process::exit(match user_mode(&args[1..]) {
+                Ok(()) => 0,
+                Err(e) => {
+                    log_error!("user mode failed: {e}");
+                    eprintln!("error: {e}");
+                    1
+                }
+            });
         } else if args == ["--cleanup-killswitch"] {
             std::process::exit(match cleanup_killswitch() {
                 Ok(()) => 0,
@@ -82,7 +91,7 @@ mod win {
                 }
             });
         } else if args == ["--killswitch-status"] {
-            std::process::exit(match KillSwitch::describe() {
+            std::process::exit(match killswitch::describe() {
                 Ok(lines) => {
                     lines.iter().for_each(|l| println!("{l}"));
                     0
@@ -116,10 +125,10 @@ mod win {
         // Logged too: this is the recovery path after a crash, so it belongs in the same file the
         // crash did not get to write.
         log::init(&log::default_dir(), true);
-        let before = KillSwitch::filter_count()?;
+        let before = killswitch::filter_count()?;
         log_info!("kill switch cleanup: {before} filter(s) before");
-        KillSwitch::cleanup_stale()?;
-        let after = KillSwitch::filter_count();
+        killswitch::cleanup_stale()?;
+        let after = killswitch::filter_count();
         log_info!("kill switch cleanup: {after:?} filter(s) after");
         println!("kill switch filters before: {before}");
         println!("kill switch filters after: {}", after?);
@@ -134,7 +143,7 @@ mod win {
             log_info!("startup: kill switch is on, leaving any existing filters in place");
             return;
         }
-        match KillSwitch::cleanup_stale() {
+        match killswitch::cleanup_stale() {
             Ok(()) => log_info!("startup: kill switch is off, stale filters removed"),
             Err(e) => {
                 log_warn!("startup: kill switch cleanup failed: {e}");
@@ -143,8 +152,7 @@ mod win {
     }
 
     fn exe_engine_dir() -> std::io::Result<PathBuf> {
-        let exe = std::env::current_exe()?;
-        Ok(exe.parent().map(|p| p.join("engines")).unwrap_or_default())
+        host::exe_engine_dir()
     }
 
     static CONSOLE_STOP: OnceLock<ServerHandle> = OnceLock::new();
@@ -184,10 +192,7 @@ mod win {
         log_info!("state dir: {}", store.dir().display());
         log_info!("log dir: {}", log_dir.display());
         startup_killswitch(&store);
-        let server = match Server::new(
-            store,
-            Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: true, engine_dir: engine_dir.clone() },
-        ) {
+        let server = match Server::new(store, Config::privileged(DEFAULT_PIPE.into(), true, engine_dir.clone())) {
             Ok(s) => s,
             Err(e) => {
                 log_error!("cannot create the service pipe {DEFAULT_PIPE}: {e}");
@@ -202,6 +207,63 @@ mod win {
         server.run()?;
         log_info!("server loop returned, engine stopping");
         println!("stopped");
+        Ok(())
+    }
+
+    fn user_mode(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut pipe, mut state_dir, mut engine_dir, mut log_dir, mut parent_pid) =
+            (None, None, None, None, None);
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let v = it.next().ok_or("missing value")?;
+            match a.as_str() {
+                "--pipe" => pipe = Some(v.to_string()),
+                "--state-dir" => state_dir = Some(PathBuf::from(v)),
+                "--engine-dir" => engine_dir = Some(PathBuf::from(v)),
+                "--log-dir" => log_dir = Some(PathBuf::from(v)),
+                "--parent-pid" => {
+                    let pid: u32 = v.parse().map_err(|_| format!("invalid --parent-pid: {v}"))?;
+                    if pid == 0 {
+                        return Err("invalid --parent-pid: 0".into());
+                    }
+                    parent_pid = Some(pid);
+                }
+                _ => return Err(format!("unknown argument {a}").into()),
+            }
+        }
+        let pipe_name = pipe.unwrap_or_else(|| host::default_user_pipe(parent_pid));
+        transport::validate_pipe_name(&pipe_name)?;
+        let engine_dir = match engine_dir {
+            Some(d) => d,
+            None => exe_engine_dir()?,
+        };
+        let state_dir = match state_dir {
+            Some(d) => d,
+            None => secrets::default_user_state_dir()?,
+        };
+        let store = Store::open_user(state_dir)?;
+        let log_dir = log_dir.unwrap_or_else(|| store.dir().join("logs"));
+        log::init(&log_dir, false);
+        log_info!("xsecure-service {} starting in user mode (System Proxy only)", env!("CARGO_PKG_VERSION"));
+        log_info!("pipe: {pipe_name}");
+        log_info!("engine dir: {}", engine_dir.display());
+        log_info!("state dir: {}", store.dir().display());
+        if let Some(pid) = parent_pid {
+            log_info!("parent watchdog armed for pid {pid}");
+        }
+        let server = Server::new(store, Config::user_mode(pipe_name.clone(), engine_dir))?;
+        let handle = server.handle();
+        let _ = CONSOLE_STOP.set(handle.clone());
+        // SAFETY: on_ctrl matches PHANDLER_ROUTINE.
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+        let stop_handle = handle.clone();
+        host::spawn_parent_watchdog(parent_pid, true, move || {
+            log_info!("parent process exited or stdin closed; stopping user-mode service");
+            stop_handle.stop();
+        });
+        log_info!("user-mode server listening on {pipe_name}");
+        server.run()?;
+        log_info!("user-mode server stopped cleanly");
         Ok(())
     }
 
@@ -251,7 +313,7 @@ mod win {
             startup_killswitch(&store);
             let engine_dir = exe_engine_dir()?;
             log_info!("engine dir: {}", engine_dir.display());
-            Ok(Server::new(store, Config { pipe_name: DEFAULT_PIPE.into(), dev_owner_access: false, engine_dir })?)
+            Ok(Server::new(store, Config::privileged(DEFAULT_PIPE.into(), false, engine_dir))?)
         })();
         let server = match started {
             Ok(s) => s,

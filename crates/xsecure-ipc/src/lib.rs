@@ -1,13 +1,16 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT OR GPL-2.0-or-later
 
-//! IPC message types, shared by the service and any Rust client.
+//! Pure IPC message types, shared by the service and any Rust client.
 //!
-//! Transport is a local pipe carrying newline-delimited JSON, per ADR 0003
-//! (`docs/adr/0003-rust-core-privileged-service.md`).
+//! Transport is a local pipe (or Unix domain socket on macOS/Linux) carrying
+//! newline-delimited JSON, per ADR 0003 and ADR 0011.
+
+pub mod split;
+
+pub use split::{AppMatch, AppRoute, DomainMatch, RouteTarget, SplitMode, SplitTunnel};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use xsecure_core::{Profile, SplitTunnel};
 
 /// Protocol major version exchanged on connect.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -56,11 +59,71 @@ pub struct HelloParams {
     pub protocol_version: u32,
 }
 
+/// Runtime privilege mode reported by `hello`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    #[default]
+    PrivilegedDaemon,
+    UserMode,
+}
+
+/// Capabilities available on the connected service instance.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub system_proxy: bool,
+    #[serde(default)]
+    pub tun: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub kernel_tunnels: bool,
+    #[serde(default)]
+    pub auto_connect: bool,
+    #[serde(default)]
+    pub live_server_switch: bool,
+}
+
+impl Capabilities {
+    /// Full capability set exposed by the privileged system daemon.
+    pub fn privileged_default() -> Self {
+        Self {
+            system_proxy: true,
+            tun: true,
+            kill_switch: true,
+            kernel_tunnels: true,
+            auto_connect: true,
+            live_server_switch: true,
+        }
+    }
+
+    /// Restricted capability set exposed by `--user-mode`.
+    pub fn user_mode() -> Self {
+        Self {
+            system_proxy: true,
+            tun: false,
+            kill_switch: false,
+            kernel_tunnels: false,
+            auto_connect: false,
+            live_server_switch: true,
+        }
+    }
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloResult {
     pub protocol_version: u32,
     pub service_version: String,
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+    #[serde(default)]
+    pub platform: String,
 }
 
 /// What any interactive user may see about a profile. Never credentials, keys or uuids.
@@ -78,25 +141,6 @@ pub struct ProfileSummary {
     pub tcp_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
-}
-
-impl ProfileSummary {
-    pub fn new(id: &str, p: &Profile) -> Self {
-        Self::with_group(id, p, None)
-    }
-
-    pub fn with_group(id: &str, p: &Profile, group: Option<String>) -> Self {
-        Self {
-            id: id.into(),
-            name: p.name.clone(),
-            server: p.server.clone(),
-            port: p.port,
-            protocol: p.protocol_name().into(),
-            group,
-            tcp_only: !p.supports_udp(),
-            engine: Some(p.engine_name().to_string()),
-        }
-    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -131,7 +175,6 @@ pub struct ExportResult {
 pub struct RoutingProfile {
     pub id: String,
     pub name: String,
-    #[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))]
     pub split: SplitTunnel,
 }
 
@@ -170,8 +213,7 @@ pub struct ApplyResult {
 pub struct DomainEditParams {
     #[serde(default)]
     pub id: Option<String>,
-    #[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))]
-    pub domains: Vec<xsecure_core::DomainMatch>,
+    pub domains: Vec<DomainMatch>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -205,6 +247,15 @@ pub struct ConnectParams {
     pub group: Option<String>,
 }
 
+/// Params of `server.switch`: live-switch the active server while connected.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchParams {
+    pub profile_id: String,
+    #[serde(default)]
+    pub flush_connections: bool,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -212,12 +263,14 @@ pub enum State {
     Stopped,
     Starting,
     Running,
+    /// Transitioning traffic to another profile during `server.switch` (kill switch held closed).
+    Switching,
     /// The engine exited unexpectedly and is being restarted (attempt in `detail`).
     Reconnecting,
     Failed,
 }
 
-/// Result of `status` and data of the `state` event.
+/// Result of `status`, `server.switch`, and data of the `state` event.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
@@ -350,12 +403,77 @@ pub struct PingEntry {
 
 /// Data of the `traffic` event, pushed about once a second while running.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Traffic {
     pub up_bps: u64,
     pub down_bps: u64,
     pub up_total: u64,
     pub down_total: u64,
+    #[serde(default)]
+    pub session_up: u64,
+    #[serde(default)]
+    pub session_down: u64,
+    #[serde(default)]
+    pub all_time_up: u64,
+    #[serde(default)]
+    pub all_time_down: u64,
+}
+
+/// Scope for `usage.reset`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageResetScope {
+    Session,
+    AllTime,
+}
+
+/// Params of `usage.reset`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageResetParams {
+    pub scope: UsageResetScope,
+}
+
+/// One UTC calendar day of aggregated traffic and connected duration.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DailyUsage {
+    /// UTC date formatted as `YYYY-MM-DD`.
+    pub date: String,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub duration_secs: u64,
+}
+
+/// Aggregated traffic and connected duration for a single profile.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProfileUsage {
+    pub profile_id: String,
+    pub name: String,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub duration_secs: u64,
+}
+
+/// Secret-free session and all-time usage totals returned by `usage.get`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub session_up_bytes: u64,
+    pub session_down_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_started_unix: Option<u64>,
+    pub session_duration_secs: u64,
+    pub all_time_up_bytes: u64,
+    pub all_time_down_bytes: u64,
+    pub all_time_duration_secs: u64,
+    pub total_sessions: u64,
+    #[serde(default)]
+    pub daily: Vec<DailyUsage>,
+    #[serde(default)]
+    pub by_profile: Vec<ProfileUsage>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -425,6 +543,7 @@ pub fn schema() -> Value {
             "routing.match": m(s::<RouteMatchParams>(), s::<RouteMatchResult>()),
             "connect": m(s::<ConnectParams>(), s::<()>()),
             "disconnect": m(s::<Empty>(), s::<()>()),
+            "server.switch": m(s::<SwitchParams>(), s::<Status>()),
             "subscriptions.add": m(s::<SubscriptionAddParams>(), s::<IdParams>()),
             "subscriptions.list": m(s::<Empty>(), s::<Vec<SubscriptionSummary>>()),
             "subscriptions.remove": m(s::<IdParams>(), s::<()>()),
@@ -432,6 +551,8 @@ pub fn schema() -> Value {
             "settings.get": m(s::<Empty>(), s::<Settings>()),
             "settings.set": m(s::<Settings>(), s::<ApplyResult>()),
             "connections.list": m(s::<Empty>(), s::<Vec<ConnectionInfo>>()),
+            "usage.get": m(s::<Empty>(), s::<UsageStats>()),
+            "usage.reset": m(s::<UsageResetParams>(), s::<UsageStats>()),
             "logs.tail": m(s::<LogsTailParams>(), s::<Vec<LogEntry>>()),
         },
         "events": {
@@ -465,47 +586,82 @@ mod tests {
     }
 
     #[test]
-    fn summary_has_no_secrets() {
-        let p = xsecure_core::parse_link("trojan://hunter2-SECRET@example.com:443#t").unwrap();
-        let json = serde_json::to_string(&ProfileSummary::new("id1", &p)).unwrap();
-        assert!(!json.contains("hunter2-SECRET"), "{json}");
-        assert!(json.contains(r#""protocol":"trojan""#));
-        assert!(json.contains(r#""tcp_only":false"#));
-        assert!(json.contains(r#""engine":"sing-box""#));
+    fn hello_result_defaults_new_fields_for_legacy_services() {
+        let legacy: HelloResult = serde_json::from_value(json!({
+            "protocol_version": 1,
+            "service_version": "0.1.9"
+        }))
+        .expect("deserialize legacy HelloResult");
+        assert_eq!(legacy.runtime_mode, RuntimeMode::PrivilegedDaemon);
+        assert_eq!(legacy.capabilities, Capabilities::default());
+        assert!(legacy.platform.is_empty());
 
-        let tor = xsecure_core::parse_link("tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20SECRET-BRIDGE#tor").unwrap();
-        let tor_summary = ProfileSummary::new("id2", &tor);
-        assert!(tor_summary.tcp_only);
-        assert_eq!(tor_summary.engine.as_deref(), Some("tor"));
-        let tor_json = serde_json::to_string(&tor_summary).unwrap();
-        assert!(!tor_json.contains("SECRET-BRIDGE"), "{tor_json}");
+        let modern = HelloResult {
+            protocol_version: PROTOCOL_VERSION,
+            service_version: "0.2.0".into(),
+            runtime_mode: RuntimeMode::UserMode,
+            capabilities: Capabilities::user_mode(),
+            platform: "windows".into(),
+        };
+        let encoded = serde_json::to_value(&modern).unwrap();
+        assert_eq!(encoded["runtime_mode"], "user_mode");
+        assert_eq!(encoded["capabilities"]["system_proxy"], true);
+        assert_eq!(encoded["capabilities"]["tun"], false);
+        assert_eq!(encoded["platform"], "windows");
+    }
 
-        let ps = xsecure_core::parse_link("psiphon://US?sponsor=SPONSOR-SECRET#psi").unwrap();
-        let ps_summary = ProfileSummary::new("id3", &ps);
-        assert!(ps_summary.tcp_only);
-        assert_eq!(ps_summary.engine.as_deref(), Some("psiphon"));
-        let ps_json = serde_json::to_string(&ps_summary).unwrap();
-        assert!(!ps_json.contains("SPONSOR-SECRET"), "{ps_json}");
+    #[test]
+    fn traffic_defaults_usage_counters_and_round_trips() {
+        let legacy: Traffic = serde_json::from_value(json!({
+            "up_bps": 100,
+            "down_bps": 200,
+            "up_total": 300,
+            "down_total": 400
+        }))
+        .expect("deserialize legacy Traffic");
+        assert_eq!(legacy.session_up, 0);
+        assert_eq!(legacy.session_down, 0);
+        assert_eq!(legacy.all_time_up, 0);
+        assert_eq!(legacy.all_time_down, 0);
+    }
 
-        let ovpn = xsecure_core::parse_link("openvpn://secretuser:secretpass@vpn.example.com:1194?proto=udp#ovpn").unwrap();
-        let ovpn_summary = ProfileSummary::new("id4", &ovpn);
-        assert!(!ovpn_summary.tcp_only);
-        assert_eq!(ovpn_summary.engine.as_deref(), Some("kernel-tunnel"));
-        let ovpn_json = serde_json::to_string(&ovpn_summary).unwrap();
-        assert!(!ovpn_json.contains("secretpass"), "{ovpn_json}");
-
-        let ike = xsecure_core::parse_link("ikev2://ikeuser:ikepass@ike.example.com:500#ike").unwrap();
-        let ike_summary = ProfileSummary::new("id5", &ike);
-        assert!(!ike_summary.tcp_only);
-        assert_eq!(ike_summary.engine.as_deref(), Some("kernel-tunnel"));
-        let ike_json = serde_json::to_string(&ike_summary).unwrap();
-        assert!(!ike_json.contains("ikepass"), "{ike_json}");
+    #[test]
+    fn usage_stats_round_trips() {
+        let stats = UsageStats {
+            session_up_bytes: 12,
+            session_down_bytes: 34,
+            session_started_unix: Some(1_700_000_000),
+            session_duration_secs: 60,
+            all_time_up_bytes: 1200,
+            all_time_down_bytes: 3400,
+            all_time_duration_secs: 6000,
+            total_sessions: 5,
+            daily: vec![DailyUsage {
+                date: "2026-12-18".into(),
+                up_bytes: 100,
+                down_bytes: 200,
+                duration_secs: 120,
+            }],
+            by_profile: vec![ProfileUsage {
+                profile_id: "p1".into(),
+                name: "Fast Node".into(),
+                up_bytes: 100,
+                down_bytes: 200,
+                duration_secs: 120,
+            }],
+        };
+        let encoded = serde_json::to_string(&stats).unwrap();
+        let decoded: UsageStats = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(stats, decoded);
     }
 
     #[test]
     fn enums_use_snake_case() {
         assert_eq!(serde_json::to_string(&Mode::SystemProxy).unwrap(), r#""system_proxy""#);
         assert_eq!(serde_json::to_string(&State::Running).unwrap(), r#""running""#);
+        assert_eq!(serde_json::to_string(&State::Switching).unwrap(), r#""switching""#);
+        assert_eq!(serde_json::to_string(&RuntimeMode::UserMode).unwrap(), r#""user_mode""#);
+        assert_eq!(serde_json::to_string(&UsageResetScope::AllTime).unwrap(), r#""all_time""#);
     }
 
     #[test]

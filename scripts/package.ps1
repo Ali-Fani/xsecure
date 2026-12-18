@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Stages binaries, verified engines, extensions, and licenses, and produces release artifacts
-# in dist/ (MSI + setup.exe via WiX v5, portable .zip, extension .zips, and SHA256SUMS.txt).
+# in dist/ (MSI + setup.exe via WiX v5, optional Ed25519 updater manifests, portable .zip,
+# extension .zips, and SHA256SUMS.txt).
 [CmdletBinding()]
 param(
     [string]$Version = '',
@@ -12,7 +13,11 @@ param(
     [string]$SignPfxPath = '',
     [string]$SignPfxPassword = '',
     [string]$TimestampUrl = 'http://timestamp.digicert.com',
-    [switch]$RequireSigning
+    [switch]$RequireSigning,
+    [string]$TauriSigningKey = '',
+    [string]$TauriSigningKeyPassword = '',
+    [string]$ReleaseNotes = '',
+    [switch]$RequireTauriSigning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,13 +104,41 @@ $releaseVer = if ($Version.Trim() -ne '') {
 $extVer = $versions['extension']
 $msiVer = To-MsiVersion $releaseVer
 
-$effectiveDsn = if ($SentryDsn.Trim() -ne '') { $SentryDsn.Trim() } elseif ($env:SENTRY_DSN) { $env:SENTRY_DSN.Trim() } else { '' }
+$effectiveDsn = if ($SentryDsn.Trim() -ne '') {
+    $SentryDsn.Trim()
+} elseif ($env:XSECURE_SENTRY_DSN) {
+    $env:XSECURE_SENTRY_DSN.Trim()
+} elseif ($env:SENTRY_DSN) {
+    $env:SENTRY_DSN.Trim()
+} else {
+    ''
+}
+
+$effectiveTauriKey = if ($TauriSigningKey.Trim() -ne '') {
+    $TauriSigningKey
+} elseif ($env:TAURI_SIGNING_PRIVATE_KEY) {
+    $env:TAURI_SIGNING_PRIVATE_KEY
+} else {
+    ''
+}
+$effectiveTauriKeyPassword = if ($TauriSigningKeyPassword -ne '') {
+    $TauriSigningKeyPassword
+} elseif ($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+} else {
+    ''
+}
+if ($RequireTauriSigning -and $effectiveTauriKey.Trim() -eq '') {
+    throw "-RequireTauriSigning was set, but TAURI_SIGNING_PRIVATE_KEY / -TauriSigningKey is empty."
+}
 
 # 2. Fetch pinned remote engines.
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'fetch-engines.ps1')
 if ($LASTEXITCODE -ne 0) { throw "fetch-engines.ps1 failed." }
 
-# 3. Build local engines, Rust binaries, WinUI app, and browser extensions.
+# 3. Build local engines, Rust binaries, Tauri desktop UI, and browser extensions.
+$desktopDir    = Join-Path $repo 'ui\desktop'
+$tauriManifest = Join-Path $desktopDir 'src-tauri\Cargo.toml'
 if (-not $SkipBuild) {
     $localArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'build-local-engines.ps1'))
     if ($IncludePsiphon) { $localArgs += '-IncludePsiphon' }
@@ -118,13 +151,36 @@ if (-not $SkipBuild) {
         & cargo build --workspace --release --locked
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
 
-        $csproj = Join-Path $repo 'ui\windows\Xsecure.App\Xsecure.App.csproj'
-        $dotnetArgs = @('build', $csproj, '-p:Platform=x64', '-c', 'Release')
-        if ($effectiveDsn -ne '') {
-            $dotnetArgs += "-p:SentryDsn=$effectiveDsn"
+        Push-Location $desktopDir
+        try {
+            & npm ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed in ui/desktop." }
+            & npm run build
+            if ($LASTEXITCODE -ne 0) { throw "npm run build failed in ui/desktop." }
+        } finally {
+            Pop-Location
         }
-        & dotnet @dotnetArgs
-        if ($LASTEXITCODE -ne 0) { throw "dotnet build Release failed." }
+
+        $prevSentryDsn = $env:XSECURE_SENTRY_DSN
+        $prevTauriKey  = $env:TAURI_SIGNING_PRIVATE_KEY
+        $prevTauriPw   = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+        try {
+            if ($effectiveDsn -ne '') {
+                $env:XSECURE_SENTRY_DSN = $effectiveDsn
+            }
+            if ($effectiveTauriKey.Trim() -ne '') {
+                $env:TAURI_SIGNING_PRIVATE_KEY = $effectiveTauriKey
+                if ($effectiveTauriKeyPassword -ne '') {
+                    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $effectiveTauriKeyPassword
+                }
+            }
+            & cargo build --manifest-path $tauriManifest --release --locked --features tauri/custom-protocol
+            if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed for xsecure-ui." }
+        } finally {
+            $env:XSECURE_SENTRY_DSN = $prevSentryDsn
+            $env:TAURI_SIGNING_PRIVATE_KEY = $prevTauriKey
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $prevTauriPw
+        }
 
         & node (Join-Path $repo 'extensions\browser\build.mjs')
         if ($LASTEXITCODE -ne 0) { throw "extension build failed." }
@@ -140,13 +196,13 @@ if (-not $SkipBuild) {
 }
 
 # Verify required build outputs exist.
-$rustRelease = Join-Path $repo 'target\release'
-$uiRelease   = Join-Path $repo 'ui\windows\Xsecure.App\bin\Release\net8.0-windows10.0.19041.0\win-x64'
+$rustRelease  = Join-Path $repo 'target\release'
+$tauriRelease = Join-Path $desktopDir 'src-tauri\target\release'
 foreach ($req in @(
     (Join-Path $rustRelease 'xsecure-service.exe'),
     (Join-Path $rustRelease 'xsecure.exe'),
     (Join-Path $rustRelease 'xsecure-native-host.exe'),
-    (Join-Path $uiRelease 'Xsecure.App.exe'),
+    (Join-Path $tauriRelease 'xsecure-ui.exe'),
     (Join-Path $repo 'engines\bin\sing-box.exe')
 )) {
     if (-not (Test-Path -LiteralPath $req)) {
@@ -157,7 +213,6 @@ foreach ($req in @(
 # 4. Prepare clean dist/ and staging layout.
 $distDir     = Join-Path $repo 'dist'
 $stageDir    = Join-Path $distDir 'staging'
-$runtimeDir  = Join-Path $stageDir 'ui-runtime'
 $stageEng    = Join-Path $stageDir 'engines'
 $stageLic    = Join-Path $stageDir 'licenses'
 $portableDir = Join-Path $distDir "portable\xsecure-$releaseVer-win-x64"
@@ -166,19 +221,13 @@ foreach ($d in @($stageDir, (Join-Path $distDir 'portable'))) {
     if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
 }
 Get-ChildItem -Path $distDir -File -ErrorAction SilentlyContinue | Remove-Item -Force
-New-Item -ItemType Directory -Force -Path $stageDir, $runtimeDir, $stageEng, $stageLic, $portableDir | Out-Null
+New-Item -ItemType Directory -Force -Path $stageDir, $stageEng, $stageLic, $portableDir | Out-Null
 
-# Stage Rust binaries.
+# Stage Rust service/CLI/native-host binaries and Tauri desktop UI executable.
 foreach ($exe in @('xsecure-service.exe', 'xsecure.exe', 'xsecure-native-host.exe')) {
     Copy-Item -LiteralPath (Join-Path $rustRelease $exe) -Destination (Join-Path $stageDir $exe) -Force
 }
-
-# Stage WinUI executable + self-contained runtime (keep Xsecure.App.exe separate from ui-runtime/ for WiX).
-Copy-Item -LiteralPath (Join-Path $uiRelease 'Xsecure.App.exe') -Destination (Join-Path $stageDir 'Xsecure.App.exe') -Force
-Get-ChildItem -LiteralPath $uiRelease | Where-Object { $_.Name -ne 'Xsecure.App.exe' -and $_.Extension -ne '.pdb' } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $runtimeDir $_.Name) -Recurse -Force
-}
-Get-ChildItem -LiteralPath $runtimeDir -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+Copy-Item -LiteralPath (Join-Path $tauriRelease 'xsecure-ui.exe') -Destination (Join-Path $stageDir 'xsecure-ui.exe') -Force
 
 # Stage verified engines.
 $enginesBin = Join-Path $repo 'engines\bin'
@@ -188,9 +237,11 @@ Get-ChildItem -LiteralPath $enginesBin -File | Where-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageEng $_.Name) -Force
 }
 
-# Stage licenses + NOTICE.
+# Stage licenses + NOTICE (exclude any standalone Windows App SDK license file).
 Copy-Item -LiteralPath (Join-Path $repo 'NOTICE') -Destination (Join-Path $stageDir 'NOTICE') -Force
-Get-ChildItem -LiteralPath (Join-Path $repo 'licenses') | Copy-Item -Destination $stageLic -Recurse -Force
+Get-ChildItem -LiteralPath (Join-Path $repo 'licenses') | Where-Object {
+    $_.Name -notmatch '(?i)win(?:dows)?appsdk'
+} | Copy-Item -Destination $stageLic -Recurse -Force
 
 # Generate MSI-installed native messaging manifests pointing to Program Files.
 $installHostPath = 'C:\Program Files\xsecure\xsecure-native-host.exe'
@@ -214,7 +265,7 @@ $firefoxManifest = ([ordered]@{
 
 if ($signEnabled) {
     foreach ($bin in @(
-        (Join-Path $stageDir 'Xsecure.App.exe'),
+        (Join-Path $stageDir 'xsecure-ui.exe'),
         (Join-Path $stageDir 'xsecure-service.exe'),
         (Join-Path $stageDir 'xsecure.exe'),
         (Join-Path $stageDir 'xsecure-native-host.exe')
@@ -223,13 +274,13 @@ if ($signEnabled) {
     }
 }
 
-# 5. Build portable .zip (flat layout).
-Copy-Item -LiteralPath (Join-Path $stageDir 'Xsecure.App.exe') -Destination $portableDir -Force
+# 5. Build portable .zip (flat layout + portable marker for updater install-mode detection).
+Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure-ui.exe') -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure-service.exe') -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure.exe') -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $stageDir 'xsecure-native-host.exe') -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $stageDir 'NOTICE') -Destination $portableDir -Force
-Get-ChildItem -LiteralPath $runtimeDir | Copy-Item -Destination $portableDir -Recurse -Force
+[System.IO.File]::WriteAllText((Join-Path $portableDir 'xsecure.portable'), '', $utf8NoBom)
 Copy-Item -LiteralPath $stageEng -Destination (Join-Path $portableDir 'engines') -Recurse -Force
 Copy-Item -LiteralPath $stageLic -Destination (Join-Path $portableDir 'licenses') -Recurse -Force
 $portableScripts = Join-Path $portableDir 'scripts'
@@ -252,7 +303,7 @@ if (-not $PortableOnly) {
         throw "WiX v5 CLI ('wix') not found on PATH. Install via 'dotnet tool install --global wix --version 5.0.2' or pass -PortableOnly."
     }
 
-    $iconPath   = Join-Path $repo 'ui\windows\Xsecure.App\Assets\xsecure.ico'
+    $iconPath   = Join-Path $desktopDir 'src-tauri\icons\icon.ico'
     $licenseRtf = Join-Path $stageLic 'EULA.rtf'
     $msiOut     = Join-Path $distDir "xsecure-$releaseVer-win-x64.msi"
     $setupOut   = Join-Path $distDir "xsecure-$releaseVer-win-x64-setup.exe"
@@ -273,6 +324,7 @@ if (-not $PortableOnly) {
     & wix build (Join-Path $repo 'installer\Bundle.wxs') `
         -arch x64 `
         -pdbtype none `
+        -ext WixToolset.Util.wixext `
         -ext WixToolset.BootstrapperApplications.wixext `
         -d "ProductVersion=$releaseVer" `
         -d "MsiPath=$msiOut" `
@@ -281,6 +333,82 @@ if (-not $PortableOnly) {
         -o $setupOut
     if ($LASTEXITCODE -ne 0) { throw "wix build Bundle.wxs failed (exit code $LASTEXITCODE)" }
     Sign-Artifact $setupOut
+
+    # 7b. Optional Ed25519 signing of the MSI + updater JSON manifests (latest.json / latest-beta.json).
+    if ($effectiveTauriKey.Trim() -ne '') {
+        $tauriSignerExe = $null
+        $tauriSignerPrefix = @()
+        $cmdTauri = Get-Command tauri -ErrorAction SilentlyContinue
+        $cmdCargoTauri = Get-Command cargo-tauri -ErrorAction SilentlyContinue
+        $localTauri = Join-Path $desktopDir 'node_modules\.bin\tauri.cmd'
+        if ($cmdTauri) {
+            $tauriSignerExe = $cmdTauri.Source
+        } elseif ($cmdCargoTauri) {
+            $tauriSignerExe = $cmdCargoTauri.Source
+            $tauriSignerPrefix = @('tauri')
+        } elseif (Test-Path -LiteralPath $localTauri) {
+            $tauriSignerExe = $localTauri
+        } else {
+            $msg = "TAURI_SIGNING_PRIVATE_KEY is set, but Tauri CLI ('tauri' / 'cargo-tauri') was not found on PATH."
+            if ($RequireTauriSigning) { throw $msg }
+            Write-Warning "$msg Skipping updater MSI signing and manifest generation."
+        }
+
+        if ($tauriSignerExe) {
+            $prevKey = $env:TAURI_SIGNING_PRIVATE_KEY
+            $prevPw  = $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+            try {
+                $env:TAURI_SIGNING_PRIVATE_KEY = $effectiveTauriKey
+                if ($effectiveTauriKeyPassword -ne '') {
+                    $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $effectiveTauriKeyPassword
+                } else {
+                    Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+                }
+                $signArgs = @($tauriSignerPrefix + @('signer', 'sign', $msiOut))
+                & $tauriSignerExe @signArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "tauri signer sign failed for $msiOut (exit code $LASTEXITCODE)"
+                }
+            } finally {
+                $env:TAURI_SIGNING_PRIVATE_KEY = $prevKey
+                $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $prevPw
+            }
+
+            $sigPath = "$msiOut.sig"
+            if (-not (Test-Path -LiteralPath $sigPath)) {
+                throw "Expected Ed25519 signature file missing: $sigPath"
+            }
+            $signature = [System.IO.File]::ReadAllText($sigPath, $utf8NoBom).Trim()
+            if ($signature -eq '') {
+                throw "Ed25519 signature file is empty: $sigPath"
+            }
+
+            $notesText = if ($ReleaseNotes.Trim() -ne '') { $ReleaseNotes } else { "xsecure v$releaseVer" }
+            $pubDate   = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            $msiName   = [System.IO.Path]::GetFileName($msiOut)
+            $msiUrl    = "https://github.com/Ali-Fani/xsecure/releases/download/v$releaseVer/$msiName"
+
+            $manifestJson = ([ordered]@{
+                version   = $releaseVer
+                notes     = $notesText
+                pub_date  = $pubDate
+                platforms = [ordered]@{
+                    'windows-x86_64' = [ordered]@{
+                        signature = $signature
+                        url       = $msiUrl
+                    }
+                }
+            }) | ConvertTo-Json -Depth 5
+
+            # Always emit latest-beta.json (beta channel tracks all releases, including stable).
+            [System.IO.File]::WriteAllText((Join-Path $distDir 'latest-beta.json'), $manifestJson + "`n", $utf8NoBom)
+
+            # Emit latest.json only on stable releases (no pre-release suffix).
+            if ($releaseVer -notmatch '-') {
+                [System.IO.File]::WriteAllText((Join-Path $distDir 'latest.json'), $manifestJson + "`n", $utf8NoBom)
+            }
+        }
+    }
 }
 
 # 8. Write SHA256SUMS.txt for all top-level release artifacts in dist/.

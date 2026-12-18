@@ -2,9 +2,11 @@
 #
 # Automated release packaging & GitHub Release workflow for xsecure (ADR 0008 / ADR 0010).
 # Optional repository secrets:
-#   SENTRY_DSN                Embedded into Xsecure.App.exe for opt-in crash logs & bug reports
-#   WINDOWS_SIGN_PFX_BASE64   Base64-encoded Authenticode .pfx certificate
-#   WINDOWS_SIGN_PASSWORD     Password for WINDOWS_SIGN_PFX_BASE64
+#   SENTRY_DSN                        Embedded into xsecure-ui.exe for opt-in crash logs & bug reports
+#   WINDOWS_SIGN_PFX_BASE64           Base64-encoded Authenticode .pfx certificate
+#   WINDOWS_SIGN_PASSWORD             Password for WINDOWS_SIGN_PFX_BASE64
+#   TAURI_SIGNING_PRIVATE_KEY         Ed25519 private key for signing MSI updater manifests
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD Password for TAURI_SIGNING_PRIVATE_KEY
 
 name: Release
 
@@ -80,6 +82,8 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/desktop/package-lock.json
 
       - name: Fetch pinned remote engines
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-engines.ps1
@@ -96,6 +100,19 @@ jobs:
       - name: Remove any leftover kill-switch filters
         if: always()
         run: .\target\debug\xsecure-service.exe --cleanup-killswitch
+
+      - name: Frontend typecheck, test, and build (ui/desktop)
+        working-directory: ui/desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - name: Clippy & test (Tauri shell)
+        run: |
+          cargo clippy --manifest-path ui/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path ui/desktop/src-tauri/Cargo.toml --locked
 
       - name: Test Go helper (xsecure-awg)
         working-directory: helpers/xsecure-awg
@@ -125,9 +142,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check licenses, bans, sources
+      - name: Check licenses, bans, sources (root GPL-2.0 workspace)
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
+          command: check licenses bans sources
+
+      - name: Check licenses, bans, sources (Tauri MIT workspace)
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          manifest-path: ui/desktop/src-tauri/Cargo.toml
           command: check licenses bans sources
 
   package:
@@ -148,16 +171,17 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
-          dotnet-version: "8.0.x"
+          workspaces: |
+            .
+            ui/desktop/src-tauri
 
       - name: Setup Node 20
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/desktop/package-lock.json
 
       - name: Setup Go (version from go.mod)
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
@@ -165,6 +189,7 @@ jobs:
           go-version-file: helpers/xsecure-awg/go.mod
           cache-dependency-path: helpers/xsecure-awg/go.sum
 
+      # Uses the runner's preinstalled dotnet CLI solely to install WiX v5.
       - name: Install WiX Toolset v5
         run: |
           dotnet tool install --global wix --version 5.0.2
@@ -173,10 +198,11 @@ jobs:
           wix extension add -g WixToolset.UI.wixext/5.0.2
           wix extension add -g WixToolset.BootstrapperApplications.wixext/5.0.2
 
-      - name: Resolve release version & optional signing certificate
+      - name: Resolve release version & optional signing certificates
         shell: pwsh
         env:
           SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           $tagVer = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.version }}" }
           if (-not $tagVer) {
@@ -194,11 +220,25 @@ jobs:
             "SIGN_PFX_PATH=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
+          if ($env:TAURI_KEY) {
+            "HAS_TAURI_SIGNING_KEY=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            "HAS_TAURI_SIGNING_KEY=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Install tauri-cli for Ed25519 MSI signing
+        if: env.HAS_TAURI_SIGNING_KEY == 'true'
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: tauri-cli
+
       - name: Build & package all release artifacts
         shell: pwsh
         env:
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           SIGN_PFX_PW: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $argsList = @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'scripts/package.ps1',
@@ -210,6 +250,9 @@ jobs:
           if ($env:SENTRY_DSN) { $argsList += @('-SentryDsn', $env:SENTRY_DSN) }
           if ($env:SIGN_PFX_PATH) {
             $argsList += @('-SignPfxPath', $env:SIGN_PFX_PATH, '-SignPfxPassword', $env:SIGN_PFX_PW)
+          }
+          if ($env:HAS_TAURI_SIGNING_KEY -eq 'true') {
+            $argsList += '-RequireTauriSigning'
           }
           & powershell @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -236,6 +279,13 @@ jobs:
             "xsecure-extension-firefox-$extVer.zip",
             "SHA256SUMS.txt"
           )
+          if ($env:HAS_TAURI_SIGNING_KEY -eq 'true') {
+            $expected += "xsecure-$ver-win-x64.msi.sig"
+            $expected += "latest-beta.json"
+            if ($ver -notmatch '-') {
+              $expected += "latest.json"
+            }
+          }
           foreach ($name in $expected) {
             $p = Join-Path dist $name
             if (-not (Test-Path -LiteralPath $p) -or (Get-Item -LiteralPath $p).Length -eq 0) {
@@ -280,75 +330,109 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release & update auto-updater channels
         env:
           GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          toml_ver() {
-            tr -d '\r' < "$2" | awk -v sec="$1" '$0 == "[" sec "]"{f=1;next} f && /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}'
-          }
 
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
-            VER="${TAG#v}"
-          else
-            VER="${{ inputs.version }}"
-            VER="${VER#v}"
-            if [ -z "$VER" ]; then
-              VER="$(toml_ver release versions.toml)"
-            fi
-            TAG="v${VER}"
-          fi
+          python3 - <<'PY' > release-meta.env
+          import pathlib, os, tomllib
 
-          SVC_VER="$(toml_ver service versions.toml)"
-          UI_VER="$(toml_ver ui versions.toml)"
-          EXT_VER="$(toml_ver extension versions.toml)"
-          SINGBOX_VER="$(toml_ver sing-box engines/versions.toml)"
-          XRAY_VER="$(toml_ver xray engines/versions.toml)"
-          TOR_VER="$(toml_ver tor engines/versions.toml)"
-          PSIPHON_VER="$(toml_ver psiphon-tunnel-core engines/versions.toml)"
-          AWG_VER="$(toml_ver xsecure-awg engines/versions.toml)"
+          versions = tomllib.loads(pathlib.Path("versions.toml").read_text(encoding="utf-8"))
+          engines = tomllib.loads(pathlib.Path("engines/versions.toml").read_text(encoding="utf-8"))
 
+          if os.environ.get("REF_TYPE") == "tag":
+              tag = os.environ["REF_NAME"]
+              ver = tag.removeprefix("v")
+          else:
+              ver = os.environ.get("INPUT_VERSION", "").strip().removeprefix("v")
+              if not ver:
+                  ver = versions["release"]["version"]
+              tag = f"v{ver}"
+
+          is_pre = ("-" in tag) or (os.environ.get("INPUT_PRERELEASE") == "true")
+
+          notes_parts = []
+          changelog = pathlib.Path("CHANGELOG.md")
+          if changelog.exists():
+              header = f"## [{ver}]"
+              lines = changelog.read_text(encoding="utf-8").splitlines()
+              captured = []
+              in_sec = False
+              for line in lines:
+                  if line.startswith(header):
+                      in_sec = True
+                  elif in_sec and line.startswith("## ["):
+                      break
+                  if in_sec:
+                      captured.append(line)
+              if captured:
+                  notes_parts.append("\n".join(captured).rstrip())
+                  notes_parts.append("")
+
+          svc_ver = versions["service"]["version"]
+          ui_ver = versions["ui"]["version"]
+          ext_ver = versions["extension"]["version"]
+          singbox_ver = engines["sing-box"]["version"]
+          xray_ver = engines["xray"]["version"]
+          tor_ver = engines["tor"]["version"]
+          psiphon_ver = engines["psiphon-tunnel-core"]["version"]
+          awg_ver = engines["xsecure-awg"]["version"]
+
+          updater_note = ""
+          if pathlib.Path("dist/latest.json").exists():
+              updater_note = "- **`latest.json`** / **`latest-beta.json`** — Signed Ed25519 Tauri auto-updater manifests.\n"
+          elif pathlib.Path("dist/latest-beta.json").exists():
+              updater_note = "- **`latest-beta.json`** — Signed Ed25519 Tauri auto-updater manifest (beta channel).\n"
+
+          notes_parts.append(
+              f"## Windows x64 Downloads\n"
+              f"- **`xsecure-{ver}-win-x64-setup.exe`** — Recommended one-click installer (installs UI, `xsecure` LocalSystem service, CLI, browser native-messaging host, and verified engines).\n"
+              f"- **`xsecure-{ver}-win-x64.msi`** — Enterprise / silent Windows Installer package (`msiexec /i ... /quiet`).\n"
+              f"- **`xsecure-{ver}-win-x64-portable.zip`** — Portable archive (run `xsecure-ui.exe` in automatic user mode, or use the in-app UAC prompt to install/start the service).\n"
+              f"- **`xsecure-extension-chrome-{ext_ver}.zip`** / **`xsecure-extension-firefox-{ext_ver}.zip`** — MV3 browser extensions.\n"
+              f"{updater_note}"
+              f"- **`SHA256SUMS.txt`** — SHA-256 checksums for all release artifacts.\n\n"
+              f"### Component Versions\n"
+              f"- **Release:** `{ver}` | **Service/CLI:** `{svc_ver}` | **Desktop UI (Tauri v2):** `{ui_ver}` | **Browser Extension:** `{ext_ver}`\n\n"
+              f"### Corresponding Upstream Engine Sources (ADR 0008)\n"
+              f"- **sing-box** `v{singbox_ver}`: https://github.com/SagerNet/sing-box/tree/v{singbox_ver}\n"
+              f"- **Xray-core** `v{xray_ver}`: https://github.com/XTLS/Xray-core/tree/v{xray_ver}\n"
+              f"- **Tor Expert Bundle** `{tor_ver}`: https://archive.torproject.org/tor-package-archive/torbrowser/{tor_ver}/\n"
+              f"- **psiphon-tunnel-core** `v{psiphon_ver}`: https://github.com/Psiphon-Labs/psiphon-tunnel-core/tree/v{psiphon_ver}\n"
+              f"- **xsecure-awg** `v{awg_ver}`: bundled in `helpers/xsecure-awg/` (`GPL-3.0-or-later`)\n"
+          )
+
+          pathlib.Path("release-notes.md").write_text("\n".join(notes_parts), encoding="utf-8")
+          print(f"TAG={tag}")
+          print(f"IS_PRE={'true' if is_pre else 'false'}")
+          PY
+
+          source release-meta.env
           PRE_FLAG=""
-          if [[ "$TAG" == *-* ]] || [ "${{ inputs.prerelease }}" = "true" ]; then
+          if [ "$IS_PRE" = "true" ]; then
             PRE_FLAG="--prerelease"
           fi
 
-          : > release-notes.md
-          if [ -f CHANGELOG.md ]; then
-            tr -d '\r' < CHANGELOG.md | awk -v hdr="## [${VER}]" '
-              index($0, hdr) == 1 { capture=1 }
-              capture && /^## \[/ && index($0, hdr) != 1 { exit }
-              capture { print }
-            ' > changelog-section.md
-            if [ -s changelog-section.md ]; then
-              cat changelog-section.md >> release-notes.md
-              echo "" >> release-notes.md
-            fi
-          fi
-
-          cat <<EOF | sed 's/^          //' >> release-notes.md
-          ## Windows x64 Downloads
-          - **\`xsecure-${VER}-win-x64-setup.exe\`** — Recommended one-click installer (installs UI, \`xsecure\` LocalSystem service, CLI, browser native-messaging host, and verified engines).
-          - **\`xsecure-${VER}-win-x64.msi\`** — Enterprise / silent Windows Installer package (\`msiexec /i ... /quiet\`).
-          - **\`xsecure-${VER}-win-x64-portable.zip\`** — Portable archive (run \`Xsecure.App.exe\` and use the in-app UAC prompt to install/start the service).
-          - **\`xsecure-extension-chrome-${EXT_VER}.zip\`** / **\`xsecure-extension-firefox-${EXT_VER}.zip\`** — MV3 browser extensions.
-          - **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release artifacts.
-
-          ### Component Versions
-          - **Release:** \`${VER}\` | **Service/CLI:** \`${SVC_VER}\` | **WinUI App:** \`${UI_VER}\` | **Browser Extension:** \`${EXT_VER}\`
-
-          ### Corresponding Upstream Engine Sources (ADR 0008)
-          - **sing-box** \`v${SINGBOX_VER}\`: https://github.com/SagerNet/sing-box/tree/v${SINGBOX_VER}
-          - **Xray-core** \`v${XRAY_VER}\`: https://github.com/XTLS/Xray-core/tree/v${XRAY_VER}
-          - **Tor Expert Bundle** \`${TOR_VER}\`: https://archive.torproject.org/tor-package-archive/torbrowser/${TOR_VER}/
-          - **psiphon-tunnel-core** \`v${PSIPHON_VER}\`: https://github.com/Psiphon-Labs/psiphon-tunnel-core/tree/v${PSIPHON_VER}
-          - **xsecure-awg** \`v${AWG_VER}\`: bundled in \`helpers/xsecure-awg/\` (\`GPL-3.0-or-later\`)
-          EOF
-
           gh release create "$TAG" dist/* \
-            --title "xsecure $TAG" \
+            --title "XSecure $TAG" \
             --notes-file release-notes.md \
             --generate-notes \
             $PRE_FLAG
+
+          if [ -f dist/latest-beta.json ]; then
+            if gh release view beta-channel >/dev/null 2>&1; then
+              gh release upload beta-channel dist/latest-beta.json --clobber
+              gh release edit beta-channel --notes "Rolling beta/pre-release auto-updater manifest. Latest entry: ${TAG}"
+            else
+              gh release create beta-channel dist/latest-beta.json \
+                --title "Beta Update Channel" \
+                --notes "Rolling beta/pre-release auto-updater manifest. Latest entry: ${TAG}" \
+                --prerelease
+            fi
+          fi

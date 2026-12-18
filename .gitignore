@@ -8,3 +8,7 @@ ui/windows/**/bin/
 ui/windows/**/obj/
 /extensions/browser/dist/
 /helpers/xsecure-awg/*.exe
+/ui/desktop/node_modules/
+/ui/desktop/dist/
+/ui/desktop/src-tauri/target/
+/ui/desktop/src-tauri/gen/

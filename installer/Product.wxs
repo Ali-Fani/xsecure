@@ -4,8 +4,8 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
-  <Package Name="xsecure"
-           Manufacturer="xsecure"
+  <Package Name="XSecure"
+           Manufacturer="XSecure"
            Version="$(var.ProductVersion)"
            UpgradeCode="A8F27D3E-4B1C-4E9A-9D6B-1C2E3F4A5B6C"
            Scope="perMachine"
@@ -33,19 +33,25 @@
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="AppMenuFolder" Name="xsecure" />
+      <Directory Id="AppMenuFolder" Name="XSecure" />
     </StandardDirectory>
 
     <StandardDirectory Id="DesktopFolder" />
 
-    <!-- Close any tray-minimized UI cleanly before file replacement or removal -->
+    <!-- Close any tray-minimized UI cleanly before file replacement or removal.
+         Keep legacy Xsecure.App.exe entry during v0.1.x -> v0.2.x transition
+         so upgrading over v0.1.9 never triggers a reboot prompt. -->
     <util:CloseApplication Id="CloseXsecureApp"
                            Target="Xsecure.App.exe"
                            CloseMessage="no"
                            RebootPrompt="no" />
+    <util:CloseApplication Id="CloseXsecureUi"
+                           Target="xsecure-ui.exe"
+                           CloseMessage="no"
+                           RebootPrompt="no" />
 
     <SetProperty Id="WixQuietExecCmdLine"
-                 Value="&quot;[INSTALLFOLDER]Xsecure.App.exe&quot; --quit"
+                 Value="&quot;[INSTALLFOLDER]xsecure-ui.exe&quot; --quit"
                  Before="QuitXsecureApp"
                  Sequence="execute" />
     <CustomAction Id="QuitXsecureApp"
@@ -82,9 +88,8 @@
       <ComponentRef Id="XsecureServiceComp" />
       <ComponentRef Id="XsecureCliComp" />
       <ComponentRef Id="XsecureNativeHostComp" />
-      <ComponentRef Id="XsecureAppMainComp" />
+      <ComponentRef Id="XsecureUiComp" />
       <ComponentRef Id="NoticeComp" />
-      <ComponentGroupRef Id="UiRuntimeGroup" />
       <ComponentGroupRef Id="EnginesGroup" />
       <ComponentGroupRef Id="LicensesGroup" />
     </Feature>
@@ -95,8 +100,8 @@
       <File Id="XsecureServiceExe" Source="$(var.StageDir)\xsecure-service.exe" KeyPath="yes" />
       <ServiceInstall Id="XsecureServiceInstall"
                       Name="xsecure"
-                      DisplayName="xsecure VPN Service"
-                      Description="Privileged proxy/VPN service for xsecure"
+                      DisplayName="XSecure VPN Service"
+                      Description="Privileged proxy/VPN service for XSecure"
                       Type="ownProcess"
                       Start="auto"
                       Account="LocalSystem"
@@ -146,34 +151,30 @@
                      Value="[INSTALLFOLDER]com.xsecure.native.firefox.json" />
     </Component>
 
-    <Component Id="XsecureAppMainComp" Directory="INSTALLFOLDER" Guid="F4D2A6C3-5B7E-40AD-BF45-2D3E4F5A6B7C">
-      <File Id="XsecureAppExe" Source="$(var.StageDir)\Xsecure.App.exe" KeyPath="yes" />
+    <Component Id="XsecureUiComp" Directory="INSTALLFOLDER" Guid="B6F4C8E5-7D9A-42CF-9167-4F5A6B7C8D9E">
+      <File Id="XsecureUiExe" Source="$(var.StageDir)\xsecure-ui.exe" KeyPath="yes" />
       <Shortcut Id="StartMenuShortcut"
                 Directory="AppMenuFolder"
-                Name="xsecure"
-                Description="xsecure proxy and VPN client"
+                Name="XSecure"
+                Description="XSecure proxy and VPN client"
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="XsecureIcon.ico"
                 Advertise="no"
-                Target="[INSTALLFOLDER]Xsecure.App.exe" />
+                Target="[INSTALLFOLDER]xsecure-ui.exe" />
       <Shortcut Id="DesktopShortcut"
                 Directory="DesktopFolder"
-                Name="xsecure"
-                Description="xsecure proxy and VPN client"
+                Name="XSecure"
+                Description="XSecure proxy and VPN client"
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="XsecureIcon.ico"
                 Advertise="no"
-                Target="[INSTALLFOLDER]Xsecure.App.exe" />
+                Target="[INSTALLFOLDER]xsecure-ui.exe" />
       <RemoveFolder Id="RemoveAppMenuFolder" Directory="AppMenuFolder" On="uninstall" />
     </Component>
 
     <Component Id="NoticeComp" Directory="INSTALLFOLDER" Guid="A5E3B7D4-6C8F-41BE-8056-3E4F5A6B7C8D">
       <File Id="NoticeFile" Source="$(var.StageDir)\NOTICE" KeyPath="yes" />
     </Component>
-
-    <ComponentGroup Id="UiRuntimeGroup" Directory="INSTALLFOLDER">
-      <Files Include="$(var.StageDir)\ui-runtime\**" />
-    </ComponentGroup>
 
     <ComponentGroup Id="EnginesGroup" Directory="EnginesFolder">
       <Files Include="$(var.StageDir)\engines\**" />

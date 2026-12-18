@@ -1196,12 +1196,12 @@ export function createBackgroundController(chromeApi) {
             const res = await routeSite(targetUrl, false, desired, tab?.id ?? null, true);
             if (res.ok) {
               const suffix = res.count > 1 ? ` (${res.count} domains)` : "";
-              await maybeNotify("xsecure", `${extractHost(targetUrl)} -> ${desired}${suffix}`);
+              await maybeNotify("XSecure", `${extractHost(targetUrl)} -> ${desired}${suffix}`);
             } else {
-              await maybeNotify("xsecure", res.error || t(state.lang, "needsProfileHint"));
+              await maybeNotify("XSecure", res.error || t(state.lang, "needsProfileHint"));
             }
           } catch (err) {
-            await maybeNotify("xsecure", err instanceof Error ? err.message : String(err));
+            await maybeNotify("XSecure", err instanceof Error ? err.message : String(err));
           }
           return;
         }
@@ -1209,7 +1209,7 @@ export function createBackgroundController(chromeApi) {
         const candidate = (info.linkUrl || info.selectionText || "").trim();
         if (info.menuItemId === MENU_IDS.IMPORT_SHARE) {
           if (!isShareLink(candidate)) {
-            await maybeNotify("xsecure", "Selected text is not a recognized share link.");
+            await maybeNotify("XSecure", "Selected text is not a recognized share link.");
             return;
           }
           await savePendingImport({ kind: "profile", value: candidate });
@@ -1222,7 +1222,7 @@ export function createBackgroundController(chromeApi) {
 
         if (info.menuItemId === MENU_IDS.ADD_SUB) {
           if (!isHttpsUrl(candidate)) {
-            await maybeNotify("xsecure", "Subscriptions require an https:// URL.");
+            await maybeNotify("XSecure", "Subscriptions require an https:// URL.");
             return;
           }
           await savePendingImport({ kind: "subscription", url: candidate });

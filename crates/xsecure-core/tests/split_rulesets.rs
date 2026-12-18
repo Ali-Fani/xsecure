@@ -41,7 +41,7 @@ fn tcp_only_opts() -> BuildOptions {
 }
 
 fn split(mode: SplitMode) -> SplitTunnel {
-    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![] }
+    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![] }
 }
 
 /// Every matcher kind at once.
@@ -58,6 +58,7 @@ fn full(mode: SplitMode) -> SplitTunnel {
         ],
         geoip: vec!["ir".into()],
         geosite: vec!["ir".into()],
+        app_routes: vec![],
     }
 }
 

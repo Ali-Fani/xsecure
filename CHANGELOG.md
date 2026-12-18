@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2026-12-19
+
+Component versions: `service 0.2.0`, `ui 0.2.0`, `extension 0.2.0`.
+
+### Added
+- **New Tauri v2 + `shadcn/ui` Desktop App (`xsecure-ui.exe`):** Cross-platform React 19 + TypeScript + Tailwind CSS v4 + Radix UI frontend replacing the 208 MB .NET 8 / WinUI 3 runtime (~50% smaller installed and installer footprint) with full EN/FA RTL support (`<DirectionProvider>`), system tray, single-instance guard, and `--quit`/`--minimized` flags.
+- **Hybrid Service Architecture & Shared Client (`xsecure-client`):** Privileged daemon (`LocalSystem` SCM) plus optional no-service `--user-mode` fallback (current-user pipe DACL, user-scope DPAPI, capability gating, parent-PID/stdin watchdog, Job Object) for zero-UAC portable/System-Proxy use; OS abstraction traits under `crates/xsecure-service/src/platform/`; decoupled dual-licensed `xsecure-ipc` and `xsecure-client` (`MIT OR GPL-2.0-or-later`).
+- **Visual Node-Graph Split Tunneling Canvas:** Clean-room interactive dotted-grid routing graph (`My System` + app cards, animated SVG dashed Bezier wires to `VPN Tunnel` / `Direct Net`, click-to-flip & drag-to-rewire, `+ Add .exe`, `+ Running Apps` scanner, 1-click presets, resilient base-name matching, and mixed per-app `app_routes` rules in `sing-box`).
+- **Smooth Live Server Switching (`server.switch`):** Clash API `PUT /proxies/proxy` hot-swap (`< 50 ms`, zero TUN drop) for native `sing-box` nodes and atomic make-before-break sidecar switching with rollback and WFP Kill Switch continuity; UI hero card strictly bound to `status.active_profile_id`.
+- **Persistent Usage Statistics (`usage.json`):** Continuous service-side byte and duration accounting (works with UI closed/minimized and across live switches), atomic secret-free storage, `usage.get`/`usage.reset` RPCs, and a dedicated **Statistics** page (Session, All-Time, 7d/30d daily chart, per-server breakdown).
+- **Signed Ed25519 Auto-Updater:** In-app updates via `tauri-plugin-updater` supporting Stable (`latest.json`) and opt-in Beta (`beta-channel/latest-beta.json`) channels, proxy-aware downloads, portable `.zip` detection, and Ed25519 signature verification.
+
+### Changed
+- Updated WiX v5 installer (`Product.wxs`/`Bundle.wxs`) for single `xsecure-ui.exe` with preserved UpgradeCodes (`v0.1.9` → `v0.2.0`), legacy `Xsecure.App.exe` close guard, and Evergreen WebView2 runtime check.
+- Refreshed branding across the UI, tray, installer, shortcuts, browser extension, and release titles to **XSecure**, paired with a new geometric shield app icon (while keeping internal service/pipe/path identifiers compatible for upgrades).
+- Updated CI and release workflows with dual-workspace `cargo-deny`, desktop UI test/build jobs, and Ed25519 MSI signing/manifest generation. (`ui/windows/` remains in place until `v0.2.0-alpha.1` passes manual Windows QA.)
+
 ## [0.1.9-alpha.1] - 2026-12-18
 
 Component versions: `service 0.1.9`, `ui 0.1.9`, `extension 0.1.9`.

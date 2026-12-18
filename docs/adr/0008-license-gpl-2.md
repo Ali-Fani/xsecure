@@ -27,15 +27,11 @@ That repo is licensed **GPL-2.0**. Its LICENSE file is GPL v2, and the source he
 
 ### Dependencies and bundled engines
 
-- **Rust crates:** allowed licenses are MIT, BSD-2/3, ISC, Zlib, Unicode-3.0, MPL-2.0, and dual "MIT OR Apache-2.0" crates (we take MIT). **Apache-2.0-only and GPL-3.0-only crates are not allowed**, because they are incompatible with GPL-2.0. `cargo-deny` enforces this in CI.
-- **The WinUI 3 UI (`ui/windows`) is licensed MIT, not GPL** (decided 2026-11-20).
-  - **Why:** the UI bundles the Windows App SDK runtime, and that runtime is **not** MIT. It's under the *Microsoft Software License Terms – Windows App SDK*. Those allow redistributing the binplaced files, but require distributors and end users to agree to terms protecting Microsoft. That is an added restriction a GPL-licensed program can't carry.
-  - **Why MIT works:** the UI is a separate program that only talks to the service over the named pipe. It contains no GPL code and no ported Windscribe code, so it's aggregation and can be MIT. License text: `ui/windows/LICENSE`, SPDX `MIT` in every UI file.
-  - **Rules:**
-    - Never copy GPL or ported code into `ui/`.
-    - The installer must show Microsoft's Windows App SDK terms for that component.
-    - Package versions are pinned in the csproj.
-  - **Other packages:** CommunityToolkit.Mvvm is MIT. Microsoft.Windows.SDK.BuildTools is build-time only and not redistributed.
+- **Rust crates (root GPL-2.0 workspace):** allowed licenses are MIT, BSD-2/3, ISC, Zlib, Unicode-3.0, MPL-2.0, and dual "MIT OR Apache-2.0" crates (we take MIT). **Apache-2.0-only and GPL-3.0-only crates are not allowed**, because they are incompatible with GPL-2.0. `cargo-deny` enforces this in CI.
+- **Dual-licensed IPC layer (`xsecure-ipc`, `xsecure-client`):** licensed **`MIT OR GPL-2.0-or-later`** (100% original code, zero Windscribe code, no `xsecure-core` dependency) per [ADR 0011](0011-tauri-desktop-ui-and-hybrid-service.md). The root GPL-2.0 workspace takes `GPL-2.0-or-later`; the standalone MIT Tauri workspace takes `MIT`.
+- **Desktop UI workspaces are licensed MIT, not GPL:**
+  - **Tauri v2 UI (`ui/desktop/`, v0.2+, [ADR 0011](0011-tauri-desktop-ui-and-hybrid-service.md)):** standalone Cargo workspace at `ui/desktop/src-tauri/Cargo.toml` (excluded from root workspace) with its own `deny.toml` allowing permissive licenses (`MIT`, `Apache-2.0`, `BSD-2/3`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0`, `BSL-1.0`, `CDLA-Permissive-2.0`) and banning `GPL-3.0`, `AGPL-3.0`, and proprietary licenses. Links only dual-licensed `xsecure-ipc` and `xsecure-client` (MIT option) and runs `xsecure-service` strictly as a separate process over local IPC (aggregation). Eliminates Microsoft's Windows App SDK license terms.
+  - **Legacy WinUI 3 UI (`ui/windows`, v0.1.x, retained during v0.2 transition):** licensed MIT because it bundles the Windows App SDK runtime under Microsoft's license terms. Separate program talking over named pipe; never copy GPL or ported code into `ui/`. CommunityToolkit.Mvvm is MIT; Microsoft.Windows.SDK.BuildTools is build-time only.
 - **Bundled engines run as separate processes and are not linked:**
   - sing-box (GPL-3.0-or-later), xray (MPL-2.0), tor + lyrebird (BSD-3-Clause), psiphon-tunnel-core (GPL-3.0-or-later, verified in `ConsoleClient/main.go`), openvpn (GPL-2.0), openconnect (LGPL-2.1), tunsocks (BSD-3-Clause, modified BSD / lwIP license from `russdill/tunsocks`), wintun (prebuilt, redistributable under its own license)
   - Drivers: ovpn-dco-win (MIT), WindscribeSplitTunnel (GPL-2.0), mullvad-split-tunnel (MPL-2.0 option)

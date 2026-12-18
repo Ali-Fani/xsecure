@@ -101,6 +101,7 @@ fn tun_traffic_flows_and_adapter_cleans_up() {
         domains: vec![],
         geoip: vec![],
         geosite: vec![],
+        app_routes: vec![],
     };
     let profile = parse_link("trojan://pw@127.0.0.1:9?sni=example.com#t").unwrap();
 

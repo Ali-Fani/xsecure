@@ -563,39 +563,17 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xsecure-cli"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+ "xsecure-client",
  "xsecure-ipc",
 ]
 
 [[package]]
-name = "xsecure-core"
-version = "0.1.9"
-dependencies = [
- "base64",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "url",
-]
-
-[[package]]
-name = "xsecure-ipc"
-version = "0.1.9"
-dependencies = [
- "schemars",
- "serde",
- "serde_json",
- "xsecure-core",
- "xsecure-ipc",
-]
-
-[[package]]
-name = "xsecure-native-host"
-version = "0.1.9"
+name = "xsecure-client"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -604,8 +582,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "xsecure-core"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "url",
+ "xsecure-ipc",
+]
+
+[[package]]
+name = "xsecure-ipc"
+version = "0.2.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "xsecure-ipc",
+]
+
+[[package]]
+name = "xsecure-native-host"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "xsecure-client",
+ "xsecure-ipc",
+]
+
+[[package]]
 name = "xsecure-service"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "getrandom",
  "serde",

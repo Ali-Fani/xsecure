@@ -1,6 +1,6 @@
 [package]
 name = "xsecure-core"
-version = "0.1.9"
+version = "0.2.0"
 description = "Data-only models, parsers and config generation for xsecure"
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+xsecure-ipc = { path = "../xsecure-ipc" }
 serde.workspace = true
 url.workspace = true
 base64.workspace = true

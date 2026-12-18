@@ -14,7 +14,7 @@ use url::{Host, Url};
 
 use crate::profile::{Profile, Protocol, Transport};
 use crate::protocol::ProtocolKind;
-use crate::split_tunnel::{AppMatch, DomainMatch, SplitMode, SplitTunnel};
+use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, SplitMode, SplitTunnel};
 
 mod outbound;
 use outbound::Proxy;
@@ -249,6 +249,21 @@ pub fn validate_rule_set_template(url: &str) -> Result<(), BuildError> {
 /// Build `(user_direct_json, user_proxy_json)` as sing-box source rule-set v3 for live reloads.
 pub fn build_user_rule_sets(split: &SplitTunnel) -> Result<(Value, Value), BuildError> {
     let m = collect(split)?;
+    let mut direct_rules = Vec::new();
+    let mut proxy_rules = Vec::new();
+    if !m.route_direct_paths.is_empty() {
+        direct_rules.push(json!({"process_path": m.route_direct_paths}));
+    }
+    if !m.route_direct_names.is_empty() {
+        direct_rules.push(json!({"process_name": m.route_direct_names}));
+    }
+    if !m.route_proxy_paths.is_empty() {
+        proxy_rules.push(json!({"process_path": m.route_proxy_paths}));
+    }
+    if !m.route_proxy_names.is_empty() {
+        proxy_rules.push(json!({"process_name": m.route_proxy_names}));
+    }
+
     let mut rules = Vec::new();
     if !m.paths.is_empty() {
         rules.push(json!({"process_path": m.paths}));
@@ -263,13 +278,15 @@ pub fn build_user_rule_sets(split: &SplitTunnel) -> Result<(Value, Value), Build
     if !addr.is_empty() {
         rules.push(Value::Object(addr));
     }
-    let active = json!({ "version": 3, "rules": rules });
-    let empty = json!({ "version": 3, "rules": [] });
     match split.mode {
-        SplitMode::Off => Ok((empty.clone(), empty)),
-        SplitMode::Exclude => Ok((active, empty)),
-        SplitMode::Include => Ok((empty, active)),
+        SplitMode::Off => {}
+        SplitMode::Exclude => direct_rules.extend(rules),
+        SplitMode::Include => proxy_rules.extend(rules),
     }
+    Ok((
+        json!({ "version": 3, "rules": direct_rules }),
+        json!({ "version": 3, "rules": proxy_rules }),
+    ))
 }
 
 fn rule(fields: Value, outbound: &str) -> Value {
@@ -282,6 +299,10 @@ fn rule(fields: Value, outbound: &str) -> Value {
 struct Matchers<'a> {
     paths: Vec<&'a str>,
     names: Vec<&'a str>,
+    route_proxy_paths: Vec<&'a str>,
+    route_proxy_names: Vec<&'a str>,
+    route_direct_paths: Vec<&'a str>,
+    route_direct_names: Vec<&'a str>,
     ips: Vec<&'a str>,
     domain: Map<String, Value>,
     geoip: Vec<String>,
@@ -292,6 +313,10 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
     let mut m = Matchers {
         paths: vec![],
         names: vec![],
+        route_proxy_paths: vec![],
+        route_proxy_names: vec![],
+        route_direct_paths: vec![],
+        route_direct_names: vec![],
         ips: vec![],
         domain: Map::new(),
         geoip: vec![],
@@ -301,6 +326,14 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
         match a {
             AppMatch::Path(p) => m.paths.push(non_empty(p, "app path")?),
             AppMatch::Name(n) => m.names.push(non_empty(n, "app name")?),
+        }
+    }
+    for ar in &split.app_routes {
+        match (&ar.matcher, ar.target) {
+            (AppMatch::Path(p), RouteTarget::Proxy) => m.route_proxy_paths.push(non_empty(p, "app path")?),
+            (AppMatch::Name(n), RouteTarget::Proxy) => m.route_proxy_names.push(non_empty(n, "app name")?),
+            (AppMatch::Path(p), RouteTarget::Direct) => m.route_direct_paths.push(non_empty(p, "app path")?),
+            (AppMatch::Name(n), RouteTarget::Direct) => m.route_direct_names.push(non_empty(n, "app name")?),
         }
     }
     for ip in &split.ips {
@@ -395,7 +428,7 @@ fn build_with_proxies(
         // Before UDP/443 reject and user split rules so sidecars never loop or lose QUIC/HTTP3/UDP.
         rules.push(rule(json!({"process_path": opts.sidecar_binaries}), "direct"));
     }
-    if split.mode != SplitMode::Off {
+    if split.mode != SplitMode::Off || !split.app_routes.is_empty() {
         // Reject QUIC (UDP/443) so browsers fall back to TCP/443 (HTTP/2), where SNI sniffing
         // reliably sees the domain instead of falling through on multi-packet post-quantum Initials.
         rules.push(json!({"network": "udp", "port": 443, "action": "reject"}));
@@ -438,6 +471,27 @@ fn build_with_proxies(
             rules.push(rule_reject_udp(json!({"rule_set": ["user-proxy"]})));
         }
         rules.push(rule(json!({"rule_set": ["user-proxy"]}), "proxy"));
+    }
+    if opts.user_rule_set_paths.is_none() {
+        // Explicit per-app overrides (from visual split-tunneling canvas) take precedence over mode rules and default outbound.
+        if !m.route_direct_paths.is_empty() {
+            rules.push(rule(json!({"process_path": m.route_direct_paths}), "direct"));
+        }
+        if !m.route_direct_names.is_empty() {
+            rules.push(rule(json!({"process_name": m.route_direct_names}), "direct"));
+        }
+        if !m.route_proxy_paths.is_empty() {
+            if !udp_proxy {
+                rules.push(rule_reject_udp(json!({"process_path": m.route_proxy_paths})));
+            }
+            rules.push(rule(json!({"process_path": m.route_proxy_paths}), "proxy"));
+        }
+        if !m.route_proxy_names.is_empty() {
+            if !udp_proxy {
+                rules.push(rule_reject_udp(json!({"process_name": m.route_proxy_names})));
+            }
+            rules.push(rule(json!({"process_name": m.route_proxy_names}), "proxy"));
+        }
     }
     if let Some(out) = matched {
         let mut push_matched = |fields: Value| {
@@ -526,6 +580,20 @@ fn build_with_proxies(
     if opts.user_rule_set_paths.is_some() {
         dns_act(json!({"rule_set": ["user-direct"]}), "local");
         dns_act(json!({"rule_set": ["user-proxy"]}), "remote");
+    }
+    if opts.user_rule_set_paths.is_none() {
+        if !m.route_direct_paths.is_empty() {
+            dns_act(json!({"process_path": m.route_direct_paths}), "local");
+        }
+        if !m.route_direct_names.is_empty() {
+            dns_act(json!({"process_name": m.route_direct_names}), "local");
+        }
+        if !m.route_proxy_paths.is_empty() {
+            dns_act(json!({"process_path": m.route_proxy_paths}), "remote");
+        }
+        if !m.route_proxy_names.is_empty() {
+            dns_act(json!({"process_name": m.route_proxy_names}), "remote");
+        }
     }
     if matched.is_some() {
         if opts.user_rule_set_paths.is_none() {
@@ -684,6 +752,53 @@ pub fn build_group_config(profiles: &[&Profile], split: &SplitTunnel, opts: &Bui
         })),
     );
     build_with_proxies(&servers, proxies, split, opts, true)
+}
+
+/// Build a sing-box config with a `selector` outbound group tagged `"proxy"` containing
+/// all `profiles` tagged as `"p-{id}"`, defaulting to `default_id`. Enables live hot-switching
+/// via Clash API `PUT /proxies/proxy`.
+pub fn build_selector_config(
+    profiles: &[(&str, &Profile)],
+    default_id: &str,
+    split: &SplitTunnel,
+    opts: &BuildOptions,
+) -> Result<Value, BuildError> {
+    if profiles.is_empty() {
+        return Err(BuildError::Empty("profiles"));
+    }
+    non_empty(default_id, "default profile id")?;
+    let mut member_tags = Vec::with_capacity(profiles.len());
+    let mut proxies = Vec::with_capacity(profiles.len() + 1);
+    let mut servers = Vec::with_capacity(profiles.len());
+    let mut udp_proxy = true;
+    let mut found_default = false;
+    for (id, p) in profiles {
+        non_empty(id, "profile id")?;
+        if p.kind() != ProtocolKind::SingBox {
+            return Err(BuildError::NotSingBox);
+        }
+        if *id == default_id {
+            found_default = true;
+        }
+        let tag = format!("p-{id}");
+        proxies.push(outbound::build_tagged(p, &tag)?);
+        member_tags.push(tag);
+        servers.push(p.server.as_str());
+        udp_proxy &= p.supports_udp();
+    }
+    if !found_default {
+        return Err(BuildError::Empty("default profile id"));
+    }
+    proxies.insert(
+        0,
+        Proxy::Outbound(json!({
+            "type": "selector",
+            "tag": "proxy",
+            "outbounds": member_tags,
+            "default": format!("p-{default_id}"),
+        })),
+    );
+    build_with_proxies(&servers, proxies, split, opts, udp_proxy)
 }
 
 /// Build a minimal sing-box config with no inbounds and Clash API enabled for probing

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/xsecure-core",
     "crates/xsecure-cli",
+    "crates/xsecure-client",
     "crates/xsecure-ipc",
     "crates/xsecure-native-host",
     "crates/xsecure-service",

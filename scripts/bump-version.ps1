@@ -21,15 +21,56 @@ $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $ServiceCargoFiles = @(
     'crates/xsecure-core/Cargo.toml',
     'crates/xsecure-ipc/Cargo.toml',
+    'crates/xsecure-client/Cargo.toml',
     'crates/xsecure-native-host/Cargo.toml',
     'crates/xsecure-service/Cargo.toml',
     'crates/xsecure-cli/Cargo.toml'
 )
 $UiCsproj = 'ui/windows/Xsecure.App/Xsecure.App.csproj'
+$DesktopPackageJson = 'ui/desktop/package.json'
+$TauriCargoToml = 'ui/desktop/src-tauri/Cargo.toml'
+$TauriConfJson = 'ui/desktop/src-tauri/tauri.conf.json'
 $ExtManifests = @(
     'extensions/browser/manifest.chrome.json',
     'extensions/browser/manifest.firefox.json'
 )
+
+function Get-CargoPackageVersion([string]$Text) {
+    $inPackage = $false
+    foreach ($line in ($Text -split '\r?\n')) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[([a-zA-Z0-9_.-]+)\]$') {
+            $inPackage = ($Matches[1] -eq 'package')
+            continue
+        }
+        if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    return $null
+}
+
+function Set-CargoPackageVersion([string]$Text, [string]$NewVersion) {
+    $lines = $Text -split '(\r?\n)'
+    $inPackage = $false
+    $replaced = $false
+    for ($i = 0; $i -lt $lines.Count; $i += 2) {
+        $trimmed = $lines[$i].Trim()
+        if ($trimmed -match '^\[([a-zA-Z0-9_.-]+)\]$') {
+            $inPackage = ($Matches[1] -eq 'package')
+            continue
+        }
+        if (-not $replaced -and $inPackage -and $lines[$i] -match '^(\s*version\s*=\s*")[^"]+(".*)$') {
+            $lines[$i] = "$($Matches[1])$NewVersion$($Matches[2])"
+            $replaced = $true
+            break
+        }
+    }
+    if (-not $replaced) {
+        throw "Could not locate [package] version line to update."
+    }
+    return ($lines -join '')
+}
 
 function Read-VersionsToml {
     if (-not (Test-Path $VersionsFile)) {
@@ -111,23 +152,54 @@ if ($Check) {
         }
     }
 
+    $expectedRelease = $v['release']
+    $tauriCargoFull = Join-Path $RepoRoot $TauriCargoToml
+    if (Test-Path -LiteralPath $tauriCargoFull) {
+        $tauriCargoText = [System.IO.File]::ReadAllText($tauriCargoFull, $Utf8NoBom)
+        $actual = Get-CargoPackageVersion $tauriCargoText
+        if (-not $actual) {
+            $mismatches += "${TauriCargoToml}: could not find [package] version"
+        } elseif ($actual -ne $expectedRelease) {
+            $mismatches += "${TauriCargoToml}: expected release version '$expectedRelease', found '$actual'"
+        }
+    }
+
+    $tauriConfFull = Join-Path $RepoRoot $TauriConfJson
+    if (Test-Path -LiteralPath $tauriConfFull) {
+        $tauriConf = [System.IO.File]::ReadAllText($tauriConfFull, $Utf8NoBom) | ConvertFrom-Json
+        if ($tauriConf.version -ne $expectedRelease) {
+            $mismatches += "${TauriConfJson}: expected release version '$expectedRelease', found '$($tauriConf.version)'"
+        }
+    }
+
     $expectedUi = $v['ui']
+    $desktopPkgFull = Join-Path $RepoRoot $DesktopPackageJson
+    if (Test-Path -LiteralPath $desktopPkgFull) {
+        $desktopPkg = [System.IO.File]::ReadAllText($desktopPkgFull, $Utf8NoBom) | ConvertFrom-Json
+        if ($desktopPkg.version -ne $expectedUi) {
+            $mismatches += "${DesktopPackageJson}: expected ui version '$expectedUi', found '$($desktopPkg.version)'"
+        }
+    }
+
+    # Optional during transition while legacy WinUI 3 app remains in the repo.
     $expectedUi4 = "$expectedUi.0"
     $csprojFull = Join-Path $RepoRoot $UiCsproj
-    $csprojText = [System.IO.File]::ReadAllText($csprojFull, $Utf8NoBom)
-    foreach ($tagSpec in @(
-        @{ Name = 'Version'; Expected = $expectedUi },
-        @{ Name = 'InformationalVersion'; Expected = $expectedUi },
-        @{ Name = 'AssemblyVersion'; Expected = $expectedUi4 },
-        @{ Name = 'FileVersion'; Expected = $expectedUi4 }
-    )) {
-        if ($csprojText -match "<$($tagSpec.Name)>([^<]+)</$($tagSpec.Name)>") {
-            $actual = $Matches[1].Trim()
-            if ($actual -ne $tagSpec.Expected) {
-                $mismatches += "${UiCsproj} <$($tagSpec.Name)>: expected '$($tagSpec.Expected)', found '$actual'"
+    if (Test-Path -LiteralPath $csprojFull) {
+        $csprojText = [System.IO.File]::ReadAllText($csprojFull, $Utf8NoBom)
+        foreach ($tagSpec in @(
+            @{ Name = 'Version'; Expected = $expectedUi },
+            @{ Name = 'InformationalVersion'; Expected = $expectedUi },
+            @{ Name = 'AssemblyVersion'; Expected = $expectedUi4 },
+            @{ Name = 'FileVersion'; Expected = $expectedUi4 }
+        )) {
+            if ($csprojText -match "<$($tagSpec.Name)>([^<]+)</$($tagSpec.Name)>") {
+                $actual = $Matches[1].Trim()
+                if ($actual -ne $tagSpec.Expected) {
+                    $mismatches += "${UiCsproj} <$($tagSpec.Name)>: expected '$($tagSpec.Expected)', found '$actual'"
+                }
+            } else {
+                $mismatches += "${UiCsproj}: missing <$($tagSpec.Name)> tag"
             }
-        } else {
-            $mismatches += "${UiCsproj}: missing <$($tagSpec.Name)> tag"
         }
     }
 
@@ -274,16 +346,49 @@ if ($targets -contains 'service') {
     }
 }
 
+if ($targets -contains 'release') {
+    $rv = $nextVersions['release']
+    $tauriCargoFull = Join-Path $RepoRoot $TauriCargoToml
+    if (Test-Path -LiteralPath $tauriCargoFull) {
+        $text = [System.IO.File]::ReadAllText($tauriCargoFull, $Utf8NoBom)
+        $updated = Set-CargoPackageVersion $text $rv
+        Write-Utf8NoBom $tauriCargoFull $updated
+        if (Test-Path -LiteralPath (Join-Path $RepoRoot 'ui/desktop/src-tauri/Cargo.lock')) {
+            Push-Location $RepoRoot
+            try {
+                & cargo metadata --manifest-path $TauriCargoToml --offline --format-version 1 | Out-Null
+            } finally {
+                Pop-Location
+            }
+        }
+    }
+    $tauriConfFull = Join-Path $RepoRoot $TauriConfJson
+    if (Test-Path -LiteralPath $tauriConfFull) {
+        $text = [System.IO.File]::ReadAllText($tauriConfFull, $Utf8NoBom)
+        $updated = [regex]::Replace($text, '(?m)^(\s*"version"\s*:\s*")[^"]+(")', "`${1}$rv`${2}", 1)
+        Write-Utf8NoBom $tauriConfFull $updated
+    }
+}
+
 if ($targets -contains 'ui') {
     $uv = $nextVersions['ui']
+    $desktopPkgFull = Join-Path $RepoRoot $DesktopPackageJson
+    if (Test-Path -LiteralPath $desktopPkgFull) {
+        $text = [System.IO.File]::ReadAllText($desktopPkgFull, $Utf8NoBom)
+        $updated = [regex]::Replace($text, '(?m)^(\s*"version"\s*:\s*")[^"]+(")', "`${1}$uv`${2}", 1)
+        Write-Utf8NoBom $desktopPkgFull $updated
+    }
+
     $csprojFull = Join-Path $RepoRoot $UiCsproj
-    $text = [System.IO.File]::ReadAllText($csprojFull, $Utf8NoBom)
-    $v4 = "$uv.0"
-    $text = [regex]::Replace($text, '(<Version>)[^<]+(</Version>)', "`${1}$uv`${2}")
-    $text = [regex]::Replace($text, '(<InformationalVersion>)[^<]+(</InformationalVersion>)', "`${1}$uv`${2}")
-    $text = [regex]::Replace($text, '(<AssemblyVersion>)[^<]+(</AssemblyVersion>)', "`${1}$v4`${2}")
-    $text = [regex]::Replace($text, '(<FileVersion>)[^<]+(</FileVersion>)', "`${1}$v4`${2}")
-    Write-Utf8NoBom $csprojFull $text
+    if (Test-Path -LiteralPath $csprojFull) {
+        $text = [System.IO.File]::ReadAllText($csprojFull, $Utf8NoBom)
+        $v4 = "$uv.0"
+        $text = [regex]::Replace($text, '(<Version>)[^<]+(</Version>)', "`${1}$uv`${2}")
+        $text = [regex]::Replace($text, '(<InformationalVersion>)[^<]+(</InformationalVersion>)', "`${1}$uv`${2}")
+        $text = [regex]::Replace($text, '(<AssemblyVersion>)[^<]+(</AssemblyVersion>)', "`${1}$v4`${2}")
+        $text = [regex]::Replace($text, '(<FileVersion>)[^<]+(</FileVersion>)', "`${1}$v4`${2}")
+        Write-Utf8NoBom $csprojFull $text
+    }
 }
 
 if ($targets -contains 'extension') {

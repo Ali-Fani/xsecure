@@ -127,8 +127,11 @@ pub struct State {
     pub settings: Settings,
 }
 
+use crate::platform::secrets::{self, DataScope};
+
 pub struct Store {
     dir: PathBuf,
+    scope: DataScope,
     state: State,
     /// True when `state.bin` on disk is known-good (loaded, or absent). False after recovering
     /// from `.bak`: the bad main file must not be rotated into `.bak` on the next save.
@@ -208,8 +211,19 @@ fn prune_quarantine(dir: &Path, keep: usize) -> io::Result<()> {
 impl Store {
     /// Open (creating if needed) without touching the directory ACL. Used by tests.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
+        Self::open_with_scope(dir, DataScope::Machine)
+    }
+
+    /// Open (creating if needed) with an explicit DPAPI scope without touching the directory ACL.
+    pub fn open_with_scope(dir: PathBuf, scope: DataScope) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Self::load(dir)
+        Self::load(dir, scope)
+    }
+
+    /// Open a per-user state store (`--user-mode`) with user-scope DPAPI and current-user + SYSTEM DACL.
+    pub fn open_user(dir: PathBuf) -> io::Result<Self> {
+        secrets::secure_state_dir(&dir, DataScope::User)?;
+        Self::load(dir, DataScope::User)
     }
 
     /// `%ProgramData%\xsecure`. Every call re-verifies the directory is a plain directory and
@@ -219,31 +233,35 @@ impl Store {
     pub fn open_default() -> io::Result<Self> {
         let pd = std::env::var_os("ProgramData").ok_or_else(|| invalid("ProgramData not set"))?;
         let dir = PathBuf::from(pd).join("xsecure");
-        dpapi::secure_dir(&dir)?;
-        Self::load(dir)
+        secrets::secure_state_dir(&dir, DataScope::Machine)?;
+        Self::load(dir, DataScope::Machine)
     }
 
     pub fn dir(&self) -> &std::path::Path {
         &self.dir
     }
 
+    pub fn scope(&self) -> DataScope {
+        self.scope
+    }
+
     /// I/O errors (other than NotFound) fail the load. A file that cannot be decrypted or parsed
     /// falls back to `state.bin.bak`, then to quarantine + empty state, so the service still
     /// starts (persistent WFP filters must not keep the machine offline).
-    fn load(dir: PathBuf) -> io::Result<Self> {
+    fn load(dir: PathBuf, scope: DataScope) -> io::Result<Self> {
         let raw = match fs::read(dir.join(STATE_FILE)) {
             Ok(raw) => raw,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self { dir, state: State::default(), main_verified: true });
+                return Ok(Self { dir, scope, state: State::default(), main_verified: true });
             }
             Err(e) => return Err(e),
         };
         if let Ok(state) = decode(&raw) {
-            return Ok(Self { dir, state, main_verified: true });
+            return Ok(Self { dir, scope, state, main_verified: true });
         }
         if let Some(state) = fs::read(dir.join(BAK_FILE)).ok().and_then(|b| decode(&b).ok()) {
             crate::log_warn!("state.bin could not be decrypted or parsed; recovered from state.bin.bak");
-            return Ok(Self { dir, state, main_verified: false });
+            return Ok(Self { dir, scope, state, main_verified: false });
         }
         match quarantine(&dir) {
             Ok(path) => crate::log_warn!(
@@ -252,12 +270,12 @@ impl Store {
             ),
             Err(e) => crate::log_error!("state.bin is corrupt and could not be quarantined ({e}); starting with empty state"),
         }
-        Ok(Self { dir, state: State::default(), main_verified: true })
+        Ok(Self { dir, scope, state: State::default(), main_verified: true })
     }
 
     fn save(&mut self) -> io::Result<()> {
         let json = serde_json::to_vec(&self.state).map_err(|e| invalid(e.to_string()))?;
-        let blob = protect(&json)?;
+        let blob = secrets::protect(&json, self.scope)?;
         if self.main_verified
             && let Ok(previous) = fs::read(self.dir.join(STATE_FILE))
             && let Err(e) = write_atomic(&self.dir, BAK_FILE, &previous)
@@ -545,10 +563,6 @@ pub mod dpapi {
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
     };
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
-        CryptUnprotectData,
-    };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle, OPEN_EXISTING,
@@ -558,48 +572,12 @@ pub mod dpapi {
         DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
     };
 
-    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
-    }
-
-    fn take(ok: i32, out: CRYPT_INTEGER_BLOB) -> io::Result<Vec<u8>> {
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: on success pbData points to cbData bytes allocated by the API; freed here.
-        unsafe {
-            let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-            LocalFree(out.pbData as _);
-            Ok(v)
-        }
-    }
-
     pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
-        let input = blob(data);
-        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-        // SAFETY: input outlives the call.
-        let ok = unsafe {
-            CryptProtectData(
-                &input,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        take(ok, out)
+        crate::platform::secrets::protect(data, crate::platform::secrets::DataScope::Machine)
     }
 
     pub fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
-        let input = blob(data);
-        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-        // SAFETY: input outlives the call.
-        let ok = unsafe {
-            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        };
-        take(ok, out)
+        crate::platform::secrets::unprotect(data)
     }
 
     struct Handle(HANDLE);
@@ -810,6 +788,7 @@ mod tests {
                 domains: vec![],
                 geoip: vec![],
                 geosite: vec![],
+                app_routes: vec![],
             },
         };
         st.upsert_routing(rp.clone()).unwrap();

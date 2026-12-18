@@ -1,16 +1,15 @@
 [package]
 name = "xsecure-ipc"
-version = "0.1.9"
+version = "0.2.0"
 description = "Newline-delimited JSON IPC envelopes for xsecure"
 edition.workspace = true
-license.workspace = true
+license = "MIT OR GPL-2.0-or-later"
 publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-xsecure-core = { path = "../xsecure-core" }
 schemars = { version = "1", optional = true } # MIT
 
 [features]

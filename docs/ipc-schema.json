@@ -106,6 +106,11 @@
               "type": "string"
             },
             {
+              "const": "switching",
+              "description": "Transitioning traffic to another profile during `server.switch` (kill switch held closed).",
+              "type": "string"
+            },
+            {
               "const": "reconnecting",
               "description": "The engine exited unexpectedly and is being restarted (attempt in `detail`).",
               "type": "string"
@@ -114,7 +119,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "Result of `status` and data of the `state` event.",
+      "description": "Result of `status`, `server.switch`, and data of the `state` event.",
       "properties": {
         "active_profile_id": {
           "type": [
@@ -189,12 +194,36 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Data of the `traffic` event, pushed about once a second while running.",
       "properties": {
+        "all_time_down": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "all_time_up": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "down_bps": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "down_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_down": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_up": {
+          "default": 0,
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -362,12 +391,71 @@
         "type": "object"
       },
       "result": {
+        "$defs": {
+          "Capabilities": {
+            "description": "Capabilities available on the connected service instance.",
+            "properties": {
+              "auto_connect": {
+                "default": false,
+                "type": "boolean"
+              },
+              "kernel_tunnels": {
+                "default": false,
+                "type": "boolean"
+              },
+              "kill_switch": {
+                "default": false,
+                "type": "boolean"
+              },
+              "live_server_switch": {
+                "default": false,
+                "type": "boolean"
+              },
+              "system_proxy": {
+                "default": false,
+                "type": "boolean"
+              },
+              "tun": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "RuntimeMode": {
+            "description": "Runtime privilege mode reported by `hello`.",
+            "enum": [
+              "privileged_daemon",
+              "user_mode"
+            ],
+            "type": "string"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "capabilities": {
+            "$ref": "#/$defs/Capabilities",
+            "default": {
+              "auto_connect": false,
+              "kernel_tunnels": false,
+              "kill_switch": false,
+              "live_server_switch": false,
+              "system_proxy": false,
+              "tun": false
+            }
+          },
+          "platform": {
+            "default": "",
+            "type": "string"
+          },
           "protocol_version": {
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "runtime_mode": {
+            "$ref": "#/$defs/RuntimeMode",
+            "default": "privileged_daemon"
           },
           "service_version": {
             "type": "string"
@@ -740,9 +828,68 @@
     },
     "routing.add_domains": {
       "params": {
+        "$defs": {
+          "DomainMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Exact": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Exact"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Suffix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Suffix"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Keyword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Keyword"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Regex"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
-          "domains": true,
+          "domains": {
+            "items": {
+              "$ref": "#/$defs/DomainMatch"
+            },
+            "type": "array"
+          },
           "id": {
             "default": null,
             "type": [
@@ -790,6 +937,110 @@
       },
       "result": {
         "$defs": {
+          "AppMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Path"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Name"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "AppRoute": {
+            "description": "Per-app routing override applied independently of the default `SplitMode`.",
+            "properties": {
+              "matcher": {
+                "$ref": "#/$defs/AppMatch"
+              },
+              "target": {
+                "$ref": "#/$defs/RouteTarget"
+              }
+            },
+            "required": [
+              "matcher",
+              "target"
+            ],
+            "type": "object"
+          },
+          "DomainMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Exact": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Exact"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Suffix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Suffix"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Keyword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Keyword"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Regex"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "RouteTarget": {
+            "description": "Explicit per-app routing target for the visual split-tunneling canvas.",
+            "enum": [
+              "Proxy",
+              "Direct"
+            ],
+            "type": "string"
+          },
           "RoutingProfile": {
             "properties": {
               "id": {
@@ -798,12 +1049,75 @@
               "name": {
                 "type": "string"
               },
-              "split": true
+              "split": {
+                "$ref": "#/$defs/SplitTunnel"
+              }
             },
             "required": [
               "id",
               "name",
               "split"
+            ],
+            "type": "object"
+          },
+          "SplitMode": {
+            "enum": [
+              "Off",
+              "Include",
+              "Exclude"
+            ],
+            "type": "string"
+          },
+          "SplitTunnel": {
+            "properties": {
+              "app_routes": {
+                "description": "Per-app explicit overrides (`Proxy` or `Direct`) emitted before the default outbound.",
+                "items": {
+                  "$ref": "#/$defs/AppRoute"
+                },
+                "type": "array"
+              },
+              "apps": {
+                "items": {
+                  "$ref": "#/$defs/AppMatch"
+                },
+                "type": "array"
+              },
+              "domains": {
+                "items": {
+                  "$ref": "#/$defs/DomainMatch"
+                },
+                "type": "array"
+              },
+              "geoip": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "geosite": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ips": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "$ref": "#/$defs/SplitMode"
+              }
+            },
+            "required": [
+              "mode",
+              "apps",
+              "ips",
+              "domains",
+              "geoip",
+              "geosite"
             ],
             "type": "object"
           }
@@ -905,9 +1219,68 @@
     },
     "routing.remove_domains": {
       "params": {
+        "$defs": {
+          "DomainMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Exact": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Exact"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Suffix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Suffix"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Keyword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Keyword"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Regex"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
-          "domains": true,
+          "domains": {
+            "items": {
+              "$ref": "#/$defs/DomainMatch"
+            },
+            "type": "array"
+          },
           "id": {
             "default": null,
             "type": [
@@ -949,6 +1322,110 @@
     "routing.set": {
       "params": {
         "$defs": {
+          "AppMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Path"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Name"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "AppRoute": {
+            "description": "Per-app routing override applied independently of the default `SplitMode`.",
+            "properties": {
+              "matcher": {
+                "$ref": "#/$defs/AppMatch"
+              },
+              "target": {
+                "$ref": "#/$defs/RouteTarget"
+              }
+            },
+            "required": [
+              "matcher",
+              "target"
+            ],
+            "type": "object"
+          },
+          "DomainMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Exact": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Exact"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Suffix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Suffix"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Keyword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Keyword"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Regex"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "RouteTarget": {
+            "description": "Explicit per-app routing target for the visual split-tunneling canvas.",
+            "enum": [
+              "Proxy",
+              "Direct"
+            ],
+            "type": "string"
+          },
           "RoutingProfile": {
             "properties": {
               "id": {
@@ -957,12 +1434,75 @@
               "name": {
                 "type": "string"
               },
-              "split": true
+              "split": {
+                "$ref": "#/$defs/SplitTunnel"
+              }
             },
             "required": [
               "id",
               "name",
               "split"
+            ],
+            "type": "object"
+          },
+          "SplitMode": {
+            "enum": [
+              "Off",
+              "Include",
+              "Exclude"
+            ],
+            "type": "string"
+          },
+          "SplitTunnel": {
+            "properties": {
+              "app_routes": {
+                "description": "Per-app explicit overrides (`Proxy` or `Direct`) emitted before the default outbound.",
+                "items": {
+                  "$ref": "#/$defs/AppRoute"
+                },
+                "type": "array"
+              },
+              "apps": {
+                "items": {
+                  "$ref": "#/$defs/AppMatch"
+                },
+                "type": "array"
+              },
+              "domains": {
+                "items": {
+                  "$ref": "#/$defs/DomainMatch"
+                },
+                "type": "array"
+              },
+              "geoip": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "geosite": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ips": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "$ref": "#/$defs/SplitMode"
+              }
+            },
+            "required": [
+              "mode",
+              "apps",
+              "ips",
+              "domains",
+              "geoip",
+              "geosite"
             ],
             "type": "object"
           }
@@ -1015,6 +1555,173 @@
     },
     "routing.upsert": {
       "params": {
+        "$defs": {
+          "AppMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Path"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Name"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "AppRoute": {
+            "description": "Per-app routing override applied independently of the default `SplitMode`.",
+            "properties": {
+              "matcher": {
+                "$ref": "#/$defs/AppMatch"
+              },
+              "target": {
+                "$ref": "#/$defs/RouteTarget"
+              }
+            },
+            "required": [
+              "matcher",
+              "target"
+            ],
+            "type": "object"
+          },
+          "DomainMatch": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Exact": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Exact"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Suffix": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Suffix"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Keyword": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Keyword"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "Regex": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "Regex"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "RouteTarget": {
+            "description": "Explicit per-app routing target for the visual split-tunneling canvas.",
+            "enum": [
+              "Proxy",
+              "Direct"
+            ],
+            "type": "string"
+          },
+          "SplitMode": {
+            "enum": [
+              "Off",
+              "Include",
+              "Exclude"
+            ],
+            "type": "string"
+          },
+          "SplitTunnel": {
+            "properties": {
+              "app_routes": {
+                "description": "Per-app explicit overrides (`Proxy` or `Direct`) emitted before the default outbound.",
+                "items": {
+                  "$ref": "#/$defs/AppRoute"
+                },
+                "type": "array"
+              },
+              "apps": {
+                "items": {
+                  "$ref": "#/$defs/AppMatch"
+                },
+                "type": "array"
+              },
+              "domains": {
+                "items": {
+                  "$ref": "#/$defs/DomainMatch"
+                },
+                "type": "array"
+              },
+              "geoip": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "geosite": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ips": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "mode": {
+                "$ref": "#/$defs/SplitMode"
+              }
+            },
+            "required": [
+              "mode",
+              "apps",
+              "ips",
+              "domains",
+              "geoip",
+              "geosite"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
           "id": {
@@ -1023,7 +1730,9 @@
           "name": {
             "type": "string"
           },
-          "split": true
+          "split": {
+            "$ref": "#/$defs/SplitTunnel"
+          }
         },
         "required": [
           "id",
@@ -1054,6 +1763,131 @@
           "applied"
         ],
         "title": "ApplyResult",
+        "type": "object"
+      }
+    },
+    "server.switch": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `server.switch`: live-switch the active server while connected.",
+        "properties": {
+          "flush_connections": {
+            "default": false,
+            "type": "boolean"
+          },
+          "profile_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile_id"
+        ],
+        "title": "SwitchParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "Mode": {
+            "enum": [
+              "tun",
+              "system_proxy"
+            ],
+            "type": "string"
+          },
+          "State": {
+            "oneOf": [
+              {
+                "enum": [
+                  "stopped",
+                  "starting",
+                  "running",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "switching",
+                "description": "Transitioning traffic to another profile during `server.switch` (kill switch held closed).",
+                "type": "string"
+              },
+              {
+                "const": "reconnecting",
+                "description": "The engine exited unexpectedly and is being restarted (attempt in `detail`).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `status`, `server.switch`, and data of the `state` event.",
+        "properties": {
+          "active_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delay_ms": {
+            "description": "Round-trip through the proxy in ms (clash_api delay test); only in `status` while running.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "engine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kill_switch_blocking": {
+            "default": false,
+            "description": "True when the service failed while the WFP kill switch remains active and blocking traffic.",
+            "type": "boolean"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Mode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proxy_port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/$defs/State"
+          },
+          "tcp_only": {
+            "default": false,
+            "type": "boolean"
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "detail"
+        ],
+        "title": "Status",
         "type": "object"
       }
     },
@@ -1290,6 +2124,11 @@
                 "type": "string"
               },
               {
+                "const": "switching",
+                "description": "Transitioning traffic to another profile during `server.switch` (kill switch held closed).",
+                "type": "string"
+              },
+              {
                 "const": "reconnecting",
                 "description": "The engine exited unexpectedly and is being restarted (attempt in `detail`).",
                 "type": "string"
@@ -1298,7 +2137,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Result of `status` and data of the `state` event.",
+        "description": "Result of `status`, `server.switch`, and data of the `state` event.",
         "properties": {
           "active_profile_id": {
             "type": [
@@ -1542,6 +2381,322 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "null",
         "type": "null"
+      }
+    },
+    "usage.get": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "DailyUsage": {
+            "description": "One UTC calendar day of aggregated traffic and connected duration.",
+            "properties": {
+              "date": {
+                "description": "UTC date formatted as `YYYY-MM-DD`.",
+                "type": "string"
+              },
+              "down_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "duration_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "up_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "date",
+              "up_bytes",
+              "down_bytes",
+              "duration_secs"
+            ],
+            "type": "object"
+          },
+          "ProfileUsage": {
+            "description": "Aggregated traffic and connected duration for a single profile.",
+            "properties": {
+              "down_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "duration_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "profile_id": {
+                "type": "string"
+              },
+              "up_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "profile_id",
+              "name",
+              "up_bytes",
+              "down_bytes",
+              "duration_secs"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Secret-free session and all-time usage totals returned by `usage.get`.",
+        "properties": {
+          "all_time_down_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "all_time_duration_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "all_time_up_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "by_profile": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProfileUsage"
+            },
+            "type": "array"
+          },
+          "daily": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/DailyUsage"
+            },
+            "type": "array"
+          },
+          "session_down_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_duration_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_started_unix": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_up_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_sessions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_up_bytes",
+          "session_down_bytes",
+          "session_duration_secs",
+          "all_time_up_bytes",
+          "all_time_down_bytes",
+          "all_time_duration_secs",
+          "total_sessions"
+        ],
+        "title": "UsageStats",
+        "type": "object"
+      }
+    },
+    "usage.reset": {
+      "params": {
+        "$defs": {
+          "UsageResetScope": {
+            "description": "Scope for `usage.reset`.",
+            "enum": [
+              "session",
+              "all_time"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `usage.reset`.",
+        "properties": {
+          "scope": {
+            "$ref": "#/$defs/UsageResetScope"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "UsageResetParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "DailyUsage": {
+            "description": "One UTC calendar day of aggregated traffic and connected duration.",
+            "properties": {
+              "date": {
+                "description": "UTC date formatted as `YYYY-MM-DD`.",
+                "type": "string"
+              },
+              "down_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "duration_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "up_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "date",
+              "up_bytes",
+              "down_bytes",
+              "duration_secs"
+            ],
+            "type": "object"
+          },
+          "ProfileUsage": {
+            "description": "Aggregated traffic and connected duration for a single profile.",
+            "properties": {
+              "down_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "duration_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "profile_id": {
+                "type": "string"
+              },
+              "up_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "profile_id",
+              "name",
+              "up_bytes",
+              "down_bytes",
+              "duration_secs"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Secret-free session and all-time usage totals returned by `usage.get`.",
+        "properties": {
+          "all_time_down_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "all_time_duration_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "all_time_up_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "by_profile": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProfileUsage"
+            },
+            "type": "array"
+          },
+          "daily": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/DailyUsage"
+            },
+            "type": "array"
+          },
+          "session_down_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_duration_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_started_unix": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_up_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_sessions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_up_bytes",
+          "session_down_bytes",
+          "session_duration_secs",
+          "all_time_up_bytes",
+          "all_time_down_bytes",
+          "all_time_duration_secs",
+          "total_sessions"
+        ],
+        "title": "UsageStats",
+        "type": "object"
       }
     }
   },

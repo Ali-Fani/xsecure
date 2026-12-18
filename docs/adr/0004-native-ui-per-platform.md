@@ -1,6 +1,6 @@
 # ADR 0004: Native UI per platform, WinUI 3 for v1
 
-- Status: Accepted
+- Status: Superseded by [ADR 0011](0011-tauri-desktop-ui-and-hybrid-service.md) (kept during `ui/windows/` transition until `v0.2.0-alpha.1` passes Windows QA)
 - Date: 2026-11-20
 
 ## Context

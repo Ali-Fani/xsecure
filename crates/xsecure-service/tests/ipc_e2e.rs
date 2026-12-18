@@ -27,12 +27,12 @@ fn engine_dir() -> PathBuf {
 fn start_with(pipe: &str, dev_owner_access: bool) -> std::io::Result<Server> {
     Server::new(
         Store::open(tmp("state")).unwrap(),
-        Config { pipe_name: pipe.to_string(), dev_owner_access, engine_dir: engine_dir() },
+        Config::privileged(pipe.to_string(), dev_owner_access, engine_dir()),
     )
 }
 
 fn start_in(pipe: &str, state: PathBuf, engine_dir: PathBuf) -> std::io::Result<Server> {
-    Server::new(Store::open(state).unwrap(), Config { pipe_name: pipe.to_string(), dev_owner_access: true, engine_dir })
+    Server::new(Store::open(state).unwrap(), Config::privileged(pipe.to_string(), true, engine_dir))
 }
 
 struct Conn {
@@ -492,6 +492,7 @@ fn killswitch_wiring() {
         domains: vec![],
         geoip: vec![],
         geosite: vec![],
+        app_routes: vec![],
     })
     .unwrap();
     c.call("routing.set", json!({ "routing": [{ "id": "all-direct", "name": "d", "split": split }], "active": "all-direct" })).unwrap();

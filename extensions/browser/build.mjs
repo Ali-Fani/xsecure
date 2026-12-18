@@ -129,6 +129,7 @@ function ensureIcons() {
   fs.mkdirSync(ICONS_DIR, { recursive: true });
   for (const size of [16, 48, 128]) {
     const iconPath = path.join(ICONS_DIR, `icon-${size}.png`);
+    if (fs.existsSync(iconPath)) continue;
     const png = renderShieldIconPng(size);
     fs.writeFileSync(iconPath, png);
   }

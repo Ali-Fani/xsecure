@@ -74,35 +74,72 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check licenses, bans, sources
+      - name: Check licenses, bans, sources (root GPL-2.0 workspace)
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           command: check licenses bans sources
 
+      - name: Check licenses, bans, sources (Tauri MIT workspace)
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          manifest-path: ui/desktop/src-tauri/Cargo.toml
+          command: check licenses bans sources
+
       # Advisories change daily, so a new advisory should not block unrelated PRs.
-      - name: Check advisories (non-blocking)
+      - name: Check advisories (non-blocking, root workspace)
         uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         continue-on-error: true
         with:
           command: check advisories
 
-  winui:
-    name: build WinUI 3 app (Windows)
+      - name: Check advisories (non-blocking, Tauri workspace)
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        continue-on-error: true
+        with:
+          manifest-path: ui/desktop/src-tauri/Cargo.toml
+          command: check advisories
+
+  desktop-ui:
+    name: Tauri desktop UI (typecheck, vitest, clippy, test)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+      - name: Setup Node 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          dotnet-version: "8.0.x"
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/desktop/package-lock.json
 
-      - name: Build WinUI 3 app
-        run: dotnet build ui/windows/Xsecure.App/Xsecure.App.csproj -p:Platform=x64 -c Release
+      - name: Frontend install, typecheck, test, and build
+        working-directory: ui/desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+
+      - name: Install Rust (stable, clippy, rustfmt)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch (no version tags)
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache cargo (Tauri workspace)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ui/desktop/src-tauri
+
+      - name: Clippy (Tauri shell)
+        run: cargo clippy --manifest-path ui/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Test (Tauri shell)
+        run: cargo test --manifest-path ui/desktop/src-tauri/Cargo.toml --locked
 
   extension:
     name: browser extension (build, tests)

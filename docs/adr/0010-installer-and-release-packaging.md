@@ -9,7 +9,7 @@ End users should never need Rust/Node/.NET toolchains, manual scripts (`scripts/
 
 - The privileged `xsecure` Windows service runs as `LocalSystem` and must live in a root-owned directory (`%ProgramFiles%\xsecure\`) so unprivileged users cannot swap binaries before SHA-256 verification.
 - M3 kernel tunnels and split-tunneling require registering kernel drivers (`ovpn-dco-win` and the Windscribe / Mullvad split-tunnel driver services), which rules out Store/MSIX app containers cleanly without awkward external installers.
-- Bundled third-party engines (`sing-box`, `xray`, `tor` + `lyrebird`, optional `psiphon-tunnel-core`, M3 helpers/drivers) remain **separate unmodified executables** alongside their license texts and source offers (`licenses/`), and the installer must present Microsoft's Windows App SDK license terms alongside open-source notices ([ADR 0008](0008-license-gpl-2.md)).
+- Bundled third-party engines (`sing-box`, `xray`, `tor` + `lyrebird`, optional `psiphon-tunnel-core`, M3 helpers/drivers) remain **separate unmodified executables** alongside their license texts and source offers (`licenses/`). For `v0.1.x` WinUI 3 builds, the installer presents Microsoft's Windows App SDK license terms; `v0.2+` Tauri v2 builds ([ADR 0011](0011-tauri-desktop-ui-and-hybrid-service.md)) remove the Windows App SDK runtime and its license terms completely.
 - Uninstall must never leave the user's machine offline if a crash left persistent WFP kill-switch filters active.
 
 ## Decision
@@ -23,12 +23,12 @@ We reject MSIX and choose a **WiX v5 MSI (`xsecure-x64.msi`)** paired with a **c
   - Installs all binaries, pinned engines (`engines\` with SHA-256 sidecars), and `licenses\` into `%ProgramFiles%\xsecure\`:
     ```text
     %ProgramFiles%\xsecure\
-      Xsecure.App.exe          # self-contained WinUI 3 desktop UI (+ Windows App SDK runtime)
+      xsecure-ui.exe           # Tauri v2 desktop UI (v0.2+, ADR 0011; replaces Xsecure.App.exe)
       xsecure-service.exe      # LocalSystem Windows service (owns engines, WFP, DPAPI state)
       xsecure.exe              # CLI client
       xsecure-native-host.exe  # browser native-messaging stdio <-> pipe bridge
       engines\                 # pinned sidecar/tunnel binaries + .sha256 files
-      licenses\                # GPL-2.0, MIT, Windows App SDK terms, bundled engine licenses + NOTICE
+      licenses\                # GPL-2.0, MIT, bundled engine licenses + NOTICE (WinAppSDK terms removed in v0.2+)
     ```
   - Registers `xsecure` service (`LocalSystem`, `delayed-auto`, SCM crash-recovery actions: restart after 5 s / 15 s / 30 s, started automatically at the end of install).
   - Registers `com.xsecure.native` native-messaging manifests for Chrome, Edge, and Firefox and creates Start Menu / Desktop shortcuts.
@@ -69,4 +69,5 @@ We reject MSIX and choose a **WiX v5 MSI (`xsecure-x64.msi`)** paired with a **c
 
 - Zero manual setup steps for users: one installer click lays down binaries, verified engines, Windows service, native-messaging host, and license notices.
 - `scripts/package.ps1` can be added incrementally right away for local bundle testing, while `installer/` + `.github/workflows/release.yml` land in **M4** after M3 kernel drivers (`ovpn-dco-win`, split-tunnel drivers) and `licenses/` are in place.
-- The existing in-app one-click UAC **Install & start service** flow (`ServiceControl.cs` + `xsecure-service.exe --install`) remains valuable for both dev builds and the portable `.zip` release.
+- The existing in-app one-click UAC **Install & start service** flow (`xsecure-service.exe --install`) remains valuable for both dev builds, portable `.zip` user-mode upgrades, and the legacy `ServiceControl.cs`.
+- **v0.2+ packaging updates ([ADR 0011](0011-tauri-desktop-ui-and-hybrid-service.md)):** MSI/Bundle `UpgradeCode`s are preserved for seamless `v0.1.9` → `v0.2.0` upgrades; the MSI binary switches to `xsecure-ui.exe` (dropping the 501-file WinUI runtime group), adds an Evergreen WebView2 check, and `.github/workflows/release.yml` Ed25519-signs `xsecure-<version>-win-x64.msi` via `TAURI_SIGNING_PRIVATE_KEY` to publish `latest.json` and rolling `beta-channel/latest-beta.json`.

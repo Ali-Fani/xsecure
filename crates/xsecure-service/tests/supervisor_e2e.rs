@@ -37,6 +37,7 @@ fn split_off() -> SplitTunnel {
         domains: vec![],
         geoip: vec![],
         geosite: vec![],
+        app_routes: vec![],
     }
 }
 

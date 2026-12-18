@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: MIT OR GPL-2.0-or-later
 //! Fails when `docs/ipc-schema.json` is out of date. Rewrite it with `UPDATE_SCHEMA=1 cargo test -p xsecure-ipc`.
 #![cfg(feature = "schema")]
 

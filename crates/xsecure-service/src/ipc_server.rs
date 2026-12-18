@@ -23,46 +23,54 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE};
 use windows_sys::Win32::System::IO::CancelIoEx;
-use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
-};
+use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, PeekNamedPipe};
 use xsecure_core::{
     AppMatch, ConnectMode, EngineKind, Protocol, ProtocolKind, RuleSetUrls, SidecarKind, SplitMode, SplitTunnel,
 };
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
-use crate::killswitch::{Allow, KillSwitch};
+use crate::killswitch::Allow;
 use crate::log;
 use crate::netif;
+use crate::platform::{killswitch as ks_plat, transport};
 use crate::store::{self, Store};
 use crate::subscriptions::{self, FetchOptions};
 use crate::supervisor::{Clash, EngineState, StartOptions, Supervisor, Target, lock_or_recover};
+use crate::usage::UsageTracker;
 use crate::winsec::Sd;
 use crate::{log_debug, log_error, log_info, log_warn};
 
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\xsecure";
-/// SYSTEM, Administrators: full. Interactive users: 0x12018B = FILE_READ_DATA 0x1 | FILE_WRITE_DATA 0x2 | FILE_WRITE_ATTRIBUTES 0x100 (std open needs it) |
-/// FILE_READ_EA 0x8 | FILE_READ_ATTRIBUTES 0x80 | READ_CONTROL 0x20000 | SYNCHRONIZE 0x100000, i.e. no
-/// FILE_APPEND_DATA (= FILE_CREATE_PIPE_INSTANCE), so they cannot add instances of our pipe name.
-/// Clients must therefore open with exactly FILE_READ_DATA | FILE_WRITE_DATA, not GENERIC_*.
-const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)";
 const MAX_CONNECTIONS: usize = 32;
 const MAX_INFLIGHT_PER_CONN: usize = 16;
+const MAX_SELECTOR_MEMBERS: usize = 64;
 const HELLO_DEADLINE: Duration = Duration::from_secs(30);
+const REQUIRES_PRIV_TUN: &str = "requires_privileged_service: TUN mode requires the privileged background service";
+const REQUIRES_PRIV_KS: &str = "requires_privileged_service: Kill Switch requires the privileged background service";
+const REQUIRES_PRIV_KERNEL: &str = "requires_privileged_service: kernel tunnel engines (OpenVPN/IKEv2) require the privileged background service";
 
-/// Chosen by the code that builds the server (tests), never by a client.
+/// Chosen by the code that builds the server (service host / tests), never by a client.
 pub struct Config {
     pub pipe_name: String,
     /// Dev/test only: also give the pipe's owner (the unelevated developer account, not SYSTEM)
     /// full access, so the server can add instances of its own pipe. Production runs as SYSTEM.
     pub dev_owner_access: bool,
     pub engine_dir: PathBuf,
+    /// Privileged daemon (default) vs unprivileged `--user-mode` (System Proxy only).
+    pub runtime_mode: ipc::RuntimeMode,
+}
+
+impl Config {
+    pub fn privileged(pipe_name: String, dev_owner_access: bool, engine_dir: PathBuf) -> Self {
+        Self { pipe_name, dev_owner_access, engine_dir, runtime_mode: ipc::RuntimeMode::PrivilegedDaemon }
+    }
+
+    pub fn user_mode(pipe_name: String, engine_dir: PathBuf) -> Self {
+        Self { pipe_name, dev_owner_access: false, engine_dir, runtime_mode: ipc::RuntimeMode::UserMode }
+    }
 }
 
 struct Inner {
@@ -94,7 +102,7 @@ const AUTO_PROFILE_ID: &str = "__auto__";
 
 struct Shared {
     inner: Mutex<Inner>,
-    /// Serializes connect/disconnect engine lifecycle transitions without holding `inner`.
+    /// Serializes connect/disconnect/switch engine lifecycle transitions without holding `inner`.
     connect_op: Mutex<()>,
     connect_gen: AtomicU64,
     ipv6_tun_failed: AtomicBool,
@@ -103,6 +111,8 @@ struct Shared {
     pipe_name: String,
     engine_dir: PathBuf,
     run_dir: PathBuf,
+    runtime_mode: ipc::RuntimeMode,
+    usage: Arc<UsageTracker>,
     stop: AtomicBool,
     conns: AtomicUsize,
     /// True when this server instance raised (or adopted at production startup) WFP kill-switch filters.
@@ -131,34 +141,6 @@ impl ServerHandle {
     }
 }
 
-fn create_instance(name: &str, first: bool, sd: &Sd) -> io::Result<HANDLE> {
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
-    if first {
-        // Fails with ACCESS_DENIED if any instance of the name already exists (anti-squatting).
-        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-    }
-    // SAFETY: wide is NUL-terminated; sa points at a live descriptor.
-    let h = unsafe {
-        CreateNamedPipeW(
-            wide.as_ptr(),
-            open_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            64 * 1024,
-            64 * 1024,
-            0,
-            &sa,
-        )
-    };
-    if h == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(h) }
-}
-
 fn empty_status() -> ipc::Status {
     ipc::Status {
         state: ipc::State::Stopped,
@@ -177,25 +159,33 @@ fn empty_status() -> ipc::Status {
 impl Server {
     /// Takes the pipe name (fails if it is already in use) and starts the engine monitor.
     pub fn new(store: Store, cfg: Config) -> io::Result<Self> {
-        let sddl = if cfg.dev_owner_access { format!("{PIPE_SDDL}(A;;GA;;;OW)") } else { PIPE_SDDL.to_string() };
+        let sddl = match cfg.runtime_mode {
+            ipc::RuntimeMode::UserMode => transport::user_mode_pipe_sddl()?,
+            ipc::RuntimeMode::PrivilegedDaemon => transport::privileged_pipe_sddl(cfg.dev_owner_access),
+        };
         let sd = Sd::from_sddl(&sddl)?;
-        let pending = create_instance(&cfg.pipe_name, true, &sd)?;
-        log_info!("pipe accepted at {}", cfg.pipe_name);
+        let pending = transport::create_pipe_instance(&cfg.pipe_name, true, &sd)?;
+        log_info!("pipe accepted at {} (mode={:?})", cfg.pipe_name, cfg.runtime_mode);
         let run_dir = store.dir().join("run");
+        let usage = Arc::new(UsageTracker::open(store.dir()));
         log_info!("pipe {} starting", cfg.pipe_name);
         log_info!("engine dir: {}", cfg.engine_dir.display());
         log_info!("run dir: {}", run_dir.display());
         // Drop secrets a crashed earlier run left behind; nothing is running yet.
         crate::supervisor::remove_run_secrets(&run_dir);
-        let auto = {
+        let auto = if cfg.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon {
             let s = store.settings();
             if s.auto_connect {
-                s.last_profile_id.clone().zip(s.last_mode)
+                s.last_profile_id.clone().map(|id| (id, s.last_mode.unwrap_or(ipc::Mode::Tun)))
             } else {
                 None
             }
+        } else {
+            None
         };
-        let ks_adopted = cfg.pipe_name == DEFAULT_PIPE && KillSwitch::is_enabled();
+        let ks_adopted = cfg.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon
+            && cfg.pipe_name == DEFAULT_PIPE
+            && ks_plat::is_enabled();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 store,
@@ -220,6 +210,8 @@ impl Server {
             pipe_name: cfg.pipe_name,
             engine_dir: cfg.engine_dir,
             run_dir,
+            runtime_mode: cfg.runtime_mode,
+            usage,
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
             ks_active: AtomicBool::new(ks_adopted),
@@ -237,12 +229,25 @@ impl Server {
             let s = shared.clone();
             std::thread::spawn(move || f(&s));
         }
-        if let Some((profile_id, mode)) = auto {
+        if let Some((profile_id, saved_mode)) = auto {
             let s = shared.clone();
             std::thread::spawn(move || {
                 if !s.stop.load(Ordering::SeqCst) {
-                    log_info!("auto-connect: starting {profile_id}");
-                    if let Err(e) = connect(&s, ipc::ConnectParams { profile_id, mode, group: None }) {
+                    let forced_warn = if saved_mode != ipc::Mode::Tun {
+                        log_warn!(
+                            "auto-connect: saved mode was {:?}; enforcing TUN mode for privileged boot auto-connect",
+                            saved_mode
+                        );
+                        Some("auto-connect enforced TUN mode (system proxy is not available without a user session)".to_string())
+                    } else {
+                        None
+                    };
+                    log_info!("auto-connect: starting {profile_id} in tun mode");
+                    if let Err(e) = connect_with_warning(
+                        &s,
+                        ipc::ConnectParams { profile_id, mode: ipc::Mode::Tun, group: None },
+                        forced_warn,
+                    ) {
                         log_warn!("auto-connect failed: {e}");
                     }
                 }
@@ -270,7 +275,7 @@ impl Server {
                 break Ok(());
             }
             // Always hold a fresh listening instance before serving, so the name never lapses.
-            let next = match create_instance(&self.shared.pipe_name, false, &self.sd) {
+            let next = match transport::create_pipe_instance(&self.shared.pipe_name, false, &self.sd) {
                 Ok(n) => n,
                 Err(e) => {
                     log_error!("cannot create the next pipe instance: {e}");
@@ -295,6 +300,7 @@ impl Server {
         };
         log_info!("accept loop ended");
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.usage.flush();
         let (sup, ovpn, ikev2) = {
             let mut inner = lock_or_recover(&self.shared.inner);
             if let Some(c) = inner.cancel.take() {
@@ -388,6 +394,13 @@ fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathB
             (!p.supports_udp(), Some(p.engine_name().to_string()), bins)
         }
         Target::Group(_) => (false, Some("sing-box".to_string()), Vec::new()),
+        Target::Selector { profiles, active_id } => {
+            let tcp_only = profiles
+                .iter()
+                .find(|(id, _)| id == active_id)
+                .is_some_and(|(_, p)| !p.supports_udp());
+            (tcp_only, Some("sing-box".to_string()), Vec::new())
+        }
     }
 }
 
@@ -419,7 +432,7 @@ fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: boo
             return Err("tunnel adapter not found".to_string());
         }
     };
-    match KillSwitch::enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)) {
+    match ks_plat::enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)) {
         Ok(()) => {
             sh.ks_active.store(true, Ordering::SeqCst);
             Ok(())
@@ -588,6 +601,7 @@ fn monitor(sh: &Shared) {
                 sh.set_status_ex(ipc::State::Reconnecting, msg, mode, mixed_port, active_profile_id, warn, tcp_only, engine, false);
             }
             2 => {
+                sh.usage.reset_raw_baseline();
                 let mut detail = warn.clone().unwrap_or_default();
                 if ks
                     && mode == Some(ipc::Mode::Tun)
@@ -603,18 +617,18 @@ fn monitor(sh: &Shared) {
     }
 }
 
-/// Polls clash_api `/connections` every second while running and pushes `traffic` events.
+/// Polls clash_api `/connections` every second while running — EVEN with 0 connected IPC clients —
+/// to keep persistent usage statistics accurate, and pushes enriched `traffic` events when clients
+/// are subscribed.
 fn traffic_loop(sh: &Shared) {
-    let mut prev: Option<(u64, u64, Instant)> = None;
     while !sh.stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_secs(1));
         let clash = {
             let inner = lock_or_recover(&sh.inner);
             inner.sup.as_ref().filter(|s| s.state() == EngineState::Running).map(Supervisor::clash)
         };
-        let nobody = lock_or_recover(&sh.clients).is_empty();
-        let Some(c) = clash.filter(|_| !nobody) else {
-            prev = None;
+        let Some(c) = clash else {
+            sh.usage.flush_if_due(Instant::now());
             continue;
         };
         let Ok(body) = c.get("/connections", Duration::from_secs(2)) else { continue };
@@ -622,16 +636,21 @@ fn traffic_loop(sh: &Shared) {
         let up = v["uploadTotal"].as_u64().unwrap_or(0);
         let down = v["downloadTotal"].as_u64().unwrap_or(0);
         let now = Instant::now();
-        let (up_bps, down_bps) = match prev {
-            Some((pu, pd, t)) => {
-                let ms = now.duration_since(t).as_millis().max(1) as u64;
-                (up.saturating_sub(pu) * 1000 / ms, down.saturating_sub(pd) * 1000 / ms)
-            }
-            None => (0, 0),
-        };
-        prev = Some((up, down, now));
-        let t = ipc::Traffic { up_bps, down_bps, up_total: up, down_total: down };
-        sh.push("traffic", serde_json::to_value(t).unwrap());
+        let sample = sh.usage.record_sample(up, down, now, now_unix());
+        sh.usage.flush_if_due(now);
+        if !lock_or_recover(&sh.clients).is_empty() {
+            let t = ipc::Traffic {
+                up_bps: sample.up_bps,
+                down_bps: sample.down_bps,
+                up_total: up,
+                down_total: down,
+                session_up: sample.session_up,
+                session_down: sample.session_down,
+                all_time_up: sample.all_time_up,
+                all_time_down: sample.all_time_down,
+            };
+            sh.push("traffic", serde_json::to_value(t).unwrap());
+        }
     }
 }
 
@@ -982,7 +1001,7 @@ fn serve_conn(sh: &Arc<Shared>, h: HANDLE) {
             }
             let raw = &line[..line.len() - 1];
             if !greeted {
-                let (out, close, now_greeted) = handle_hello(raw);
+                let (out, close, now_greeted) = handle_hello(raw, sh.runtime_mode);
                 if write_line(&mut f, &clock, &out).is_err() || close {
                     return;
                 }
@@ -1038,7 +1057,7 @@ fn json<T: Serialize>(v: T) -> Result<Value, String> {
 }
 
 /// Handles the initial `hello` handshake. Returns `(response line, close connection, greeted)`.
-fn handle_hello(line: &[u8]) -> (String, bool, bool) {
+fn handle_hello(line: &[u8], runtime_mode: ipc::RuntimeMode) -> (String, bool, bool) {
     let Ok(req) = serde_json::from_slice::<Request>(line) else {
         log_warn!("malformed request ({} bytes) from a client", line.len());
         return (reply(0, Err("malformed request".into())), true, false);
@@ -1048,11 +1067,18 @@ fn handle_hello(line: &[u8]) -> (String, bool, bool) {
     }
     match params::<ipc::HelloParams>(req.params) {
         Ok(p) if p.protocol_version == PROTOCOL_VERSION => {
+            let capabilities = match runtime_mode {
+                ipc::RuntimeMode::PrivilegedDaemon => ipc::Capabilities::privileged_default(),
+                ipc::RuntimeMode::UserMode => ipc::Capabilities::user_mode(),
+            };
             let r = ipc::HelloResult {
                 protocol_version: PROTOCOL_VERSION,
                 service_version: env!("CARGO_PKG_VERSION").into(),
+                runtime_mode,
+                capabilities,
+                platform: std::env::consts::OS.to_string(),
             };
-            log_debug!("client greeted (protocol {PROTOCOL_VERSION})");
+            log_debug!("client greeted (protocol {PROTOCOL_VERSION}, mode {runtime_mode:?})");
             (reply(req.id, json(r)), false, true)
         }
         Ok(_) => (reply(req.id, Err("unsupported protocol version".into())), true, false),
@@ -1093,7 +1119,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                     .store
                     .list()
                     .iter()
-                    .map(|s| ipc::ProfileSummary::with_group(&s.id, &s.profile, s.group.clone()))
+                    .map(|s| profile_summary(&s.id, &s.profile, s.group.clone()))
                     .collect::<Vec<_>>(),
             )
         }
@@ -1267,6 +1293,13 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         }
         "connect" => connect(sh, params(p)?),
         "disconnect" => disconnect(sh),
+        "server.switch" => server_switch(sh, params(p)?),
+        "usage.get" => json(sh.usage.snapshot()),
+        "usage.reset" => {
+            let p: ipc::UsageResetParams = params(p)?;
+            let stats = sh.usage.reset(p.scope).map_err(io_err)?;
+            json(stats)
+        }
         "connections.list" => {
             let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
             let Some(c) = clash else {
@@ -1322,6 +1355,19 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
     }
 }
 
+fn profile_summary(id: &str, p: &xsecure_core::Profile, group: Option<String>) -> ipc::ProfileSummary {
+    ipc::ProfileSummary {
+        id: id.into(),
+        name: p.name.clone(),
+        server: p.server.clone(),
+        port: p.port,
+        protocol: p.protocol_name().into(),
+        group,
+        tcp_only: !p.supports_udp(),
+        engine: Some(p.engine_name().to_string()),
+    }
+}
+
 fn active_split(store: &Store) -> SplitTunnel {
     let (routing, active) = store.routing();
     active
@@ -1334,6 +1380,7 @@ fn active_split(store: &Store) -> SplitTunnel {
             domains: vec![],
             geoip: vec![],
             geosite: vec![],
+            app_routes: vec![],
         })
 }
 
@@ -1381,6 +1428,20 @@ fn pick_best_sidecar(candidates: Vec<xsecure_core::Profile>) -> Option<xsecure_c
     candidates.into_iter().nth(best_idx)
 }
 
+fn is_buildable_singbox(id: &str, p: &xsecure_core::Profile) -> bool {
+    p.kind() == ProtocolKind::SingBox
+        && !matches!(p.protocol, Protocol::Naive { .. })
+        && xsecure_core::build_urltest_config(&[(id, p)], 1, "s", "l.log").is_ok()
+}
+
+fn profile_display_name(store: &Store, id: &str) -> String {
+    if id == AUTO_PROFILE_ID {
+        "Auto".to_string()
+    } else {
+        store.get(id).map_or_else(|| id.to_string(), |sp| sp.profile.name.clone())
+    }
+}
+
 fn build_target(store: &Store, p: &ipc::ConnectParams) -> Result<Target, String> {
     if p.profile_id == AUTO_PROFILE_ID {
         let group_filter = p.group.as_deref();
@@ -1410,8 +1471,25 @@ fn build_target(store: &Store, p: &ipc::ConnectParams) -> Result<Target, String>
         }
         Err("no compatible servers available for auto-select".into())
     } else {
-        let prof = store.get(&p.profile_id).ok_or("unknown profile")?.profile.clone();
-        Ok(Target::Single(Box::new(prof)))
+        let sp = store.get(&p.profile_id).ok_or("unknown profile")?;
+        if is_buildable_singbox(&sp.id, &sp.profile) {
+            let mut profiles = vec![(sp.id.clone(), sp.profile.clone())];
+            for other in store.list() {
+                if profiles.len() >= MAX_SELECTOR_MEMBERS {
+                    break;
+                }
+                if other.id == sp.id || is_info_banner_profile(&other.profile) {
+                    continue;
+                }
+                if is_buildable_singbox(&other.id, &other.profile) {
+                    profiles.push((other.id.clone(), other.profile.clone()));
+                }
+            }
+            if profiles.len() > 1 {
+                return Ok(Target::Selector { profiles, active_id: sp.id.clone() });
+            }
+        }
+        Ok(Target::Single(Box::new(sp.profile.clone())))
     }
 }
 
@@ -1529,7 +1607,7 @@ fn trigger_restart_in_place(
     std::thread::spawn(move || {
         log_info!("restarting engine in place for settings/routing change");
         if let Err(e) =
-            start_engine_lifecycle(&sh_bg, p, target, split, settings, my_gen, my_cancel, old, enable_ks_before)
+            start_engine_lifecycle(&sh_bg, p, target, split, settings, my_gen, my_cancel, old, enable_ks_before, None, false, None)
         {
             log_warn!("in-place restart failed: {e}");
         }
@@ -1538,9 +1616,21 @@ fn trigger_restart_in_place(
 }
 
 fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
+    connect_with_warning(sh, p, None)
+}
+
+fn connect_with_warning(sh: &Shared, p: ipc::ConnectParams, extra_warning: Option<String>) -> Result<Value, String> {
+    if sh.runtime_mode == ipc::RuntimeMode::UserMode && p.mode == ipc::Mode::Tun {
+        return Err(REQUIRES_PRIV_TUN.into());
+    }
     let (target, split, settings, my_gen, my_cancel, old) = {
         let mut inner = lock_or_recover(&sh.inner);
         let target = build_target(&inner.store, &p)?;
+        if sh.runtime_mode == ipc::RuntimeMode::UserMode
+            && matches!(&target, Target::Single(prof) if prof.engine() == EngineKind::KernelTunnel)
+        {
+            return Err(REQUIRES_PRIV_KERNEL.into());
+        }
         let split = active_split(&inner.store);
         let settings = inner.store.settings().clone();
         if let Some(prev_cancel) = inner.cancel.take() {
@@ -1560,8 +1650,321 @@ fn connect(sh: &Shared, p: ipc::ConnectParams) -> Result<Value, String> {
         inner.connected_target = Some(p.clone());
         (target, split, settings, my_gen, my_cancel, old)
     };
-    start_engine_lifecycle(sh, p, target, split, settings, my_gen, my_cancel, old, true)?;
+    start_engine_lifecycle(sh, p, target, split, settings, my_gen, my_cancel, old, true, extra_warning, true, None)?;
     Ok(Value::Null)
+}
+
+/// Live server switching (`server.switch`):
+/// - Fast path (`< 50 ms`, zero TUN drop): if the requested profile is in the running `selector`
+///   group, switch via Clash API `PUT /proxies/proxy` (+ optional `DELETE /connections` flush).
+/// - Sidecar / cross-engine path: emit `State::Switching` (keeping `active_profile_id = old_id`),
+///   pre-start & health-check any new sidecar on a fresh loopback port while holding the WFP Kill
+///   Switch closed, swap cleanly, and roll back to the previous active profile on failure.
+fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
+    if !valid_id(&p.profile_id) {
+        return Err("invalid profile id".into());
+    }
+    let _op = lock_or_recover(&sh.connect_op);
+    let (
+        old_id,
+        old_mode,
+        old_mixed_port,
+        old_warning,
+        old_tcp_only,
+        old_engine,
+        old_sidecar_bins,
+        old_connected_target,
+        new_prof,
+        new_target,
+        split,
+        settings,
+        old_target,
+    ) = {
+        let inner = lock_or_recover(&sh.inner);
+        let has_running = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
+        if !has_running {
+            return Err("not connected".into());
+        }
+        let old_id = inner.active_profile_id.clone().ok_or("not connected")?;
+        let old_mode = inner.mode.unwrap_or(ipc::Mode::SystemProxy);
+        let sp = inner.store.get(&p.profile_id).ok_or("unknown profile")?;
+        let new_prof = sp.profile.clone();
+        if sh.runtime_mode == ipc::RuntimeMode::UserMode && new_prof.engine() == EngineKind::KernelTunnel {
+            return Err(REQUIRES_PRIV_KERNEL.into());
+        }
+        if new_prof.engine() == EngineKind::KernelTunnel && old_mode == ipc::Mode::SystemProxy {
+            return Err("kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".into());
+        }
+
+        // Fast path: already on this profile.
+        if old_id == p.profile_id {
+            return json(lock_or_recover(&sh.status).clone());
+        }
+
+        // Fast path: native sing-box selector hot-swap (< 50 ms, zero TUN drop).
+        if let Some(sup) = inner.sup.as_ref()
+            && sup.state() == EngineState::Running
+            && sup.selector_ids().iter().any(|id| id == &p.profile_id)
+        {
+            sup.switch_selector(&p.profile_id, p.flush_connections)?;
+            let new_name = new_prof.name.clone();
+            let tcp_only = !new_prof.supports_udp();
+            let engine = Some(new_prof.engine_name().to_string());
+            let mixed_port = inner.mixed_port;
+            let warning = inner.warning.clone();
+            drop(inner);
+            let mut inner = lock_or_recover(&sh.inner);
+            inner.active_profile_id = Some(p.profile_id.clone());
+            inner.connected_target = Some(ipc::ConnectParams {
+                profile_id: p.profile_id.clone(),
+                mode: old_mode,
+                group: None,
+            });
+            inner.tcp_only = tcp_only;
+            inner.engine = engine.clone();
+            let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode);
+            drop(inner);
+            sh.usage.on_switch(&p.profile_id, &new_name, false, now_unix());
+            let st = ipc::Status {
+                state: ipc::State::Running,
+                detail: warning.clone().unwrap_or_default(),
+                delay_ms: None,
+                mode: Some(old_mode),
+                proxy_port: mixed_port,
+                active_profile_id: Some(p.profile_id.clone()),
+                warning,
+                tcp_only,
+                engine,
+                kill_switch_blocking: false,
+            };
+            *lock_or_recover(&sh.status) = st.clone();
+            sh.push("state", serde_json::to_value(&st).unwrap());
+            log_info!("server.switch fast-path selector -> {}", p.profile_id);
+            return json(st);
+        }
+
+        let old_connected_target = inner.connected_target.clone();
+        let old_target = old_connected_target
+            .as_ref()
+            .and_then(|ct| build_target(&inner.store, ct).ok());
+        let new_target = build_target(
+            &inner.store,
+            &ipc::ConnectParams { profile_id: p.profile_id.clone(), mode: old_mode, group: None },
+        )?;
+        let split = active_split(&inner.store);
+        let settings = inner.store.settings().clone();
+        (
+            old_id,
+            old_mode,
+            inner.mixed_port,
+            inner.warning.clone(),
+            inner.tcp_only,
+            inner.engine.clone(),
+            inner.sidecar_bins.clone(),
+            old_connected_target,
+            new_prof,
+            new_target,
+            split,
+            settings,
+            old_target,
+        )
+    };
+
+    // Emit State::Switching while keeping active_profile_id = old_id (truthfulness rule).
+    sh.set_status_ex(
+        ipc::State::Switching,
+        String::new(),
+        Some(old_mode),
+        old_mixed_port,
+        Some(old_id.clone()),
+        old_warning.clone(),
+        old_tcp_only,
+        old_engine.clone(),
+        false,
+    );
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let connect_mode = match old_mode {
+        ipc::Mode::Tun => ConnectMode::Tun,
+        ipc::Mode::SystemProxy => ConnectMode::SystemProxy,
+    };
+    let mut rule_set_urls = RuleSetUrls::default();
+    if let Some(u) = &settings.geoip_url {
+        rule_set_urls.geoip = u.clone();
+    }
+    if let Some(u) = &settings.geosite_url {
+        rule_set_urls.geosite = u.clone();
+    }
+    let start_opts = StartOptions {
+        mode: connect_mode,
+        mixed_port: settings.proxy_port,
+        remote_dns: settings.remote_dns.clone(),
+        local_dns: settings.local_dns.clone(),
+        rule_set_urls,
+        cancel: cancel.clone(),
+        prefer_ipv4_tun: !settings.tun_ipv6
+            || sh.ipv6_tun_failed.load(Ordering::SeqCst)
+            || netif::windows_ipv6_disabled(),
+        tun_stack: settings.tun_stack.parse().unwrap_or_default(),
+    };
+
+    // Make-before-break: if the target is a sidecar, start and verify it on a fresh loopback port
+    // in an isolated directory BEFORE touching the currently running engine!
+    let prestarted = if matches!(new_prof.engine(), EngineKind::Sidecar(_)) {
+        let stage_dir = sh.run_dir.join("sidecar-switch");
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let _ = std::fs::create_dir_all(&stage_dir);
+        match Supervisor::prestart_sidecar(&new_prof, &sh.engine_dir, &stage_dir, &cancel) {
+            Ok(pair) => Some((pair, stage_dir)),
+            Err(e) => {
+                crate::supervisor::remove_run_secrets(&stage_dir);
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                let scrubbed = sh.scrub(&e);
+                log_warn!("server.switch prestart failed for {}: {scrubbed}; keeping {old_id}", p.profile_id);
+                sh.set_status_ex(
+                    ipc::State::Running,
+                    scrubbed.clone(),
+                    Some(old_mode),
+                    old_mixed_port,
+                    Some(old_id),
+                    old_warning,
+                    old_tcp_only,
+                    old_engine,
+                    false,
+                );
+                return Err(scrubbed);
+            }
+        }
+    } else {
+        None
+    };
+
+    // Hold WFP kill switch closed during swap (do NOT disable it).
+    let (new_tcp_only, new_engine, new_sidecar_bins) = target_meta(sh, &new_target);
+    let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon && settings.kill_switch;
+    if ks {
+        let mut union_bins = old_sidecar_bins.clone();
+        for b in &new_sidecar_bins {
+            if !union_bins.contains(b) {
+                union_bins.push(b.clone());
+            }
+        }
+        let _ = ks_plat::enable(&ks_allow(sh, &union_bins, None, settings.allow_lan));
+        sh.ks_active.store(true, Ordering::SeqCst);
+    }
+
+    let old_sessions = {
+        let mut inner = lock_or_recover(&sh.inner);
+        take_sessions(&mut inner)
+    };
+    drop(old_sessions);
+
+    let (pre_pair, stage_dir_opt) = match prestarted {
+        Some((pair, dir)) => (Some(pair), Some(dir)),
+        None => (None, None),
+    };
+
+    match Supervisor::start_with_sidecar(&new_target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, pre_pair) {
+        Ok(new_sup) => {
+            let tun_name = new_sup.tun_name().to_string();
+            let mixed_port = new_sup.mixed_port();
+            let new_params = ipc::ConnectParams {
+                profile_id: p.profile_id.clone(),
+                mode: old_mode,
+                group: None,
+            };
+            {
+                let mut inner = lock_or_recover(&sh.inner);
+                inner.sup = Some(new_sup);
+                inner.mode = Some(old_mode);
+                inner.mixed_port = mixed_port;
+                inner.active_profile_id = Some(p.profile_id.clone());
+                inner.connected_target = Some(new_params);
+                inner.tcp_only = new_tcp_only;
+                inner.engine = new_engine.clone();
+                inner.sidecar_bins = new_sidecar_bins.clone();
+                let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode);
+            }
+            if ks && old_mode == ipc::Mode::Tun {
+                let _ = ks_enable_tun(sh, &tun_name, &new_sidecar_bins, settings.allow_lan);
+            }
+            sh.usage.on_switch(&p.profile_id, &new_prof.name, true, now_unix());
+            let st = ipc::Status {
+                state: ipc::State::Running,
+                detail: String::new(),
+                delay_ms: None,
+                mode: Some(old_mode),
+                proxy_port: mixed_port,
+                active_profile_id: Some(p.profile_id.clone()),
+                warning: None,
+                tcp_only: new_tcp_only,
+                engine: new_engine,
+                kill_switch_blocking: false,
+            };
+            *lock_or_recover(&sh.status) = st.clone();
+            sh.push("state", serde_json::to_value(&st).unwrap());
+            log_info!("server.switch swapped cleanly -> {}", p.profile_id);
+            json(st)
+        }
+        Err(e) => {
+            if let Some(d) = stage_dir_opt {
+                crate::supervisor::remove_run_secrets(&d);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+            let scrubbed = sh.scrub(&e);
+            log_warn!("server.switch failed for {}: {scrubbed}; rolling back to {old_id}", p.profile_id);
+
+            // Roll back to previous active profile.
+            if let Some(ref ot) = old_target
+                && let Ok(restored) = Supervisor::start_with(ot, &split, &start_opts, &sh.engine_dir, &sh.run_dir)
+            {
+                let tun_name = restored.tun_name().to_string();
+                let mixed_port = restored.mixed_port();
+                {
+                    let mut inner = lock_or_recover(&sh.inner);
+                    inner.sup = Some(restored);
+                    inner.mode = Some(old_mode);
+                    inner.mixed_port = mixed_port;
+                    inner.active_profile_id = Some(old_id.clone());
+                    inner.connected_target = old_connected_target;
+                    inner.warning = old_warning.clone();
+                    inner.tcp_only = old_tcp_only;
+                    inner.engine = old_engine.clone();
+                    inner.sidecar_bins = old_sidecar_bins.clone();
+                }
+                if ks && old_mode == ipc::Mode::Tun {
+                    let _ = ks_enable_tun(sh, &tun_name, &old_sidecar_bins, settings.allow_lan);
+                }
+                sh.usage.reset_raw_baseline();
+                sh.set_status_ex(
+                    ipc::State::Running,
+                    scrubbed.clone(),
+                    Some(old_mode),
+                    mixed_port,
+                    Some(old_id),
+                    old_warning,
+                    old_tcp_only,
+                    old_engine,
+                    false,
+                );
+                return Err(scrubbed);
+            }
+
+            {
+                let mut inner = lock_or_recover(&sh.inner);
+                inner.active_profile_id = None;
+                inner.connected_target = None;
+                inner.mode = None;
+                inner.mixed_port = None;
+                inner.warning = None;
+                inner.tcp_only = false;
+                inner.engine = None;
+                inner.sidecar_bins.clear();
+            }
+            sh.set_status_ex(ipc::State::Failed, scrubbed.clone(), None, None, None, None, false, None, ks);
+            Err(scrubbed)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1575,6 +1978,9 @@ fn start_engine_lifecycle(
     my_cancel: Arc<AtomicBool>,
     old: OldSessions,
     enable_ks_before: bool,
+    extra_warning: Option<String>,
+    start_new_session: bool,
+    prestarted: Option<(Arc<crate::supervisor::Job>, Arc<crate::sidecar::RunningSidecar>)>,
 ) -> Result<(), String> {
     drop(old);
 
@@ -1602,10 +2008,10 @@ fn start_engine_lifecycle(
     }
 
     let (tcp_only, engine, sidecar_bins) = target_meta(sh, &target);
-    let ks = settings.kill_switch;
+    let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon && settings.kill_switch;
     if ks && enable_ks_before {
         // Up BEFORE the engine starts, allowing only the engine (and sidecar) exes; fail closed if it cannot be raised.
-        match KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
+        match ks_plat::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
             Ok(()) => sh.ks_active.store(true, Ordering::SeqCst),
             Err(e) => {
                 log_error!("kill switch enable failed: {e}");
@@ -1669,7 +2075,10 @@ fn start_engine_lifecycle(
         && prof.engine() == EngineKind::KernelTunnel
     {
         let mut warnings = Vec::new();
-        if !split.apps.is_empty() {
+        if let Some(ref w) = extra_warning {
+            warnings.push(w.clone());
+        }
+        if !split.apps.is_empty() || !split.app_routes.is_empty() {
             let driver_st = crate::split_driver::detect_driver_status(&sh.engine_dir);
             match driver_st {
                 crate::split_driver::SplitDriverStatus::Unavailable { reason } => {
@@ -1849,7 +2258,7 @@ fn start_engine_lifecycle(
     }
 
     // Start the supervisor outside `sh.inner` so status, profiles, routing, settings, and disconnect never stall.
-    let res = Supervisor::start_with(&target, &split, &start_opts, &sh.engine_dir, &sh.run_dir);
+    let res = Supervisor::start_with_sidecar(&target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, prestarted);
     match res {
         Ok(s) => {
             if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
@@ -1863,10 +2272,13 @@ fn start_engine_lifecycle(
             let tun_name = s.tun_name().to_string();
             let mixed_port = s.mixed_port();
             let mut warnings = Vec::new();
+            if let Some(w) = extra_warning {
+                warnings.push(w);
+            }
             if p.mode == ipc::Mode::Tun && settings.tun_ipv6 && !tun_ipv6 {
                 warnings.push(ipv6_unavailable_warning().to_string());
             }
-            if p.mode == ipc::Mode::Tun && !split.apps.is_empty() {
+            if p.mode == ipc::Mode::Tun && (!split.apps.is_empty() || !split.app_routes.is_empty()) {
                 let conflicts = netif::detect_conflicting_vpns();
                 if !conflicts.is_empty() {
                     warnings.push(format!(
@@ -1884,7 +2296,7 @@ fn start_engine_lifecycle(
                 tun_ipv6
             );
 
-            {
+            let display_name = {
                 let mut inner = lock_or_recover(&sh.inner);
                 if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
                     drop(inner);
@@ -1901,6 +2313,12 @@ fn start_engine_lifecycle(
                 inner.engine = engine.clone();
                 inner.sidecar_bins = sidecar_bins.clone();
                 let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
+                profile_display_name(&inner.store, &p.profile_id)
+            };
+            if start_new_session {
+                sh.usage.start_session(&p.profile_id, &display_name, now_unix());
+            } else {
+                sh.usage.reset_raw_baseline();
             }
 
             if ks
@@ -1971,11 +2389,13 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
         take_sessions(&mut inner)
     };
     drop(old);
+    sh.usage.end_session();
     let _op = lock_or_recover(&sh.connect_op);
-    let ks = lock_or_recover(&sh.inner).store.settings().kill_switch;
+    let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon
+        && lock_or_recover(&sh.inner).store.settings().kill_switch;
     let mut warning = None;
     if ks || sh.ks_active.load(Ordering::SeqCst) {
-        match KillSwitch::disable() {
+        match ks_plat::disable() {
             Ok(()) => sh.ks_active.store(false, Ordering::SeqCst),
             Err(e) => {
                 log_error!("kill switch disable failed: {e}");
@@ -1992,6 +2412,9 @@ fn normalize_opt(s: Option<String>) -> Option<String> {
 }
 
 fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
+    if sh.runtime_mode == ipc::RuntimeMode::UserMode && p.kill_switch {
+        return Err(REQUIRES_PRIV_KS.into());
+    }
     let remote_dns = p.remote_dns.trim().to_string();
     xsecure_core::validate_dns_url(&remote_dns).map_err(|e| e.to_string())?;
     let local_dns = normalize_opt(p.local_dns);
@@ -2041,7 +2464,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         }
         if !next.kill_switch && sh.ks_active.load(Ordering::SeqCst) {
             // Also when disconnected: clears filters left behind by a crash in production.
-            match KillSwitch::disable() {
+            match ks_plat::disable() {
                 Ok(()) => sh.ks_active.store(false, Ordering::SeqCst),
                 Err(e) => {
                     log_error!("kill switch disable failed: {e}");
@@ -2097,7 +2520,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         let r = if tun {
             ks_enable_tun(sh, &tun_name, &sidecar_bins, p.allow_lan)
         } else {
-            KillSwitch::enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
+            ks_plat::enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
                 .map(|()| sh.ks_active.store(true, Ordering::SeqCst))
                 .map_err(|_| "kill switch enable failed".to_string())
         };
@@ -2127,6 +2550,13 @@ fn validate_routing_profile(p: &ipc::RoutingProfile) -> Result<(), String> {
     }
     for a in &p.split.apps {
         if let AppMatch::Path(path) = a
+            && !valid_app_path(path)
+        {
+            return Err("app path must be an absolute local path".into());
+        }
+    }
+    for ar in &p.split.app_routes {
+        if let AppMatch::Path(path) = &ar.matcher
             && !valid_app_path(path)
         {
             return Err("app path must be an absolute local path".into());
@@ -2203,6 +2633,7 @@ mod tests {
                 domains: vec![],
                 geoip: vec![],
                 geosite: vec![],
+                app_routes: vec![],
             },
         }
     }
@@ -2302,8 +2733,55 @@ mod tests {
         .unwrap();
         match target {
             Target::Single(p) => assert_eq!(p.server, "cdn.example.com"),
-            Target::Group(_) => panic!("expected Xray sidecar fallback instead of info-banner sing-box group"),
+            Target::Group(_) | Target::Selector { .. } => {
+                panic!("expected Xray sidecar fallback instead of info-banner sing-box group")
+            }
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn summary_has_no_secrets() {
+        let p = xsecure_core::parse_link("trojan://hunter2-SECRET@example.com:443#t").unwrap();
+        let json = serde_json::to_string(&profile_summary("id1", &p, None)).unwrap();
+        assert!(!json.contains("hunter2-SECRET"), "{json}");
+        assert!(json.contains(r#""protocol":"trojan""#));
+        assert!(json.contains(r#""tcp_only":false"#));
+        assert!(json.contains(r#""engine":"sing-box""#));
+
+        let tor = xsecure_core::parse_link(
+            "tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20SECRET-BRIDGE#tor",
+        )
+        .unwrap();
+        let tor_summary = profile_summary("id2", &tor, None);
+        assert!(tor_summary.tcp_only);
+        assert_eq!(tor_summary.engine.as_deref(), Some("tor"));
+        let tor_json = serde_json::to_string(&tor_summary).unwrap();
+        assert!(!tor_json.contains("SECRET-BRIDGE"), "{tor_json}");
+
+        let ps = xsecure_core::parse_link("psiphon://US?sponsor=SPONSOR-SECRET#psi").unwrap();
+        let ps_summary = profile_summary("id3", &ps, None);
+        assert!(ps_summary.tcp_only);
+        assert_eq!(ps_summary.engine.as_deref(), Some("psiphon"));
+        let ps_json = serde_json::to_string(&ps_summary).unwrap();
+        assert!(!ps_json.contains("SPONSOR-SECRET"), "{ps_json}");
+
+        let ovpn = xsecure_core::parse_link(
+            "openvpn://secretuser:secretpass@vpn.example.com:1194?proto=udp#ovpn",
+        )
+        .unwrap();
+        let ovpn_summary = profile_summary("id4", &ovpn, None);
+        assert!(!ovpn_summary.tcp_only);
+        assert_eq!(ovpn_summary.engine.as_deref(), Some("kernel-tunnel"));
+        let ovpn_json = serde_json::to_string(&ovpn_summary).unwrap();
+        assert!(!ovpn_json.contains("secretpass"), "{ovpn_json}");
+
+        let ike =
+            xsecure_core::parse_link("ikev2://ikeuser:ikepass@ike.example.com:500#ike").unwrap();
+        let ike_summary = profile_summary("id5", &ike, None);
+        assert!(!ike_summary.tcp_only);
+        assert_eq!(ike_summary.engine.as_deref(), Some("kernel-tunnel"));
+        let ike_json = serde_json::to_string(&ike_summary).unwrap();
+        assert!(!ike_json.contains("ikepass"), "{ike_json}");
     }
 }

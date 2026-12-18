@@ -4,39 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SplitMode {
-    Off,
-    Include,
-    Exclude,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AppMatch {
-    Path(String),
-    Name(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DomainMatch {
-    Exact(String),
-    Suffix(String),
-    Keyword(String),
-    Regex(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SplitTunnel {
-    pub mode: SplitMode,
-    pub apps: Vec<AppMatch>,
-    // shortcut: becomes a parsed IP network type (e.g. `IpNet`) when the parser lands.
-    pub ips: Vec<String>,
-    pub domains: Vec<DomainMatch>,
-    pub geoip: Vec<String>,
-    pub geosite: Vec<String>,
-}
+pub use xsecure_ipc::{AppMatch, AppRoute, DomainMatch, RouteTarget, SplitMode, SplitTunnel};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteMatch {
@@ -237,6 +205,7 @@ mod tests {
             ],
             geoip: vec!["ir".to_string(), "private".to_string()],
             geosite: vec!["category-ads-all".to_string()],
+            app_routes: vec![],
         };
 
         let json = serde_json::to_string(&tunnel).expect("serialize");

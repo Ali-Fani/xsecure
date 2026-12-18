@@ -21,8 +21,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_group_config, build_urltest_config,
-    build_user_rule_sets,
+    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_group_config, build_selector_config,
+    build_urltest_config, build_user_rule_sets,
 };
 use xsecure_core::{EngineKind, Profile, SplitMode, SplitTunnel};
 
@@ -83,6 +83,12 @@ pub enum EngineState {
 pub enum Target {
     Single(Box<Profile>),
     Group(Vec<Profile>),
+    /// Mounts multiple native `SingBox` profiles in a `selector` outbound group for `< 50 ms`
+    /// live hot-switching via Clash API `PUT /proxies/proxy`.
+    Selector {
+        profiles: Vec<(String, Profile)>,
+        active_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +158,7 @@ pub struct Supervisor {
     active_mode: SplitMode,
     active_geoip: Vec<String>,
     active_geosite: Vec<String>,
+    selector_ids: Vec<String>,
     user_rule_paths: (PathBuf, PathBuf),
     /// Per session: set by `stop()` under the `child` lock, checked by the watcher before each respawn.
     stopped: Arc<AtomicBool>,
@@ -504,6 +511,32 @@ impl Clash {
         Ok(body.to_string())
     }
 
+    /// `PUT path` with a JSON body, accepting 200 or 204 responses.
+    pub fn put(&self, path: &str, body: &serde_json::Value, timeout: Duration) -> Result<(), String> {
+        let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map_err(|e| e.to_string())?;
+        let _ = s.set_read_timeout(Some(timeout));
+        let head_req = format!(
+            "PUT {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.secret,
+            payload.len()
+        );
+        s.write_all(head_req.as_bytes()).map_err(|e| e.to_string())?;
+        s.write_all(&payload).map_err(|e| e.to_string())?;
+        let mut resp = String::new();
+        s.take(1024 * 1024).read_to_string(&mut resp).map_err(|e| e.to_string())?;
+        let head = resp.split("\r\n\r\n").next().unwrap_or("");
+        if !head.starts_with("HTTP/1.1 200")
+            && !head.starts_with("HTTP/1.0 200")
+            && !head.starts_with("HTTP/1.1 204")
+            && !head.starts_with("HTTP/1.0 204")
+        {
+            return Err(format!("engine API: {}", head.lines().next().unwrap_or("")));
+        }
+        Ok(())
+    }
+
     /// `DELETE path`, accepting 200 or 204 responses.
     pub fn delete(&self, path: &str, timeout: Duration) -> Result<(), String> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
@@ -543,6 +576,42 @@ impl Supervisor {
     /// Loopback mixed proxy port when started in `SystemProxy` mode.
     pub fn mixed_port(&self) -> Option<u16> {
         self.mixed_port
+    }
+
+    /// Profile IDs mounted inside the live `selector` outbound group (empty for single/group targets).
+    pub fn selector_ids(&self) -> &[String] {
+        &self.selector_ids
+    }
+
+    /// Hot-switches the active outbound inside a `selector` group via Clash API `PUT /proxies/proxy`.
+    /// Optionally flushes stale connections (`DELETE /connections`).
+    pub fn switch_selector(&self, profile_id: &str, flush_connections: bool) -> Result<(), String> {
+        if !self.selector_ids.iter().any(|id| id == profile_id) {
+            return Err("profile is not in the active selector group".into());
+        }
+        let body = serde_json::json!({ "name": format!("p-{profile_id}") });
+        self.clash.put("/proxies/proxy", &body, Duration::from_secs(2))?;
+        if flush_connections {
+            let _ = self.clash.delete("/connections", Duration::from_secs(2));
+        }
+        Ok(())
+    }
+
+    /// Starts and health-checks a sidecar in an isolated directory (`sidecar_run_dir`) on a fresh
+    /// loopback port without disturbing any currently running engine. Used by `server.switch` for
+    /// atomic make-before-break sidecar switching.
+    pub(crate) fn prestart_sidecar(
+        profile: &Profile,
+        engine_dir: &Path,
+        sidecar_run_dir: &Path,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(Arc<Job>, Arc<RunningSidecar>), String> {
+        let EngineKind::Sidecar(kind) = profile.engine() else {
+            return Err("target profile is not a sidecar engine".into());
+        };
+        let job = Arc::new(new_job()?);
+        let sidecar = Arc::new(RunningSidecar::start(profile, kind, engine_dir, sidecar_run_dir, &job, cancel)?);
+        Ok((job, sidecar))
     }
 
     /// True if `split` can be applied live by rewriting `user-direct.json` / `user-proxy.json`
@@ -612,21 +681,36 @@ impl Supervisor {
         engine_dir: &Path,
         run_dir: &Path,
     ) -> Result<Self, String> {
+        Self::start_with_sidecar(target, split, opts, engine_dir, run_dir, None)
+    }
+
+    /// Like [`Supervisor::start_with`], optionally reusing an already-started and health-checked
+    /// sidecar (and its owning Job Object) for atomic make-before-break switching.
+    pub(crate) fn start_with_sidecar(
+        target: &Target,
+        split: &SplitTunnel,
+        opts: &StartOptions,
+        engine_dir: &Path,
+        run_dir: &Path,
+        prestarted: Option<(Arc<Job>, Arc<RunningSidecar>)>,
+    ) -> Result<Self, String> {
         remove_run_secrets(run_dir);
         if opts.cancel.load(Ordering::SeqCst) {
             return Err("connection cancelled".into());
         }
         let try_v6 = !opts.prefer_ipv4_tun;
-        match Self::start_once(target, split, opts, engine_dir, run_dir, try_v6, TUN_NAME) {
+        let pre = prestarted;
+        match Self::start_once(target, split, opts, engine_dir, run_dir, try_v6, TUN_NAME, pre.clone()) {
             Err(e) if try_v6 && opts.mode == ConnectMode::Tun && e.contains("set ipv6 address") && !opts.cancel.load(Ordering::SeqCst) => {
                 log_warn!("TUN IPv6 address failed; retrying IPv4-only: {e}");
                 let tun_name = free_tun_name(&opts.cancel)?;
-                Self::start_once(target, split, opts, engine_dir, run_dir, false, tun_name)
+                Self::start_once(target, split, opts, engine_dir, run_dir, false, tun_name, pre)
             }
             r => r,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_once(
         target: &Target,
         split: &SplitTunnel,
@@ -635,6 +719,7 @@ impl Supervisor {
         run_dir: &Path,
         tun_ipv6: bool,
         tun_name: &str,
+        prestarted: Option<(Arc<Job>, Arc<RunningSidecar>)>,
     ) -> Result<Self, String> {
         let mut secrets = RunSecretsGuard { run_dir, armed: true };
         let t0 = Instant::now();
@@ -674,23 +759,28 @@ impl Supervisor {
         write_json_atomic(&user_direct, &direct_rs)?;
         write_json_atomic(&user_proxy, &proxy_rs)?;
 
-        let job = Arc::new(new_job()?);
-        let sidecar = match target {
-            Target::Single(p) => match p.engine() {
-                EngineKind::Sidecar(kind) => Some(Arc::new(RunningSidecar::start(
-                    p,
-                    kind,
-                    engine_dir,
-                    run_dir,
-                    &job,
-                    &start_opts.cancel,
-                )?)),
-                EngineKind::SingBox => None,
-                EngineKind::KernelTunnel => {
-                    return Err(format!("{} requires kernel tunnel support (not yet implemented)", p.protocol_name()));
-                }
-            },
-            Target::Group(_) => None,
+        let (job, sidecar) = if let Some((j, sc)) = prestarted {
+            (j, Some(sc))
+        } else {
+            let job = Arc::new(new_job()?);
+            let sidecar = match target {
+                Target::Single(p) => match p.engine() {
+                    EngineKind::Sidecar(kind) => Some(Arc::new(RunningSidecar::start(
+                        p,
+                        kind,
+                        engine_dir,
+                        run_dir,
+                        &job,
+                        &start_opts.cancel,
+                    )?)),
+                    EngineKind::SingBox => None,
+                    EngineKind::KernelTunnel => {
+                        return Err(format!("{} requires kernel tunnel support (not yet implemented)", p.protocol_name()));
+                    }
+                },
+                Target::Group(_) | Target::Selector { .. } => None,
+            };
+            (job, sidecar)
         };
 
         let opts = BuildOptions {
@@ -713,11 +803,19 @@ impl Supervisor {
                 user_proxy.to_string_lossy().into_owned(),
             )),
         };
+        let selector_ids = match target {
+            Target::Selector { profiles, .. } => profiles.iter().map(|(id, _)| id.clone()).collect(),
+            _ => Vec::new(),
+        };
         let cfg = match target {
             Target::Single(p) => build_config(p, split, &opts),
             Target::Group(ps) => {
                 let refs: Vec<&Profile> = ps.iter().collect();
                 build_group_config(&refs, split, &opts)
+            }
+            Target::Selector { profiles, active_id } => {
+                let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
+                build_selector_config(&refs, active_id, split, &opts)
             }
         }
         .map_err(|e| format!("{e}"))?;
@@ -766,6 +864,7 @@ impl Supervisor {
             active_mode: split.mode,
             active_geoip: split.geoip.clone(),
             active_geosite: split.geosite.clone(),
+            selector_ids,
             user_rule_paths: (user_direct, user_proxy),
             stopped,
             _exe_lock: exe_lock,
@@ -1181,6 +1280,7 @@ mod tests {
             domains: vec![],
             geoip: vec!["ir".into()],
             geosite: vec!["ir".into()],
+            app_routes: vec![],
         }
     }
 

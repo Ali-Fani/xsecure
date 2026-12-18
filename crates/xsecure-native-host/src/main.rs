@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Native messaging host bridging the browser extension (stdio) to `\\.\pipe\xsecure`.
+//! Native messaging host bridging the browser extension (stdio) to `\\.\pipe\xsecure`
+//! via `xsecure-client` (including SCM service identity verification).
 
 #[cfg(not(windows))]
 fn main() {
@@ -17,31 +18,24 @@ fn main() {
 mod win {
     use serde_json::{Value, json};
     use std::collections::HashSet;
-    use std::fs::{File, OpenOptions};
-    use std::io::{self, Read, Write};
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr::null_mut;
+    use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
     use std::thread;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    use xsecure_client::{ConnectOptions, IncomingMessage, IpcClient};
     use xsecure_ipc as ipc;
     use xsecure_native_host::{
         PARSE_ERROR_ID, TRAFFIC_MIN_INTERVAL, forward_event_filter, is_allowed_caller,
         is_allowed_method, read_frame, scrub_connections_result, write_outbound_frame,
     };
 
-    const PIPE_PATH: &str = r"\\.\pipe\xsecure";
     const IDLE_POLL_MS: u64 = 15;
     const RECONNECT_DELAY_MS: u64 = 500;
 
     struct PipeConn {
-        file: File,
-        buf: Vec<u8>,
+        client: IpcClient,
         pending_connections: HashSet<u64>,
         last_traffic: Option<Instant>,
     }
@@ -130,7 +124,7 @@ mod win {
         while !shutdown.load(Ordering::Acquire) {
             if pipe.is_none() {
                 drain_disconnected_requests(&req_rx, &out_tx);
-                match connect_pipe(&shutdown) {
+                match connect_client() {
                     Ok(conn) => {
                         pipe = Some(conn);
                         notified_down = false;
@@ -158,9 +152,15 @@ mod win {
                 match req_rx.try_recv() {
                     Ok(req) => {
                         did_work = true;
-                        if let Err(err) = write_request(conn, &req) {
+                        if req.method == "connections.list" {
+                            conn.pending_connections.insert(req.id);
+                        }
+                        if conn
+                            .client
+                            .send_request(req.id, &req.method, req.params)
+                            .is_err()
+                        {
                             send_error(&out_tx, req.id, "service not running");
-                            let _ = err;
                             pipe = None;
                             send_service_stopped_event(&out_tx);
                             send_pipe_event(&out_tx, false, Some("service not running"));
@@ -177,29 +177,65 @@ mod win {
                 continue;
             };
 
-            match peek_named_pipe(conn.file.as_raw_handle() as HANDLE) {
-                Ok(0) => {}
-                Ok(avail) => {
-                    did_work = true;
-                    if read_available(conn, avail as usize, &out_tx).is_err() {
+            loop {
+                match conn.client.try_read_message() {
+                    Ok(Some(msg)) => {
+                        did_work = true;
+                        forward_message(conn, msg, &out_tx);
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
                         pipe = None;
                         send_service_stopped_event(&out_tx);
                         send_pipe_event(&out_tx, false, Some("service not running"));
                         notified_down = true;
-                        continue;
+                        break;
                     }
-                }
-                Err(_) => {
-                    pipe = None;
-                    send_service_stopped_event(&out_tx);
-                    send_pipe_event(&out_tx, false, Some("service not running"));
-                    notified_down = true;
-                    continue;
                 }
             }
 
-            if !did_work {
+            if !did_work && pipe.is_some() {
                 thread::sleep(Duration::from_millis(IDLE_POLL_MS));
+            }
+        }
+    }
+
+    fn connect_client() -> Result<PipeConn, xsecure_client::ClientError> {
+        let mut opts = ConnectOptions::privileged();
+        opts.busy_retries = 10;
+        opts.retry_delay = Duration::from_millis(50);
+        opts.hello_timeout = Duration::from_secs(2);
+        let client = IpcClient::connect(opts)?;
+        Ok(PipeConn {
+            client,
+            pending_connections: HashSet::new(),
+            last_traffic: None,
+        })
+    }
+
+    fn forward_message(conn: &mut PipeConn, msg: IncomingMessage, out_tx: &Sender<Vec<u8>>) {
+        match msg {
+            IncomingMessage::Event(ev) => {
+                let Ok(val) = serde_json::to_value(ev) else {
+                    return;
+                };
+                if let Some(filtered) =
+                    forward_event_filter(&val, &mut conn.last_traffic, TRAFFIC_MIN_INTERVAL)
+                    && let Ok(bytes) = serde_json::to_vec(&filtered)
+                {
+                    let _ = out_tx.send(bytes);
+                }
+            }
+            IncomingMessage::Response(mut resp) => {
+                if conn.pending_connections.remove(&resp.id)
+                    && let Some(res) = resp.result.take()
+                    && !res.is_null()
+                {
+                    resp.result = Some(scrub_connections_result(res));
+                }
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ = out_tx.send(bytes);
+                }
             }
         }
     }
@@ -207,141 +243,6 @@ mod win {
     fn drain_disconnected_requests(req_rx: &Receiver<ipc::Request>, out_tx: &Sender<Vec<u8>>) {
         while let Ok(req) = req_rx.try_recv() {
             send_error(out_tx, req.id, "service not running");
-        }
-    }
-
-    fn connect_pipe(shutdown: &AtomicBool) -> io::Result<PipeConn> {
-        let mut tries = 0;
-        let mut file = loop {
-            if shutdown.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
-            }
-            // Exactly FILE_READ_DATA | FILE_WRITE_DATA: GENERIC_WRITE includes FILE_APPEND_DATA,
-            // which the service pipe ACL denies to interactive users.
-            match OpenOptions::new().access_mode(0x1 | 0x2).open(PIPE_PATH) {
-                Ok(f) => break f,
-                Err(e) if e.raw_os_error() == Some(231) && tries < 10 => {
-                    tries += 1;
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(e),
-            }
-        };
-
-        let hello = ipc::Request {
-            id: 0,
-            method: "hello".to_string(),
-            params: serde_json::to_value(ipc::HelloParams {
-                protocol_version: ipc::PROTOCOL_VERSION,
-            })
-            .unwrap(),
-        };
-        let mut line = serde_json::to_string(&hello).unwrap();
-        line.push('\n');
-        file.write_all(line.as_bytes())?;
-
-        let mut buf = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
-            let avail = peek_named_pipe(file.as_raw_handle() as HANDLE)?;
-            if avail == 0 {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            let to_read = (avail as usize).min(65536);
-            let mut chunk = vec![0u8; to_read];
-            let n = file.read(&mut chunk)?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
-                let Ok(val) = serde_json::from_slice::<Value>(&raw_line) else {
-                    continue;
-                };
-                if val.get("id").and_then(Value::as_u64) == Some(0) {
-                    if let Some(err) = val.get("error").and_then(Value::as_str) {
-                        return Err(io::Error::other(err.to_string()));
-                    }
-                    return Ok(PipeConn {
-                        file,
-                        buf,
-                        pending_connections: HashSet::new(),
-                        last_traffic: None,
-                    });
-                }
-            }
-        }
-
-        Err(io::Error::new(io::ErrorKind::TimedOut, "hello timed out"))
-    }
-
-    fn write_request(conn: &mut PipeConn, req: &ipc::Request) -> io::Result<()> {
-        if req.method == "connections.list" {
-            conn.pending_connections.insert(req.id);
-        }
-        let mut line = serde_json::to_string(req).map_err(io::Error::other)?;
-        line.push('\n');
-        conn.file.write_all(line.as_bytes())
-    }
-
-    fn read_available(
-        conn: &mut PipeConn,
-        avail: usize,
-        out_tx: &Sender<Vec<u8>>,
-    ) -> io::Result<()> {
-        let to_read = avail.min(65536);
-        let mut chunk = vec![0u8; to_read];
-        let n = conn.file.read(&mut chunk)?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed"));
-        }
-        conn.buf.extend_from_slice(&chunk[..n]);
-
-        while let Some(pos) = conn.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = conn.buf.drain(..=pos).collect();
-            let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(mut val) = serde_json::from_slice::<Value>(trimmed) else {
-                continue;
-            };
-
-            if val.get("event").is_some() {
-                if let Some(filtered) =
-                    forward_event_filter(&val, &mut conn.last_traffic, TRAFFIC_MIN_INTERVAL)
-                {
-                    if let Ok(bytes) = serde_json::to_vec(&filtered) {
-                        let _ = out_tx.send(bytes);
-                    }
-                }
-            } else if let Some(id) = val.get("id").and_then(Value::as_u64) {
-                if conn.pending_connections.remove(&id) {
-                    if let Some(res) = val.get("result").cloned() {
-                        if !res.is_null() {
-                            val["result"] = scrub_connections_result(res);
-                        }
-                    }
-                }
-                if let Ok(bytes) = serde_json::to_vec(&val) {
-                    let _ = out_tx.send(bytes);
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn peek_named_pipe(h: HANDLE) -> io::Result<u32> {
-        let mut avail = 0u32;
-        // SAFETY: h is an open named-pipe HANDLE owned by PipeConn/connect_pipe.
-        let ok = unsafe { PeekNamedPipe(h, null_mut(), 0, null_mut(), &mut avail, null_mut()) };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(avail)
         }
     }
 

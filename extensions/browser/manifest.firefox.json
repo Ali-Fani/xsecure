@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "xsecure",
-  "version": "0.1.9",
-  "description": "Control xsecure VPN/proxy connections and per-site split-tunneling rules from your browser.",
+  "name": "XSecure",
+  "version": "0.2.0",
+  "description": "Control XSecure VPN/proxy connections and per-site split-tunneling rules from your browser.",
   "browser_specific_settings": {
     "gecko": {
       "id": "xsecure@xsecure.local",
@@ -30,7 +30,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "xsecure",
+    "default_title": "XSecure",
     "default_icon": {
       "16": "icons/icon-16.png",
       "48": "icons/icon-48.png",
@@ -47,7 +47,7 @@
       "suggested_key": {
         "default": "Alt+Shift+X"
       },
-      "description": "Connect or disconnect xsecure"
+      "description": "Connect or disconnect XSecure"
     }
   }
 }

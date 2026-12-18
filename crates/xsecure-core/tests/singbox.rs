@@ -49,7 +49,7 @@ fn opts(mode: ConnectMode) -> BuildOptions {
 }
 
 fn split(mode: SplitMode) -> SplitTunnel {
-    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![] }
+    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![] }
 }
 
 fn profile(server: &str, protocol: Protocol) -> Profile {
@@ -136,6 +136,7 @@ fn trojan_include_everything() {
         ],
         geoip: vec!["ir".into(), "private".into()],
         geosite: vec!["category-ads-all".into(), "ir".into()],
+        app_routes: vec![],
     };
     let mut o = opts(ConnectMode::Tun);
     o.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\xray.exe".into()];
@@ -351,6 +352,7 @@ fn validators_accept_and_reject() {
         domains: vec![DomainMatch::Suffix("ir".into())],
         geoip: vec!["ir".into()],
         geosite: vec!["ir".into()],
+        app_routes: vec![],
     };
     assert!(validate_split(&good_split).is_ok());
     let bad_split = SplitTunnel { ips: vec!["999.999.0.1/24".into()], ..good_split };
@@ -501,6 +503,7 @@ fn match_host_covers_modes_and_normalizes() {
         ],
         geoip: vec![],
         geosite: vec![],
+        app_routes: vec![],
     };
     assert_eq!(match_host(&exc, "10.1.2.3:443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:10.0.0.0/8".into()) });
     assert_eq!(match_host(&exc, "[2001:db8::1]:8443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:2001:db8::/32".into()) });
@@ -517,6 +520,7 @@ fn match_host_covers_modes_and_normalizes() {
         domains: vec![DomainMatch::Suffix("youtube.com".into()), DomainMatch::Regex(r"^ads\..*".into())],
         geoip: vec!["ir".into()],
         geosite: vec!["category-ads-all".into()],
+        app_routes: vec![],
     };
     assert_eq!(match_host(&inc, "www.youtube.com"), RouteMatch { outbound: "proxy".into(), rule: Some("suffix:youtube.com".into()) });
     // Regex `^ads\..*` now evaluates and misses; the geo lists then make the host "unknown".
@@ -536,6 +540,7 @@ fn user_rule_sets_build_and_pass_singbox_check() {
         domains: vec![DomainMatch::Exact("local.test".into()), DomainMatch::Suffix("ir".into())],
         geoip: vec!["ir".into()],
         geosite: vec!["ir".into()],
+        app_routes: vec![],
     };
     let (direct_rs, proxy_rs) = build_user_rule_sets(&s).unwrap();
     assert_eq!(direct_rs["version"], 3);
@@ -591,6 +596,7 @@ fn tcp_only_sidecar_blocks_udp_in_all_modes() {
             domains: vec![DomainMatch::Suffix("example.com".into())],
             geoip: vec![],
             geosite: vec![],
+            app_routes: vec![],
         };
         let cfg = build_config(&tor, &s, &o).unwrap();
         check_refs("tor_tcp_only", &cfg);
