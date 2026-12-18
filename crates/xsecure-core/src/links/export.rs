@@ -99,11 +99,14 @@ fn push_transport(q: &mut Vec<(String, String)>, tr: &Transport) {
             push_opt(q, "host", host);
         }
         Transport::Quic => q.push(("type".into(), "quic".into())),
-        Transport::Xhttp { path, host, mode } => {
+        Transport::Xhttp { path, host, mode, extra } => {
             q.push(("type".into(), "xhttp".into()));
             q.push(("path".into(), path.clone()));
             push_opt(q, "host", host);
             push_opt(q, "mode", mode);
+            if let Some(ex) = extra {
+                q.push(("extra".into(), ex.to_string()));
+            }
         }
     }
 }
@@ -172,8 +175,9 @@ fn build_hostless_url(scheme: &str, host: &str, profile: &Profile, q: &[(String,
 pub fn to_link(profile: &Profile) -> String {
     let mut q: Vec<(String, String)> = Vec::new();
     match &profile.protocol {
-        Protocol::Vless { uuid, flow, security, transport, mux, fragment } => {
+        Protocol::Vless { uuid, flow, encryption, security, transport, mux, fragment } => {
             push_opt(&mut q, "flow", flow);
+            push_opt(&mut q, "encryption", encryption);
             push_security(&mut q, security);
             push_transport(&mut q, transport);
             if *mux {
@@ -225,7 +229,7 @@ pub fn to_link(profile: &Profile) -> String {
                 Transport::Quic => {
                     m.insert("net".into(), json!("quic"));
                 }
-                Transport::Xhttp { path, host, mode } => {
+                Transport::Xhttp { path, host, mode, extra } => {
                     m.insert("net".into(), json!("xhttp"));
                     m.insert("path".into(), json!(path));
                     if let Some(h) = host {
@@ -233,6 +237,9 @@ pub fn to_link(profile: &Profile) -> String {
                     }
                     if let Some(md) = mode {
                         m.insert("mode".into(), json!(md));
+                    }
+                    if let Some(ex) = extra {
+                        m.insert("extra".into(), json!(ex.to_string()));
                     }
                 }
             }

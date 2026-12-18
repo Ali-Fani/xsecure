@@ -31,7 +31,9 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
 };
-use xsecure_core::{AppMatch, ConnectMode, EngineKind, Protocol, ProtocolKind, RuleSetUrls, SplitMode, SplitTunnel};
+use xsecure_core::{
+    AppMatch, ConnectMode, EngineKind, Protocol, ProtocolKind, RuleSetUrls, SidecarKind, SplitMode, SplitTunnel,
+};
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
@@ -756,17 +758,26 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
                     });
                 }
                 Some(stored) => {
-                    let supported = stored.profile.kind() == ProtocolKind::SingBox
-                        && !matches!(stored.profile.protocol, Protocol::Naive { .. })
-                        && xsecure_core::build_urltest_config(&[(id.as_str(), &stored.profile)], 1, "s", "l.log").is_ok();
-                    if !supported {
+                    if is_info_banner_profile(&stored.profile) {
                         entries[i] = Some(ipc::PingEntry {
                             id: id.clone(),
                             ms: None,
-                            error: Some("unsupported protocol for URL test".to_string()),
+                            error: Some("info banner (not a server)".to_string()),
                         });
-                    } else if seen_compat.insert(id.clone()) {
-                        compat.push((id.clone(), stored.profile.clone()));
+                    } else {
+                        let supported = stored.profile.kind() == ProtocolKind::SingBox
+                            && !matches!(stored.profile.protocol, Protocol::Naive { .. })
+                            && xsecure_core::build_urltest_config(&[(id.as_str(), &stored.profile)], 1, "s", "l.log")
+                                .is_ok();
+                        if !supported {
+                            entries[i] = Some(ipc::PingEntry {
+                                id: id.clone(),
+                                ms: None,
+                                error: Some("unsupported protocol for URL test".to_string()),
+                            });
+                        } else if seen_compat.insert(id.clone()) {
+                            compat.push((id.clone(), stored.profile.clone()));
+                        }
                     }
                 }
             }
@@ -1321,22 +1332,78 @@ fn active_split(store: &Store) -> SplitTunnel {
         })
 }
 
+/// Subscriptions often embed account-quota / expiry notices as fake VLESS links with port 1,
+/// numeric-only "hosts" (e.g. quota bytes `730215254:1`), or unspecified (`0.0.0.0` / `::`) hosts.
+fn is_info_banner_profile(p: &xsecure_core::Profile) -> bool {
+    if p.port == 1 {
+        return true;
+    }
+    let srv = p.server.trim();
+    if !srv.is_empty() && srv.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    !matches!(p.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. })
+        && matches!(srv.to_ascii_lowercase().as_str(), "0.0.0.0" | "::")
+}
+
+fn pick_best_sidecar(candidates: Vec<xsecure_core::Profile>) -> Option<xsecure_core::Profile> {
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(vec![None::<u32>; candidates.len()]);
+    let threads = 16.min(candidates.len());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(p) = candidates.get(i) else { return };
+                    if let Ok(ms) = tcp_ms(&p.server, p.port) {
+                        lock_or_recover(&results)[i] = Some(ms);
+                    }
+                }
+            });
+        }
+    });
+    let latencies = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let best_idx = latencies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ms)| ms.map(|v| (i, v)))
+        .min_by_key(|&(_, v)| v)
+        .map_or(0, |(i, _)| i);
+    candidates.into_iter().nth(best_idx)
+}
+
 fn build_target(store: &Store, p: &ipc::ConnectParams) -> Result<Target, String> {
     if p.profile_id == AUTO_PROFILE_ID {
         let group_filter = p.group.as_deref();
-        let list: Vec<_> = store
+        let eligible: Vec<_> = store
             .list()
             .iter()
             .filter(|sp| group_filter.is_none_or(|g| sp.group.as_deref() == Some(g)))
+            .filter(|sp| !is_info_banner_profile(&sp.profile))
+            .collect();
+        let list: Vec<_> = eligible
+            .iter()
             .filter(|sp| {
                 sp.profile.kind() == ProtocolKind::SingBox && !matches!(sp.profile.protocol, Protocol::Naive { .. })
             })
             .map(|sp| sp.profile.clone())
             .collect();
-        if list.is_empty() {
-            return Err("no compatible servers available for auto-select".into());
+        if !list.is_empty() {
+            return Ok(Target::Group(list));
         }
-        Ok(Target::Group(list))
+        let sidecars: Vec<_> = eligible
+            .iter()
+            .filter(|sp| matches!(sp.profile.engine(), EngineKind::Sidecar(SidecarKind::Xray | SidecarKind::AmneziaWg)))
+            .map(|sp| sp.profile.clone())
+            .collect();
+        if let Some(best) = pick_best_sidecar(sidecars) {
+            return Ok(Target::Single(Box::new(best)));
+        }
+        Err("no compatible servers available for auto-select".into())
     } else {
         let prof = store.get(&p.profile_id).ok_or("unknown profile")?.profile.clone();
         Ok(Target::Single(Box::new(prof)))
@@ -2191,5 +2258,42 @@ mod tests {
         let addr6 = resolve_with_timeout("[2606:4700::1111]", 443, Duration::from_secs(1)).unwrap();
         assert_eq!(addr6.port(), 443);
         assert!(resolve_with_timeout("invalid.invalid.example.", 443, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn info_banner_detection_and_auto_sidecar_fallback() {
+        let banner1 = xsecure_core::parse_link("vless://11111111-1111-1111-1111-111111111111@730215254:1#Quota").unwrap();
+        let banner2 = xsecure_core::parse_link("vless://11111111-1111-1111-1111-111111111111@0.0.0.0:443#Banner").unwrap();
+        let real_xray = xsecure_core::parse_link(
+            "vless://11111111-1111-1111-1111-111111111111@cdn.example.com:54238?type=xhttp&security=tls#DE",
+        )
+        .unwrap();
+        let tor = xsecure_core::parse_link("tor://direct#Tor").unwrap();
+
+        assert!(is_info_banner_profile(&banner1));
+        assert!(is_info_banner_profile(&banner2));
+        assert!(!is_info_banner_profile(&real_xray));
+        assert!(!is_info_banner_profile(&tor));
+
+        let tmp = std::env::temp_dir().join(format!("xsecure-auto-fallback-{}", store::new_id()));
+        let mut st = Store::open(tmp.clone()).unwrap();
+        let (ids, errs, _) = st
+            .import_links(
+                "vless://11111111-1111-1111-1111-111111111111@730215254:1#Quota\nvless://11111111-1111-1111-1111-111111111111@cdn.example.com:54238?type=xhttp&security=tls#DE",
+            )
+            .unwrap();
+        assert!(errs.is_empty());
+        assert_eq!(ids.len(), 2);
+
+        let target = build_target(
+            &st,
+            &ipc::ConnectParams { profile_id: AUTO_PROFILE_ID.into(), mode: ipc::Mode::Tun, group: None },
+        )
+        .unwrap();
+        match target {
+            Target::Single(p) => assert_eq!(p.server, "cdn.example.com"),
+            Target::Group(_) => panic!("expected Xray sidecar fallback instead of info-banner sing-box group"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

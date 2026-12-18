@@ -86,6 +86,7 @@ fn vless_reality_tun_off() {
         Protocol::Vless {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: Some("xtls-rprx-vision".into()),
+            encryption: None,
             security: Security::Reality {
                 sni: Some("www.apple.com".into()),
                 public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),
@@ -182,8 +183,9 @@ fn xhttp_vless_sidecar() {
         Protocol::Vless {
             uuid: "u".into(),
             flow: None,
+            encryption: None,
             security: tls(),
-            transport: Transport::Xhttp { path: "/x".into(), host: None, mode: None },
+            transport: Transport::Xhttp { path: "/x".into(), host: None, mode: None, extra: None },
             mux: false,
             fragment: None,
         },
@@ -304,6 +306,7 @@ fn unsupported_outbound_guards() {
         protocol: Protocol::Vless {
             uuid: "u".into(),
             flow: None,
+            encryption: None,
             security: Security::None,
             transport: Transport::Quic,
             mux: false,
@@ -383,6 +386,7 @@ fn group_urltest_new_outbounds_doq_and_cache() {
         Protocol::Vless {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: None,
+            encryption: None,
             security: tls,
             transport: Transport::Quic,
             mux: true,
@@ -418,6 +422,7 @@ fn urltest_config_shape_and_singbox_check() {
         Protocol::Vless {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: None,
+            encryption: None,
             security: tls(),
             transport: Transport::Tcp,
             mux: false,
@@ -460,8 +465,9 @@ fn urltest_config_shape_and_singbox_check() {
         Protocol::Vless {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: None,
+            encryption: None,
             security: tls(),
-            transport: Transport::Xhttp { path: "/".into(), host: None, mode: None },
+            transport: Transport::Xhttp { path: "/".into(), host: None, mode: None, extra: None },
             mux: false,
             fragment: None,
         },

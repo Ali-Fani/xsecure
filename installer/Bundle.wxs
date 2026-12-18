@@ -9,8 +9,12 @@
           UpgradeCode="B9E38E4F-5C2D-4F0B-8E7C-2D3F4A5B6C7D"
           IconSourceFile="$(var.IconPath)">
 
+    <!-- Launch through explorer.exe so Xsecure.App runs unelevated even after an elevated setup -->
     <Variable Name="LaunchTarget"
-              Value="[ProgramFiles64Folder]xsecure\Xsecure.App.exe"
+              Value="[WindowsFolder]explorer.exe"
+              Type="formatted" />
+    <Variable Name="LaunchArguments"
+              Value="&quot;[ProgramFiles64Folder]xsecure\Xsecure.App.exe&quot;"
               Type="formatted" />
 
     <BootstrapperApplication>

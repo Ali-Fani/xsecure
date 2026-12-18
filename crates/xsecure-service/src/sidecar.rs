@@ -386,6 +386,38 @@ fn write_sidecar_files(sidecar_dir: &Path, files: &SidecarFiles) -> Result<(), S
     Ok(())
 }
 
+fn summarize_failure(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !(l.starts_with("Xray ") && l.contains("Xray, Penetrates Everything"))
+                && !l.eq_ignore_ascii_case("A unified platform for anti-censorship.")
+                && !l.contains("[Info] infra/conf/serial: Reading config:")
+        })
+        .collect();
+    let errs: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("failed to start")
+                || low.contains("error")
+                || low.contains("fatal")
+                || low.contains("panic")
+        })
+        .collect();
+    let chosen: Vec<&str> = if !errs.is_empty() {
+        errs
+    } else if lines.len() > 4 {
+        lines[lines.len() - 4..].to_vec()
+    } else {
+        lines
+    };
+    if chosen.is_empty() { raw.trim().to_string() } else { chosen.join("\n") }
+}
+
 impl RunningSidecar {
     pub(crate) fn start(
         profile: &Profile,
@@ -433,14 +465,14 @@ impl RunningSidecar {
             }
             if let Ok(Some(status)) = running.try_wait() {
                 std::thread::sleep(Duration::from_millis(50));
-                let detail = running.output();
+                let detail = summarize_failure(&running.output());
                 return Err(format!("{} exited early ({status}):\n{detail}", spec.label));
             }
             if is_ready(spec.readiness, running.endpoint.port, &running.lines) {
                 return Ok(running);
             }
             if Instant::now() > deadline {
-                let detail = running.output();
+                let detail = summarize_failure(&running.output());
                 running.stop();
                 return Err(format!(
                     "{} did not become ready within {}s:\n{detail}",
@@ -612,5 +644,18 @@ mod tests {
         assert!(!conf.contains("SUPER_SECRET_PW"), "{conf}");
         assert!(conf.contains("passwd-on-stdin"), "{conf}");
         assert_eq!(openconnect_stdin_secret(&oc), Some("SUPER_SECRET_PW"));
+    }
+
+    #[test]
+    fn summarize_failure_drops_xray_boilerplate() {
+        let raw = "\
+Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)
+A unified platform for anti-censorship.
+2026/12/18 21:37:22 [Info] infra/conf/serial: Reading config: &{Name:C:\\ProgramData\\xsecure\\run\\sidecar\\xray.json Format:json}
+Failed to start: main: failed to load config files: [C:\\ProgramData\\xsecure\\run\\sidecar\\xray.json] > infra/conf: failed to build outbound config with tag proxy > infra/conf: vless without TLS or other encryption is prohibited unless the server address is a private IP or domain";
+        let sum = summarize_failure(raw);
+        assert!(!sum.contains("Penetrates Everything"));
+        assert!(!sum.contains("Reading config"));
+        assert!(sum.contains("vless without TLS or other encryption is prohibited"));
     }
 }

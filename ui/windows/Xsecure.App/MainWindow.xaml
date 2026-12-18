@@ -102,7 +102,7 @@
                          Fill="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center" />
                 <TextBlock x:Name="FooterState" Text="Service not running"
                            Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold"
-                           TextTrimming="CharacterEllipsis" MaxWidth="110" />
+                           MaxLines="1" TextTrimming="CharacterEllipsis" MaxWidth="110" />
               </StackPanel>
               <Border Grid.Column="1" Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                       CornerRadius="4" Padding="5,1" VerticalAlignment="Center">

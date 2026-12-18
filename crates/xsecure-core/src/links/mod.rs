@@ -256,6 +256,7 @@ fn transport(
     host: Option<String>,
     service: Option<String>,
     mode: Option<String>,
+    extra: Option<&str>,
 ) -> Res<Transport> {
     let path = || path.clone().unwrap_or_else(|| "/".into());
     Ok(match net {
@@ -265,13 +266,26 @@ fn transport(
         "h2" | "http" => Transport::H2 { path: path(), host },
         "httpupgrade" => Transport::HttpUpgrade { path: path(), host },
         "quic" => Transport::Quic,
-        "xhttp" | "splithttp" => Transport::Xhttp { path: path(), host, mode },
+        "xhttp" | "splithttp" => {
+            let extra = match extra.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    let val: serde_json::Value =
+                        serde_json::from_str(raw).map_err(|_| LinkError::BadValue("xhttp extra"))?;
+                    if !val.is_object() {
+                        return Err(LinkError::BadValue("xhttp extra"));
+                    }
+                    Some(val)
+                }
+                None => None,
+            };
+            Transport::Xhttp { path: path(), host, mode, extra }
+        }
         _ => return Err(LinkError::BadValue("transport type")),
     })
 }
 
 fn query_transport(p: &Parts) -> Res<Transport> {
-    transport(p.q("type").unwrap_or("tcp"), p.qs("path"), p.qs("host"), p.qs("serviceName"), p.qs("mode"))
+    transport(p.q("type").unwrap_or("tcp"), p.qs("path"), p.qs("host"), p.qs("serviceName"), p.qs("mode"), p.q("extra"))
 }
 
 fn query_security(p: &Parts, default: &str) -> Res<Security> {
@@ -318,6 +332,20 @@ pub(super) fn parse_fragment(raw: Option<&str>) -> Res<Option<TlsFragment>> {
 fn vless(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let uuid = require(p.user.clone(), "uuid")?;
+    let encryption = match p.qs("encryption") {
+        Some(raw) => {
+            if raw.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0')) {
+                return Err(LinkError::BadValue("encryption"));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
     let (flow, security, transport, mux, fragment) = (
         p.qs("flow"),
         query_security(&p, "none")?,
@@ -325,7 +353,7 @@ fn vless(s: &str) -> Res<Profile> {
         truthy(p.q("mux")),
         parse_fragment(p.q("fragment"))?,
     );
-    Ok(p.profile(Protocol::Vless { uuid, flow, security, transport, mux, fragment }))
+    Ok(p.profile(Protocol::Vless { uuid, flow, encryption, security, transport, mux, fragment }))
 }
 
 fn trojan(s: &str) -> Res<Profile> {

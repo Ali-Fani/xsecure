@@ -46,7 +46,7 @@ fn vless_xhttp_tls_ipv6() {
     let Protocol::Vless { security, transport, .. } = p.protocol else { panic!() };
     assert_eq!(
         transport,
-        Transport::Xhttp { path: "/x".into(), host: Some("h.example".into()), mode: Some("auto".into()) }
+        Transport::Xhttp { path: "/x".into(), host: Some("h.example".into()), mode: Some("auto".into()), extra: None }
     );
     assert_eq!(
         security,
@@ -246,6 +246,7 @@ fn quic_mux_and_new_protocols() {
         Protocol::Vless {
             uuid: UUID.into(),
             flow: None,
+            encryption: None,
             security: Security::Tls { sni: Some("h.example".into()), alpn: vec![], fingerprint: None, insecure: false },
             transport: Transport::Quic,
             mux: true,
@@ -726,6 +727,34 @@ fn openvpn_builder_and_link_round_trip() {
     assert!(cfg.contains("management-hold"));
     assert!(cfg.contains(r#"auth-user-pass "C:\\ProgramData\\xsecure\\run\\auth.txt""#));
     assert!(cfg.contains("route-noexec"));
+}
+
+#[test]
+fn vless_encryption_and_xhttp_extra_round_trip() {
+    let link = format!(
+        "vless://{UUID}@cdn.example.com:443?encryption=mlkem768x25519plus.native.0rtt.abc&security=none&type=xhttp&path=%2Fassets&mode=stream-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D#Node"
+    );
+    let p = ok(&link);
+    assert_eq!(p.engine(), EngineKind::Sidecar(xsecure_core::SidecarKind::Xray));
+    let Protocol::Vless { encryption, transport, .. } = &p.protocol else { panic!() };
+    assert_eq!(encryption.as_deref(), Some("mlkem768x25519plus.native.0rtt.abc"));
+    assert_eq!(
+        transport,
+        &Transport::Xhttp {
+            path: "/assets".into(),
+            host: None,
+            mode: Some("stream-up".into()),
+            extra: Some(serde_json::json!({"xPaddingBytes": "100-1000"})),
+        }
+    );
+
+    let re = ok(&to_link(&p));
+    assert_eq!(re.protocol, p.protocol);
+    // "none" normalizes to None, and non-object extra JSON is rejected.
+    let p_none = ok(&format!("vless://{UUID}@cdn.example.com:443?encryption=none&security=tls#T"));
+    assert!(matches!(p_none.protocol, Protocol::Vless { encryption: None, .. }));
+    assert!(parse_link(&format!("vless://{UUID}@cdn.example.com:443?type=xhttp&extra=123")).is_err());
+    assert!(parse_link(&format!("vless://{UUID}@cdn.example.com:443?encryption=bad%0Aval")).is_err());
 }
 
 #[test]

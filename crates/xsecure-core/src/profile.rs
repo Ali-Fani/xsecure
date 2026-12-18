@@ -165,6 +165,8 @@ pub enum Protocol {
     Vless {
         uuid: String,
         flow: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encryption: Option<String>,
         security: Security,
         transport: Transport,
         #[serde(default)]
@@ -342,16 +344,27 @@ pub enum Transport {
     H2 { path: String, host: Option<String> },
     HttpUpgrade { path: String, host: Option<String> },
     Quic,
-    Xhttp { path: String, host: Option<String>, mode: Option<String> },
+    Xhttp {
+        path: String,
+        host: Option<String>,
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra: Option<serde_json::Value>,
+    },
 }
 
 impl Profile {
     /// Concrete engine that runs this profile (ADR 0002 / 0006).
     pub fn engine(&self) -> EngineKind {
         match &self.protocol {
-            Protocol::Vless { transport, fragment, .. }
-            | Protocol::Vmess { transport, fragment, .. }
-            | Protocol::Trojan { transport, fragment, .. }
+            Protocol::Vless { transport, fragment, encryption, .. }
+                if matches!(transport, Transport::Xhttp { .. })
+                    || fragment.is_some()
+                    || encryption.as_deref().is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("none")) =>
+            {
+                EngineKind::Sidecar(SidecarKind::Xray)
+            }
+            Protocol::Vmess { transport, fragment, .. } | Protocol::Trojan { transport, fragment, .. }
                 if matches!(transport, Transport::Xhttp { .. }) || fragment.is_some() =>
             {
                 EngineKind::Sidecar(SidecarKind::Xray)
@@ -431,6 +444,7 @@ mod tests {
             protocol: Protocol::Vless {
                 uuid: "u".into(),
                 flow: None,
+                encryption: None,
                 security: Security::None,
                 transport,
                 mux: false,
@@ -441,10 +455,15 @@ mod tests {
 
     #[test]
     fn kind_and_engine_by_protocol() {
-        let x = Transport::Xhttp { path: "/".into(), host: None, mode: None };
+        let x = Transport::Xhttp { path: "/".into(), host: None, mode: None, extra: None };
         let frag = TlsFragment { packets: "tlshello".into(), length: "100-200".into(), interval: "10-20".into() };
         assert_eq!(vless(x, None).kind(), ProtocolKind::Sidecar);
         assert_eq!(vless(Transport::Tcp, Some(frag)).engine(), EngineKind::Sidecar(SidecarKind::Xray));
+        let mut enc_vless = vless(Transport::Tcp, None);
+        if let Protocol::Vless { ref mut encryption, .. } = enc_vless.protocol {
+            *encryption = Some("mlkem768x25519plus.native.0rtt.abc".into());
+        }
+        assert_eq!(enc_vless.engine(), EngineKind::Sidecar(SidecarKind::Xray));
         assert_eq!(vless(Transport::Tcp, None).kind(), ProtocolKind::SingBox);
         assert_eq!(vless(Transport::Quic, None).kind(), ProtocolKind::SingBox);
         assert!(vless(Transport::Tcp, None).supports_udp());

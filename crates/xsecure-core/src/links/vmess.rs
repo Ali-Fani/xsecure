@@ -36,7 +36,7 @@ pub(super) fn parse(rest: &str) -> Res<Profile> {
     let (path, host) = (field(&v, "path"), field(&v, "host"));
     // For grpc the "path" field carries the service name.
     let service = if net == "grpc" { path.clone() } else { None };
-    let transport = transport(&net, path, host, service, field(&v, "mode"))?;
+    let transport = transport(&net, path, host, service, field(&v, "mode"), field(&v, "extra").as_deref())?;
     let security = match field(&v, "tls").as_deref() {
         None | Some("none") => Security::None,
         Some("tls") => Security::Tls {

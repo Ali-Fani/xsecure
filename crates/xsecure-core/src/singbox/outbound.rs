@@ -112,9 +112,12 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
     o.insert("server_port".into(), json!(p.port));
     let ty = |o: &mut Map<String, Value>, t: &str| o.insert("type".into(), json!(t));
     match &p.protocol {
-        Protocol::Vless { uuid, flow, security, transport: tr, mux, fragment } => {
+        Protocol::Vless { uuid, flow, encryption, security, transport: tr, mux, fragment } => {
             if fragment.is_some() {
                 return Err(BuildError::Unsupported("TLS fragment requires the xray sidecar"));
+            }
+            if encryption.as_deref().is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("none")) {
+                return Err(BuildError::Unsupported("VLESS encryption requires the xray sidecar"));
             }
             ty(&mut o, "vless");
             o.insert("uuid".into(), json!(uuid));

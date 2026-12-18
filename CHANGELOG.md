@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.7-alpha.1] - 2026-12-18
+
+Component versions: `service 0.1.7`, `ui 0.1.7`, `extension 0.1.7`.
+
+### Added
+- VLESS native `encryption` and XHTTP `extra` JSON parameter parsing, export round-trip, and `xray.json` generation.
+- Automatic Xray / AmneziaWG sidecar fallback for `Auto / Fastest` (`__auto__`) when a group has no native `sing-box` nodes.
+
+### Fixed
+- Filtered out fake subscription quota/info banners (`port == 1`, numeric-only hosts, `0.0.0.0`/`::`) from `__auto__` selection and URL tests.
+- Stripped Xray startup boilerplate from sidecar failure messages so the actual root cause is not truncated in the UI.
+- Clamped the sidebar footer status label to one line with full detail in the hover tooltip.
+- Added `asInvoker` execution level to `app.manifest` and launched `Xsecure.App.exe` via `explorer.exe` after `setup.exe` finishes so the app does not inherit installer elevation.
+
 ## [0.1.6-alpha.1] - 2026-12-18
 
 Component versions: `service 0.1.6`, `ui 0.1.6`, `extension 0.1.6`.

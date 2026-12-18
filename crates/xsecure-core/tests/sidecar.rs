@@ -25,6 +25,7 @@ fn xray_xhttp_and_fragment_configs() {
         protocol: Protocol::Vless {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: None,
+            encryption: Some("mlkem768x25519plus.native.0rtt.xyz".into()),
             security: Security::Reality {
                 sni: Some("www.apple.com".into()),
                 public_key: "PUBKEY".into(),
@@ -35,6 +36,7 @@ fn xray_xhttp_and_fragment_configs() {
                 path: "/x".into(),
                 host: Some("edge.example.com".into()),
                 mode: Some("auto".into()),
+                extra: Some(serde_json::json!({"xPaddingBytes": "100-1000"})),
             },
             mux: false,
             fragment: None,
@@ -48,9 +50,11 @@ fn xray_xhttp_and_fragment_configs() {
     assert_eq!(cfg["inbounds"][0]["settings"]["accounts"][0]["user"], "u");
     assert_eq!(cfg["inbounds"][0]["settings"]["accounts"][0]["pass"], "p");
     assert_eq!(cfg["outbounds"][0]["protocol"], "vless");
+    assert_eq!(cfg["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"], "mlkem768x25519plus.native.0rtt.xyz");
     assert_eq!(cfg["outbounds"][0]["streamSettings"]["network"], "xhttp");
     assert_eq!(cfg["outbounds"][0]["streamSettings"]["security"], "reality");
     assert_eq!(cfg["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"], "auto");
+    assert_eq!(cfg["outbounds"][0]["streamSettings"]["xhttpSettings"]["extra"]["xPaddingBytes"], "100-1000");
     assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 2);
 
     let frag_trojan = Profile {
@@ -83,6 +87,7 @@ fn xray_xhttp_and_fragment_configs() {
         protocol: Protocol::Vless {
             uuid: "u".into(),
             flow: None,
+            encryption: None,
             security: tls(),
             transport: Transport::Tcp,
             mux: false,

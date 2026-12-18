@@ -52,7 +52,7 @@ fn stream_settings(
             }
             ss.insert("network".into(), json!("quic"));
         }
-        Transport::Xhttp { path, host, mode } => {
+        Transport::Xhttp { path, host, mode, extra } => {
             ss.insert("network".into(), json!("xhttp"));
             let mut xh = json!({"path": path});
             if let Some(h) = host.as_deref().filter(|h| !h.is_empty()) {
@@ -60,6 +60,9 @@ fn stream_settings(
             }
             if let Some(m) = mode.as_deref().filter(|m| !m.is_empty()) {
                 xh["mode"] = json!(m);
+            }
+            if let Some(ex) = extra {
+                xh["extra"] = ex.clone();
             }
             ss.insert("xhttpSettings".into(), xh);
         }
@@ -127,8 +130,9 @@ pub fn build_xray_config(
     require_non_empty(password, "socks password")?;
 
     let (outbound, frag_opt) = match &profile.protocol {
-        Protocol::Vless { uuid, flow, security, transport, fragment, .. } => {
-            let mut user = json!({"id": uuid, "encryption": "none"});
+        Protocol::Vless { uuid, flow, encryption, security, transport, fragment, .. } => {
+            let enc = encryption.as_deref().filter(|s| !s.is_empty()).unwrap_or("none");
+            let mut user = json!({"id": uuid, "encryption": enc});
             if let Some(fl) = flow.as_deref().filter(|f| !f.is_empty()) {
                 user["flow"] = json!(fl);
             }

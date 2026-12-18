@@ -420,7 +420,10 @@ public sealed partial class MainWindow : Window
 
     private void OnStatus(Status status)
     {
-        FooterState.Text = status.Detail.Length == 0 ? status.Label : $"{status.Label} — {status.Detail}";
+        FooterState.Text = status.Label;
+        ToolTipService.SetToolTip(
+            FooterState,
+            status.Detail.Length == 0 ? status.Label : $"{status.Label} — {status.Detail}");
         if (!status.IsActive) FooterSpeed.Text = "—";
 
         var isStartingOrReconnecting = status.State is "starting" or "reconnecting";
