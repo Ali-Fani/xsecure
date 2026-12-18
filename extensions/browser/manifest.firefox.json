@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "xsecure",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Control xsecure VPN/proxy connections and per-site split-tunneling rules from your browser.",
   "browser_specific_settings": {
     "gecko": {

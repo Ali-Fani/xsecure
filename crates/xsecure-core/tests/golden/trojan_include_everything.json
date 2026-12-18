@@ -5,6 +5,13 @@
     "rules": [
       {
         "action": "route",
+        "process_path": [
+          "C:\\Program Files\\xsecure\\engines\\xray.exe"
+        ],
+        "server": "local"
+      },
+      {
+        "action": "route",
         "domain": [
           "tj.example.org"
         ],
@@ -153,15 +160,15 @@
         "protocol": "dns"
       },
       {
-        "action": "reject",
-        "network": "udp",
-        "port": 443
-      },
-      {
         "outbound": "direct",
         "process_path": [
           "C:\\Program Files\\xsecure\\engines\\xray.exe"
         ]
+      },
+      {
+        "action": "reject",
+        "network": "udp",
+        "port": 443
       },
       {
         "domain": [

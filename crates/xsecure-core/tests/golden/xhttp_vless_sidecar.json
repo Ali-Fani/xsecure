@@ -2,6 +2,22 @@
   "dns": {
     "final": "remote",
     "independent_cache": true,
+    "rules": [
+      {
+        "action": "route",
+        "process_path": [
+          "C:\\Program Files\\xsecure\\engines\\xray.exe"
+        ],
+        "server": "local"
+      },
+      {
+        "action": "route",
+        "domain": [
+          "x.example.org"
+        ],
+        "server": "local"
+      }
+    ],
     "servers": [
       {
         "detour": "proxy",
@@ -72,6 +88,12 @@
         "process_path": [
           "C:\\Program Files\\xsecure\\engines\\xray.exe"
         ]
+      },
+      {
+        "domain": [
+          "x.example.org"
+        ],
+        "outbound": "direct"
       },
       {
         "ip_is_private": true,

@@ -741,3 +741,93 @@ fn local_dns_domain_uses_bootstrap_resolver() {
         assert!(out.status.success(), "local_dns domain: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+#[test]
+fn sidecar_dns_and_route_rules_prevent_tun_loop_and_quic_drop() {
+    let xhttp = profile(
+        "x.example.org",
+        Protocol::Vless {
+            uuid: "u".into(),
+            flow: None,
+            encryption: None,
+            security: tls(),
+            transport: Transport::Xhttp {
+                path: "/x".into(),
+                host: None,
+                mode: Some("auto".into()),
+                extra: Some(serde_json::json!({"downloadSettings": {"address": "dl.example.org"}})),
+            },
+            mux: false,
+            fragment: None,
+        },
+    );
+    let mut o = opts(ConnectMode::Tun);
+    o.sidecar = Some(SidecarEndpoint { port: 10808, username: Some("u".into()), password: Some("p".into()), udp: true });
+    o.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\xray.exe".into()];
+    let cfg = build_config(&xhttp, &split(SplitMode::Exclude), &o).unwrap();
+    check_refs("sidecar_xhttp_exclude", &cfg);
+
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    let sidecar_idx = rules
+        .iter()
+        .position(|r| r["process_path"] == serde_json::json!(o.sidecar_binaries) && r["outbound"] == "direct")
+        .expect("sidecar process_path direct rule missing");
+    let quic_idx = rules
+        .iter()
+        .position(|r| r["network"] == "udp" && r["port"] == 443 && r["action"] == "reject")
+        .expect("udp/443 reject rule missing");
+    assert!(sidecar_idx < quic_idx, "sidecar direct rule must precede udp/443 reject");
+
+    assert!(
+        rules.iter().any(|r| {
+            r["outbound"] == "direct"
+                && r["domain"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&serde_json::json!("x.example.org")) && d.contains(&serde_json::json!("dl.example.org")))
+        }),
+        "route.rules missing direct domains for xhttp server/downloadSettings: {rules:?}"
+    );
+
+    let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+    assert!(
+        dns_rules.iter().any(|r| r["process_path"] == serde_json::json!(o.sidecar_binaries) && r["server"] == "local"),
+        "dns.rules missing local process_path rule for sidecar: {dns_rules:?}"
+    );
+    assert!(
+        dns_rules.iter().any(|r| {
+            r["server"] == "local"
+                && r["domain"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&serde_json::json!("x.example.org")) && d.contains(&serde_json::json!("dl.example.org")))
+        }),
+        "dns.rules missing local domain rule for xhttp server/downloadSettings: {dns_rules:?}"
+    );
+
+    if let Some(bin) = singbox_bin() {
+        let tmp = std::env::temp_dir().join("xsecure-check-sidecar-xhttp-exclude.json");
+        std::fs::write(&tmp, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let out = std::process::Command::new(&bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "sidecar xhttp exclude: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let tor = Profile {
+        name: "Tor".into(),
+        server: "tor.local".into(),
+        port: 9050,
+        protocol: Protocol::Tor { bridges: vec![], transport: None },
+    };
+    let mut o_tor = opts(ConnectMode::Tun);
+    o_tor.sidecar = Some(SidecarEndpoint { port: 19050, username: None, password: None, udp: false });
+    o_tor.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\tor.exe".into()];
+    let tor_cfg = build_config(&tor, &split(SplitMode::Off), &o_tor).unwrap();
+    check_refs("sidecar_tor_tun", &tor_cfg);
+
+    let tor_rules = tor_cfg["route"]["rules"].as_array().unwrap();
+    assert!(tor_rules.iter().any(|r| r["process_path"] == serde_json::json!(o_tor.sidecar_binaries) && r["outbound"] == "direct"));
+    assert!(!tor_rules.iter().any(|r| r["domain"] == serde_json::json!(["tor.local"])));
+
+    let tor_dns = tor_cfg["dns"]["rules"].as_array().unwrap();
+    assert!(tor_dns.iter().any(|r| r["process_path"] == serde_json::json!(o_tor.sidecar_binaries) && r["server"] == "local"));
+    assert!(!tor_dns.iter().any(|r| r["domain"] == serde_json::json!(["tor.local"])));
+}

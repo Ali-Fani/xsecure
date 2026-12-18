@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.8-alpha.1] - 2026-12-18
+
+Component versions: `service 0.1.8`, `ui 0.1.8`, `extension 0.1.8`.
+
+### Added
+- Saved v0.2 architecture & UI rethink plan (`docs/plans/v0.2-tauri-and-architecture-plan.md`) covering Tauri v2 + `shadcn/ui`, Hybrid service/user-mode, Visual Node-Graph Split Tunneling, and Ed25519 auto-updates with opt-in Beta channel.
+
+### Fixed
+- Fixed TUN + sidecar (`xray`, AmneziaWG, OpenConnect, Tor, Psiphon) DNS deadlock causing `0 B` download and `5 s` status timeouts by routing sidecar upstream hosts (including XHTTP `extra.downloadSettings.address`) and `sidecar_binaries` to `local` DNS and `direct` outbound.
+- Moved `sidecar_binaries -> direct` ahead of the `udp/443` QUIC reject rule in `Include`/`Exclude` split modes so UDP/443 sidecar traffic is never dropped.
+
 ## [0.1.7-alpha.1] - 2026-12-18
 
 Component versions: `service 0.1.7`, `ui 0.1.7`, `extension 0.1.7`.

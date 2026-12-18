@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use serde_json::{Map, Value, json};
 use url::{Host, Url};
 
-use crate::profile::Profile;
+use crate::profile::{Profile, Protocol, Transport};
 use crate::protocol::ProtocolKind;
 use crate::split_tunnel::{AppMatch, DomainMatch, SplitMode, SplitTunnel};
 
@@ -388,16 +388,17 @@ fn build_with_proxies(
 
     // Route rules, in ADR 0005 order.
     let mut rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
-    if split.mode != SplitMode::Off {
-        // Reject QUIC (UDP/443) so browsers fall back to TCP/443 (HTTP/2), where SNI sniffing
-        // reliably sees the domain instead of falling through on multi-packet post-quantum Initials.
-        rules.push(json!({"network": "udp", "port": 443, "action": "reject"}));
-    }
     if !opts.sidecar_binaries.is_empty() {
         for b in &opts.sidecar_binaries {
             non_empty(b, "sidecar binary path")?;
         }
+        // Before UDP/443 reject and user split rules so sidecars never loop or lose QUIC/HTTP3/UDP.
         rules.push(rule(json!({"process_path": opts.sidecar_binaries}), "direct"));
+    }
+    if split.mode != SplitMode::Off {
+        // Reject QUIC (UDP/443) so browsers fall back to TCP/443 (HTTP/2), where SNI sniffing
+        // reliably sees the domain instead of falling through on multi-packet post-quantum Initials.
+        rules.push(json!({"network": "udp", "port": 443, "action": "reject"}));
     }
 
     // The proxy server(s) themselves must never be routed through the proxy.
@@ -515,6 +516,9 @@ fn build_with_proxies(
         r["server"] = json!(server);
         dns_rules.push(r);
     };
+    if !opts.sidecar_binaries.is_empty() {
+        dns_act(json!({"process_path": opts.sidecar_binaries}), "local");
+    }
     if !direct_domains.is_empty() {
         let domains: Vec<&String> = direct_domains.iter().collect();
         dns_act(json!({"domain": domains}), "local");
@@ -589,6 +593,33 @@ fn build_with_proxies(
     Ok(cfg)
 }
 
+/// Direct hosts that a sidecar connects to upstream (keeps Windows DNS Client lookups & sockets loop-free).
+fn sidecar_direct_hosts(profile: &Profile) -> Vec<&str> {
+    if matches!(&profile.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. }) {
+        return Vec::new();
+    }
+    let mut hosts = Vec::new();
+    if !profile.server.is_empty() {
+        hosts.push(profile.server.as_str());
+    }
+    let tr = match &profile.protocol {
+        Protocol::Vless { transport, .. } | Protocol::Vmess { transport, .. } | Protocol::Trojan { transport, .. } => {
+            Some(transport)
+        }
+        _ => None,
+    };
+    if let Some(Transport::Xhttp { extra: Some(extra), .. }) = tr
+        && let Some(addr) = extra
+            .get("downloadSettings")
+            .and_then(|d| d.get("address"))
+            .and_then(|a| a.as_str())
+        && !addr.is_empty()
+    {
+        hosts.push(addr);
+    }
+    hosts
+}
+
 pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {
     let sidecar = profile.kind() == ProtocolKind::Sidecar;
     let mut udp_proxy = profile.supports_udp();
@@ -616,7 +647,7 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         }
         ProtocolKind::SingBox => outbound::build(profile)?,
     };
-    let servers: Vec<&str> = if sidecar { vec![] } else { vec![profile.server.as_str()] };
+    let servers: Vec<&str> = if sidecar { sidecar_direct_hosts(profile) } else { vec![profile.server.as_str()] };
     build_with_proxies(&servers, vec![proxy], split, opts, udp_proxy)
 }
 
