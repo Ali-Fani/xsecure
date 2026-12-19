@@ -18,6 +18,13 @@
               Value="&quot;[ProgramFiles64Folder]xsecure\xsecure-ui.exe&quot;"
               Type="formatted" />
 
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication
+        Theme="rtfLicense"
+        LicenseFile="$(var.LicenseRtf)"
+        SuppressOptionsUI="yes" />
+    </BootstrapperApplication>
+
     <!-- Detect Evergreen WebView2 Runtime without inflating offline setup.exe size -->
     <util:RegistrySearch Id="WebView2Wow64Version"
                          Root="HKLM"
@@ -40,16 +47,9 @@
                          Variable="WebView2UserVersion"
                          Result="value" />
 
-    <bal:Condition Message="Microsoft Edge WebView2 Runtime is required to run XSecure. Install the Evergreen WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and run this installer again.">
-      (WebView2Wow64Version AND WebView2Wow64Version &lt;&gt; "0.0.0.0") OR (WebView2NativeVersion AND WebView2NativeVersion &lt;&gt; "0.0.0.0") OR (WebView2UserVersion AND WebView2UserVersion &lt;&gt; "0.0.0.0")
-    </bal:Condition>
-
-    <BootstrapperApplication>
-      <bal:WixStandardBootstrapperApplication
-        Theme="rtfLicense"
-        LicenseFile="$(var.LicenseRtf)"
-        SuppressOptionsUI="yes" />
-    </BootstrapperApplication>
+    <bal:Condition
+      Condition="(WebView2Wow64Version AND WebView2Wow64Version &lt;&gt; &quot;0.0.0.0&quot;) OR (WebView2NativeVersion AND WebView2NativeVersion &lt;&gt; &quot;0.0.0.0&quot;) OR (WebView2UserVersion AND WebView2UserVersion &lt;&gt; &quot;0.0.0.0&quot;)"
+      Message="Microsoft Edge WebView2 Runtime is required to run XSecure. Install the Evergreen WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and run this installer again." />
 
     <Chain>
       <MsiPackage Id="XsecureMsi"
