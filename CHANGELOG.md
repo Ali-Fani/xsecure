@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-19
+
+Component versions: `service 0.2.1`, `ui 0.2.1`, `extension 0.2.0`.
+
+### Added
+- **Interactive React Flow Split Tunneling Canvas (`@xyflow/react`):** Full-bleed routing workbench with custom nodes (`My System`, App Rules, and Domains / IPs / GeoIP-GeoSite rule-group nodes with independent per-group `Proxy`/`Direct` targets in `xsecure-ipc`/`xsecure-core`), animated `TrafficEdge` wires with drag-to-connect/reconnect, multi-select bulk actions, collapsible Inspector drawer, live Rule Tester path highlighting, per-profile layout persistence, and RTL (`fa`) coordinate mirroring.
+- **Unified Servers, Subscriptions & Add VPN Hub:** Consolidated sidebar navigation with top pill-shaped tabs (**Servers**, **Subscriptions**, **Add VPN / Custom**), responsive 2-column server card grid, one-click subscription group filtering, and inline custom VPN builders (WireGuard/AmneziaWG `.conf`, Tor, Psiphon, OpenConnect, bulk share links).
+- **Smart Import from Clipboard (`Ctrl+V` / button):** Native Win32 `read_clipboard_text` command (zero new crates, clipboard contents never logged) with automatic detection of share links / base64 / `.conf` payloads vs `https://` subscription URLs.
+
+### Fixed
+- Allowed `Apache-2.0 WITH LLVM-exception` in `ui/desktop/src-tauri/deny.toml` (fixing Linux `target-lexicon` CI `cargo-deny` check) and removed unmatched license/exception warnings.
+- Prevented duplicate `CI` workflow runs when pushing `Release v*` commits alongside `v*` tags (`.github/workflows/ci.yml`), and capitalized remaining `XSecure` tray tooltips.
+- Bracketed bare IPv6 OpenConnect hosts and rejected control characters in Tor bridge lines during custom profile link creation.
+
 ## [0.2.0-alpha.1] - 2026-12-19
 
 Component versions: `service 0.2.0`, `ui 0.2.0`, `extension 0.2.0`.
