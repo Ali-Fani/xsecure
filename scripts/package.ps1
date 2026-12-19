@@ -364,7 +364,7 @@ if (-not $PortableOnly) {
                 } else {
                     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
                 }
-                $signArgs = @($tauriSignerPrefix + @('signer', 'sign', $msiOut))
+                $signArgs = @($tauriSignerPrefix + @('signer', 'sign', '--app-version', $releaseVer, $msiOut))
                 & $tauriSignerExe @signArgs
                 if ($LASTEXITCODE -ne 0) {
                     throw "tauri signer sign failed for $msiOut (exit code $LASTEXITCODE)"
@@ -383,7 +383,7 @@ if (-not $PortableOnly) {
                 throw "Ed25519 signature file is empty: $sigPath"
             }
 
-            $notesText = if ($ReleaseNotes.Trim() -ne '') { $ReleaseNotes } else { "xsecure v$releaseVer" }
+            $notesText = if ($ReleaseNotes.Trim() -ne '') { $ReleaseNotes } else { "XSecure v$releaseVer" }
             $pubDate   = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
             $msiName   = [System.IO.Path]::GetFileName($msiOut)
             $msiUrl    = "https://github.com/Ali-Fani/xsecure/releases/download/v$releaseVer/$msiName"

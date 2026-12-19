@@ -226,11 +226,11 @@ jobs:
             "HAS_TAURI_SIGNING_KEY=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
-      - name: Install tauri-cli for Ed25519 MSI signing
+      - name: Install Tauri CLI for Ed25519 MSI signing
         if: env.HAS_TAURI_SIGNING_KEY == 'true'
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: tauri-cli
+        run: |
+          npm install --global @tauri-apps/cli@2
+          tauri --version
 
       - name: Build & package all release artifacts
         shell: pwsh
