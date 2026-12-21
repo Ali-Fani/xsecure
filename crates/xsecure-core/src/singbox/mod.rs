@@ -12,9 +12,10 @@ use std::net::IpAddr;
 use serde_json::{Map, Value, json};
 use url::{Host, Url};
 
+use crate::carve::{Carved, carve};
 use crate::profile::{Profile, Protocol, Transport};
 use crate::protocol::ProtocolKind;
-use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, RuleGroup, SplitMode, SplitTunnel};
+use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, RuleGroup, SplitMode, SplitTunnel, active_groups};
 
 mod outbound;
 use outbound::Proxy;
@@ -139,6 +140,8 @@ pub enum BuildError {
     LeadingDotExact(String),
     /// Domain regex that is over the length limit or not RE2-compatible; holds at most 64 chars.
     BadRegex(String),
+    /// Overlapping IP entries with different targets need too many ranges; holds the limit.
+    TooManyRanges(usize),
 }
 
 impl fmt::Display for BuildError {
@@ -153,6 +156,10 @@ impl fmt::Display for BuildError {
             Self::DisallowedDirective(s) => write!(f, "openvpn directive not allowed: {s:?}"),
             Self::LeadingDotExact(s) => write!(f, "exact domain must not start with '.' (use a suffix rule): {s:?}"),
             Self::BadRegex(s) => write!(f, "invalid domain regex (max 1024 chars, no look-around or backreferences): {s:?}"),
+            Self::TooManyRanges(n) => write!(
+                f,
+                "overlapping split-tunnel IP ranges expand to more than {n} extra routes; use fewer exceptions or narrower ranges"
+            ),
             Self::BadDnsUrl(s) => write!(f, "invalid DNS server: {s:?}"),
             Self::BadRuleSetUrl(s) => {
                 write!(f, "invalid rule-set URL template (must be https:// and contain {{name}}): {s:?}")
@@ -276,7 +283,12 @@ pub fn build_user_rule_sets(split: &SplitTunnel) -> Result<(Value, Value), Build
         SplitMode::Exclude => Some("direct"),
         SplitMode::Include => Some("proxy"),
     };
-    if let Some(matched) = matched {
+    if let Some(carved) = &m.carved {
+        let apps = if split.mode == SplitMode::Include { &mut proxy_rules } else { &mut direct_rules };
+        apps.append(&mut rules);
+        direct_rules.extend(carved.direct_rules());
+        proxy_rules.extend(carved.proxy_rule());
+    } else if let Some(matched) = matched {
         let (dout, iout) = (group_out(&split.rule_groups.domains, matched), group_out(&split.rule_groups.ips, matched));
         let mut push = |out: &str, v: Value| {
             if out == "proxy" { proxy_rules.push(v) } else { direct_rules.push(v) }
@@ -339,6 +351,59 @@ struct Matchers<'a> {
     domain: Map<String, Value>,
     geoip: Vec<String>,
     geosite: Vec<String>,
+    /// `Some` when named groups apply; it then replaces `ips` and `domain`.
+    carved: Option<Carved>,
+}
+
+/// The sing-box key of one domain matcher, and its value, checked.
+fn domain_entry(d: &DomainMatch) -> Result<(&'static str, &str), BuildError> {
+    let (key, v) = match d {
+        DomainMatch::Exact(v) if v.trim().starts_with('.') => return Err(BuildError::LeadingDotExact(v.clone())),
+        DomainMatch::Exact(v) => ("domain", v),
+        DomainMatch::Suffix(v) => ("domain_suffix", v),
+        DomainMatch::Keyword(v) => ("domain_keyword", v),
+        DomainMatch::Regex(v) if crate::split_tunnel::compile_domain_regex(v).is_none() => {
+            // Never echo more than 64 chars of a pattern in errors.
+            let mut preview: String = v.chars().take(64).collect();
+            if v.chars().count() > 64 {
+                preview.push_str("...");
+            }
+            return Err(BuildError::BadRegex(preview));
+        }
+        DomainMatch::Regex(v) => ("domain_regex", v),
+    };
+    Ok((key, non_empty(v, "domain matcher")?))
+}
+
+fn carve_groups(split: &SplitTunnel) -> Result<Option<Carved>, BuildError> {
+    // Entries of enabled groups are checked in every mode, as the base lists are.
+    for g in split.groups.iter().filter(|g| g.enabled) {
+        if let Some(ip) = g.ips.iter().find(|ip| !valid_ip_or_cidr(ip)) {
+            return Err(BuildError::BadIp(ip.clone()));
+        }
+        for d in &g.domains {
+            domain_entry(d)?;
+        }
+    }
+    if active_groups(split).next().is_none() {
+        return Ok(None);
+    }
+    let matched = if split.mode == SplitMode::Include { RouteTarget::Proxy } else { RouteTarget::Direct };
+    let mut domains = Vec::new();
+    let mut ips = Vec::new();
+    if split.rule_groups.domains.enabled {
+        let target = split.rule_groups.domains.target.unwrap_or(matched);
+        domains.extend(split.domains.iter().map(|d| (d, target)));
+    }
+    if split.rule_groups.ips.enabled {
+        let target = split.rule_groups.ips.target.unwrap_or(matched);
+        ips.extend(split.ips.iter().map(|ip| (ip.as_str(), target)));
+    }
+    for g in active_groups(split) {
+        domains.extend(g.domains.iter().map(|d| (d, g.target)));
+        ips.extend(g.ips.iter().map(|ip| (ip.as_str(), g.target)));
+    }
+    carve(&domains, &ips).map(Some)
 }
 
 fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
@@ -353,6 +418,7 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
         domain: Map::new(),
         geoip: vec![],
         geosite: vec![],
+        carved: None,
     };
     for a in &split.apps {
         match a {
@@ -375,22 +441,7 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
         m.ips.push(ip);
     }
     for d in split.domains.iter().filter(|_| split.rule_groups.domains.enabled) {
-        let (key, v) = match d {
-            DomainMatch::Exact(v) if v.trim().starts_with('.') => return Err(BuildError::LeadingDotExact(v.clone())),
-            DomainMatch::Exact(v) => ("domain", v),
-            DomainMatch::Suffix(v) => ("domain_suffix", v),
-            DomainMatch::Keyword(v) => ("domain_keyword", v),
-            DomainMatch::Regex(v) if crate::split_tunnel::compile_domain_regex(v).is_none() => {
-                // Never echo more than 64 chars of a pattern in errors.
-                let mut preview: String = v.chars().take(64).collect();
-                if v.chars().count() > 64 {
-                    preview.push_str("...");
-                }
-                return Err(BuildError::BadRegex(preview));
-            }
-            DomainMatch::Regex(v) => ("domain_regex", v),
-        };
-        let v = non_empty(v, "domain matcher")?;
+        let (key, v) = domain_entry(d)?;
         m.domain.entry(key).or_insert_with(|| json!([])).as_array_mut().expect("array").push(json!(v));
     }
     for g in split.geoip.iter().filter(|_| split.rule_groups.geo.enabled) {
@@ -408,6 +459,7 @@ fn collect(split: &SplitTunnel) -> Result<Matchers<'_>, BuildError> {
         }
         m.geosite.push(g.clone());
     }
+    m.carved = carve_groups(split)?;
     Ok(m)
 }
 
@@ -544,7 +596,14 @@ fn build_with_proxies(
             if !m.names.is_empty() {
                 push_to(json!({"process_name": m.names}), out);
             }
-            if dout == iout {
+            if let Some(carved) = &m.carved {
+                for r in carved.direct_rules() {
+                    push_to(r, "direct");
+                }
+                if let Some(r) = carved.proxy_rule() {
+                    push_to(r, "proxy");
+                }
+            } else if dout == iout {
                 let mut addr = m.domain.clone();
                 if !m.ips.is_empty() {
                     addr.insert("ip_cidr".into(), json!(m.ips));
@@ -595,6 +654,8 @@ fn build_with_proxies(
         "final": final_out,
         "auto_detect_interface": true,
         "default_domain_resolver": "local",
+        // Per-app usage statistics need the process even when no process rule exists.
+        "find_process": true,
     });
     if !rule_sets.is_empty() {
         route["rule_set"] = json!(rule_sets);
@@ -653,7 +714,14 @@ fn build_with_proxies(
             if !m.names.is_empty() {
                 dns_act(json!({"process_name": m.names}), dns_matched);
             }
-            if !m.domain.is_empty() {
+            if let Some(carved) = &m.carved {
+                for r in carved.direct_domain_rules() {
+                    dns_act(r, "local");
+                }
+                if !carved.proxy_domains.is_empty() {
+                    dns_act(Value::Object(carved.proxy_domains.clone()), "remote");
+                }
+            } else if !m.domain.is_empty() {
                 dns_act(Value::Object(m.domain.clone()), dns_domains);
             }
         }

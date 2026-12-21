@@ -124,6 +124,50 @@
   }
 }
 
+/* Server name cross-fade on a switch, and the "finding the best server" sweep. */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.fade-in {
+  animation: fade-in 0.35s ease-out;
+}
+
+@keyframes sweep {
+  from {
+    inset-inline-start: -35%;
+  }
+  to {
+    inset-inline-start: 100%;
+  }
+}
+
+.progress-sweep {
+  position: absolute;
+  top: 0;
+  height: 2px;
+  width: 35%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent, var(--vpn), transparent);
+  animation: sweep 1.3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-in {
+    animation: none;
+  }
+  .progress-sweep {
+    inset-inline-start: 0;
+    width: 100%;
+    animation: none;
+  }
+}
+
 /* Subtle desktop scrollbars */
 ::-webkit-scrollbar {
   width: 8px;

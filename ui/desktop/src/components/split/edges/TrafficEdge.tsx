@@ -96,7 +96,9 @@ export function TrafficEdge(props: EdgeProps) {
             onClick={() =>
               d.sourceKey === "__system__"
                 ? c.setSystemTarget(d.target === "Proxy" ? "Direct" : "Proxy")
-                : isGroup
+                : d.sourceKey!.startsWith("group:")
+                  ? c.updateNamedGroup(d.sourceKey!.slice(6), { target: d.target === "Proxy" ? "Direct" : "Proxy" })
+                  : isGroup
                   ? c.setGroupTarget(d.sourceKey!.slice(6) as never, d.target === "Proxy" ? "Direct" : "Proxy")
                   : c.flipRoute(d.sourceKey!)
             }

@@ -72,6 +72,8 @@ pub struct Settings {
     pub last_profile_id: Option<String>,
     #[serde(default)]
     pub last_mode: Option<xsecure_ipc::Mode>,
+    #[serde(default)]
+    pub last_group: Option<String>,
     #[serde(default = "xsecure_ipc::default_tun_stack")]
     pub tun_stack: String,
     #[serde(default)]
@@ -91,6 +93,7 @@ impl Default for Settings {
             proxy_port: None,
             last_profile_id: None,
             last_mode: None,
+            last_group: None,
             tun_stack: xsecure_ipc::default_tun_stack(),
             tun_ipv6: false,
         }
@@ -110,6 +113,7 @@ impl From<&Settings> for xsecure_ipc::Settings {
             proxy_port: s.proxy_port,
             last_profile_id: s.last_profile_id.clone(),
             last_mode: s.last_mode,
+            last_group: s.last_group.clone(),
             tun_stack: s.tun_stack.clone(),
             tun_ipv6: s.tun_ipv6,
         }
@@ -485,8 +489,14 @@ impl Store {
         self.mutate(|s| s.settings = settings)
     }
 
-    pub fn set_last_connection(&mut self, profile_id: String, mode: xsecure_ipc::Mode) -> io::Result<()> {
+    pub fn set_last_connection(
+        &mut self,
+        profile_id: String,
+        mode: xsecure_ipc::Mode,
+        group: Option<String>,
+    ) -> io::Result<()> {
         self.mutate(|s| {
+            s.settings.last_group = group;
             s.settings.last_profile_id = Some(profile_id);
             s.settings.last_mode = Some(mode);
         })
@@ -790,6 +800,7 @@ mod tests {
                 geosite: vec![],
                 app_routes: vec![],
                 rule_groups: Default::default(),
+                groups: vec![],
             },
         };
         st.upsert_routing(rp.clone()).unwrap();

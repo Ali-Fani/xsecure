@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Rss,
   Search,
+  Sparkles,
   Trash2,
   Waves,
   Zap,
@@ -45,23 +46,18 @@ import { useApp } from "@/state/app-state";
 import { useI18n } from "@/i18n";
 import { ipc, type PingEntry, type ProfileSummary } from "@/lib/ipc";
 import { engineDisplayName, formatTemplate } from "@/lib/format";
+import { latencyClass } from "@/lib/latency";
+import { effectiveServerId, isAuto } from "@/lib/auto";
+import { AutoServerCard } from "@/components/servers/AutoServerCard";
 
 export const GROUP_ALL = "__all__";
 export const GROUP_MANUAL = "__manual__";
 
 type SortKey = "default" | "ping" | "name" | "protocol";
 
-export function latencyClass(ms: number): string {
-  if (ms < 150) return "text-vpn";
-  if (ms <= 400) return "text-warning";
-  return "text-destructive";
-}
-
 interface Props {
   groupFilter: string;
   onGroupFilterChange: (g: string) => void;
-  pings: Record<string, PingEntry>;
-  onPings: (p: Record<string, PingEntry>) => void;
   highlightId: string | null;
   onGoImportClipboard: () => void;
   onGoSubscriptions: () => void;
@@ -73,8 +69,6 @@ interface Props {
 export function ServersListTab({
   groupFilter,
   onGroupFilterChange,
-  pings,
-  onPings,
   highlightId,
   onGoImportClipboard,
   onGoSubscriptions,
@@ -92,6 +86,8 @@ export function ServersListTab({
     setSelectedProfileId,
     refreshProfiles,
     switchServer,
+    pings,
+    setPings,
   } = useApp();
 
   const [query, setQuery] = useState("");
@@ -150,7 +146,7 @@ export function ServersListTab({
       entries.forEach((en) => {
         map[en.id] = en;
       });
-      onPings(map);
+      setPings(map);
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -236,6 +232,8 @@ export function ServersListTab({
 
   return (
     <div className="space-y-4">
+      <AutoServerCard />
+
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px]">
@@ -308,7 +306,8 @@ export function ServersListTab({
       ) : (
         <div className={compact ? "grid gap-1.5" : "grid gap-2.5 grid-cols-1 xl:grid-cols-2"}>
           {visible.map((p) => {
-            const isActive = status.active_profile_id === p.id;
+            const isActive = effectiveServerId(status) === p.id;
+            const isAutoPick = isActive && isAuto(status);
             const isSelected = !status.active_profile_id && selectedProfileId === p.id;
             const isSwitchingThis = switchingTargetId === p.id;
             const ping = pings[p.id];
@@ -345,6 +344,12 @@ export function ServersListTab({
                         <Badge variant="vpn">
                           <CheckCircle2 className="h-3 w-3" />
                           {t("server_active_badge")}
+                        </Badge>
+                      )}
+                      {isAutoPick && (
+                        <Badge variant="outline">
+                          <Sparkles className="h-3 w-3 text-vpn" />
+                          {t("auto_badge")}
                         </Badge>
                       )}
                       {isSwitchingThis && <Loader2 className="h-3.5 w-3.5 animate-spin text-warning" />}

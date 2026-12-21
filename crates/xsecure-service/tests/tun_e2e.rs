@@ -103,6 +103,7 @@ fn tun_traffic_flows_and_adapter_cleans_up() {
         geosite: vec![],
         app_routes: vec![],
         rule_groups: Default::default(),
+        groups: vec![],
     };
     let profile = parse_link("trojan://pw@127.0.0.1:9?sni=example.com#t").unwrap();
 

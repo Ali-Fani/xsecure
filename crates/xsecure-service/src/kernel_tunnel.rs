@@ -58,6 +58,8 @@ pub struct OpenVpnSession {
     run_dir: PathBuf,
     auth_path: Option<PathBuf>,
     route_session: Option<RouteSession>,
+    /// What the split routes could not honour, for the connection warning.
+    pub route_warning: Option<String>,
     #[allow(dead_code)]
     cancel: Arc<AtomicBool>,
 }
@@ -168,6 +170,7 @@ impl OpenVpnSession {
             run_dir: run_dir.to_path_buf(),
             auth_path,
             route_session: None,
+            route_warning: None,
             cancel: cancel.clone(),
         };
 
@@ -194,7 +197,11 @@ impl OpenVpnSession {
         if split.mode != xsecure_core::SplitMode::Off {
             let if_index = session.find_tun_if_index().unwrap_or(0);
             if if_index > 0 {
-                let (routes, _warn) = apply_split_routes(if_index, split)?;
+                let (routes, warn) = apply_split_routes(if_index, split)?;
+                if let Some(w) = &warn {
+                    log_warn!("split routes: {w}");
+                }
+                session.route_warning = warn;
                 session.route_session = Some(routes);
             }
         }
@@ -412,6 +419,8 @@ pub struct IkeV2Session {
     pbk_path: PathBuf,
     hrasconn: usize,
     route_session: Option<RouteSession>,
+    /// What the split routes could not honour, for the connection warning.
+    pub route_warning: Option<String>,
     #[allow(dead_code)]
     cancel: Arc<AtomicBool>,
 }
@@ -496,6 +505,7 @@ impl IkeV2Session {
             pbk_path,
             hrasconn,
             route_session: None,
+            route_warning: None,
             cancel,
         };
 
@@ -503,7 +513,11 @@ impl IkeV2Session {
         if split.mode != xsecure_core::SplitMode::Off {
             let if_index = session.find_ikev2_if_index().unwrap_or(0);
             if if_index > 0 {
-                let (routes, _warn) = apply_split_routes(if_index, split)?;
+                let (routes, warn) = apply_split_routes(if_index, split)?;
+                if let Some(w) = &warn {
+                    log_warn!("split routes: {w}");
+                }
+                session.route_warning = warn;
                 session.route_session = Some(routes);
             }
         }
@@ -695,6 +709,7 @@ mod tests {
             geosite: vec![],
             app_routes: vec![],
             rule_groups: Default::default(),
+            groups: vec![],
         };
 
         let cancel = Arc::new(AtomicBool::new(false));

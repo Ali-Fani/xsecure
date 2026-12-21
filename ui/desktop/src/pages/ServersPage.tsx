@@ -10,7 +10,7 @@ import { SubscriptionsTab, type SubscriptionDraft } from "@/components/servers/S
 import { AddVpnTab } from "@/components/servers/AddVpnTab";
 import { useApp, type ServersTab } from "@/state/app-state";
 import { useI18n } from "@/i18n";
-import { ipc, type PingEntry } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
 import { classifyClipboardText } from "@/lib/clipboard-import";
 import { formatTemplate } from "@/lib/format";
 
@@ -28,7 +28,6 @@ export function ServersPage() {
 
   const tab = serversTab;
   const [groupFilter, setGroupFilter] = useState<string>(GROUP_ALL);
-  const [pings, setPings] = useState<Record<string, PingEntry>>({});
   const [draft, setDraft] = useState<SubscriptionDraft | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [refreshingSubs, setRefreshingSubs] = useState(false);
@@ -203,8 +202,6 @@ export function ServersPage() {
         <ServersListTab
           groupFilter={groupFilter}
           onGroupFilterChange={setGroupFilter}
-          pings={pings}
-          onPings={setPings}
           highlightId={highlightId}
           onGoImportClipboard={() => void importFromClipboard()}
           onGoSubscriptions={() => setServersTab("subscriptions")}

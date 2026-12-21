@@ -21,8 +21,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_group_config, build_selector_config,
-    build_urltest_config, build_user_rule_sets,
+    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_selector_config, build_urltest_config, build_user_rule_sets,
 };
 use xsecure_core::{EngineKind, Profile, SplitMode, SplitTunnel};
 
@@ -82,7 +81,6 @@ pub enum EngineState {
 #[derive(Debug, Clone)]
 pub enum Target {
     Single(Box<Profile>),
-    Group(Vec<Profile>),
     /// Mounts multiple native `SingBox` profiles in a `selector` outbound group for `< 50 ms`
     /// live hot-switching via Clash API `PUT /proxies/proxy`.
     Selector {
@@ -159,11 +157,48 @@ pub struct Supervisor {
     active_geoip: Vec<String>,
     active_geosite: Vec<String>,
     selector_ids: Vec<String>,
+    /// The selector member the service wants; re-applied after every engine (re)start.
+    selected: Shared<Option<String>>,
     user_rule_paths: (PathBuf, PathBuf),
     /// Per session: set by `stop()` under the `child` lock, checked by the watcher before each respawn.
     stopped: Arc<AtomicBool>,
     _exe_lock: Arc<File>,
     _job: Arc<Job>,
+}
+
+/// Points the `proxy` selector at `p-{id}`. sing-box restores the previous choice from `cache.db`
+/// and ignores the configured `default`, so this is needed after every start, not only on a switch.
+fn select_member(clash: &Clash, profile_id: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "name": format!("p-{profile_id}") });
+    clash.put("/proxies/proxy", &body, Duration::from_secs(2))
+}
+
+/// Latency of member `p-{id}` through a running engine; `url` must be percent-encoded or plain.
+pub(crate) fn probe_delay(clash: &Clash, profile_id: &str, url: &str) -> Result<u32, String> {
+    let path = format!("/proxies/p-{profile_id}/delay?url={url}&timeout=5000");
+    let body = clash.get(&path, Duration::from_secs(7))?;
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("delay").and_then(|d| d.as_u64()))
+        .and_then(|d| u32::try_from(d).ok())
+        .ok_or_else(|| "missing delay in engine response".to_string())
+}
+
+/// One probe worker: takes the next id until the list is done or `report` returns false.
+pub(crate) fn probe_worker(
+    clash: &Clash,
+    ids: &[String],
+    next: &AtomicUsize,
+    url: &str,
+    mut report: impl FnMut(usize, Result<u32, String>) -> bool,
+) {
+    loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(id) = ids.get(i) else { return };
+        if !report(i, probe_delay(clash, id, url)) {
+            return;
+        }
+    }
 }
 
 /// Spawns into `slot` only while `stopped` is clear. Runs under the `slot` lock, which `stop()`
@@ -589,8 +624,11 @@ impl Supervisor {
         if !self.selector_ids.iter().any(|id| id == profile_id) {
             return Err("profile is not in the active selector group".into());
         }
-        let body = serde_json::json!({ "name": format!("p-{profile_id}") });
-        self.clash.put("/proxies/proxy", &body, Duration::from_secs(2))?;
+        {
+            let mut selected = lock_or_recover(&self.selected);
+            select_member(&self.clash, profile_id)?;
+            *selected = Some(profile_id.to_string());
+        }
         if flush_connections {
             let _ = self.clash.delete("/connections", Duration::from_secs(2));
         }
@@ -634,7 +672,7 @@ impl Supervisor {
             split.mode,
             direct_rules,
             proxy_rules,
-            split.domains.len()
+            split.domains.len() + split.groups.iter().filter(|g| g.enabled).map(|g| g.domains.len()).sum::<usize>()
         );
         // Brief yield so sing-box's file watcher reloads the rule-set before new sockets open.
         std::thread::sleep(Duration::from_millis(150));
@@ -778,7 +816,7 @@ impl Supervisor {
                         return Err(format!("{} requires kernel tunnel support (not yet implemented)", p.protocol_name()));
                     }
                 },
-                Target::Group(_) | Target::Selector { .. } => None,
+                Target::Selector { .. } => None,
             };
             (job, sidecar)
         };
@@ -807,12 +845,12 @@ impl Supervisor {
             Target::Selector { profiles, .. } => profiles.iter().map(|(id, _)| id.clone()).collect(),
             _ => Vec::new(),
         };
+        let selected = Arc::new(Mutex::new(match target {
+            Target::Selector { active_id, .. } => Some(active_id.clone()),
+            Target::Single(_) => None,
+        }));
         let cfg = match target {
             Target::Single(p) => build_config(p, split, &opts),
-            Target::Group(ps) => {
-                let refs: Vec<&Profile> = ps.iter().collect();
-                build_group_config(&refs, split, &opts)
-            }
             Target::Selector { profiles, active_id } => {
                 let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
                 build_selector_config(&refs, active_id, split, &opts)
@@ -847,6 +885,7 @@ impl Supervisor {
             secret: secret.clone(),
             stopped: stopped.clone(),
             start_timeout,
+            selected: selected.clone(),
             tun_name: matches!(start_opts.mode, ConnectMode::Tun).then(|| tun_name.to_string()),
         };
         std::thread::spawn(move || w.run());
@@ -865,6 +904,7 @@ impl Supervisor {
             active_geoip: split.geoip.clone(),
             active_geosite: split.geosite.clone(),
             selector_ids,
+            selected,
             user_rule_paths: (user_direct, user_proxy),
             stopped,
             _exe_lock: exe_lock,
@@ -886,6 +926,14 @@ impl Supervisor {
             }
             if health_ok(clash_port, &secret) {
                 log_info!("sing-box healthy (+{:?})", t0.elapsed());
+                // Never report Running while the engine may be on another member than the service thinks.
+                let wanted = lock_or_recover(&sup.selected).clone();
+                if let Some(id) = wanted
+                    && let Err(e) = sup.switch_selector(&id, true)
+                {
+                    sup.stop();
+                    return Err(format!("could not select the server in the engine: {e}"));
+                }
                 let mut st = lock_or_recover(&sup.cell.state);
                 if *st == EngineState::Starting {
                     *st = EngineState::Running;
@@ -989,31 +1037,17 @@ impl Supervisor {
 
         let clash = Clash { port: clash_port, secret };
         let next = AtomicUsize::new(0);
+        let ids: Vec<String> = profiles.iter().map(|(id, _)| id.clone()).collect();
         let slots: Vec<Mutex<Option<Result<u32, String>>>> = (0..profiles.len()).map(|_| Mutex::new(None)).collect();
         let workers = profiles.len().min(8);
 
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= profiles.len() {
-                            break;
-                        }
-                        let path = format!(
-                            "/proxies/p-{}/delay?url=https://www.gstatic.com/generate_204&timeout=5000",
-                            profiles[i].0
-                        );
-                        let res = match clash.get(&path, Duration::from_secs(7)) {
-                            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-                                .ok()
-                                .and_then(|v| v.get("delay").and_then(|d| d.as_u64()))
-                                .and_then(|d| u32::try_from(d).ok())
-                                .ok_or_else(|| "missing delay in engine response".to_string()),
-                            Err(e) => Err(e),
-                        };
+                    probe_worker(&clash, &ids, &next, "https://www.gstatic.com/generate_204", |i, res| {
                         *lock_or_recover(&slots[i]) = Some(res);
-                    }
+                        true
+                    });
                 });
             }
         });
@@ -1075,6 +1109,7 @@ struct Watcher {
     secret: String,
     stopped: Arc<AtomicBool>,
     start_timeout: Duration,
+    selected: Shared<Option<String>>,
     tun_name: Option<String>,
 }
 
@@ -1189,6 +1224,13 @@ impl Watcher {
                 return;
             }
             if health_ok(self.port, &self.secret) {
+                let clash = Clash { port: self.port, secret: self.secret.clone() };
+                let selected = lock_or_recover(&self.selected);
+                if let Some(Err(e)) = selected.as_deref().map(|id| select_member(&clash, id)) {
+                    self.set(EngineState::Failed(format!("could not select the server in the engine: {e}")));
+                    let _ = lock_or_recover(&self.child).kill();
+                    return;
+                }
                 self.set(EngineState::Running);
                 healthy_since = Instant::now();
             } else {
@@ -1282,6 +1324,7 @@ mod tests {
             geosite: vec!["ir".into()],
             app_routes: vec![],
             rule_groups: Default::default(),
+            groups: vec![],
         }
     }
 
@@ -1301,6 +1344,17 @@ mod tests {
 
         let mut s = base_split();
         s.domains.push(DomainMatch::Suffix("example.com".into()));
+        assert!(can_live_update(SplitMode::Include, &geoip, &geosite, &s));
+
+        let mut s = base_split();
+        s.groups.push(xsecure_core::NamedGroup {
+            id: "g".into(),
+            name: "g".into(),
+            enabled: true,
+            target: xsecure_core::RouteTarget::Direct,
+            domains: vec![DomainMatch::Suffix("example.com".into())],
+            ips: vec![],
+        });
         assert!(can_live_update(SplitMode::Include, &geoip, &geosite, &s));
     }
 

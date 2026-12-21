@@ -8,6 +8,7 @@ import {
   type HelloResult,
   type LogEntry,
   type Mode,
+  type PingEntry,
   type ProfileSummary,
   type RoutingProfile,
   type RoutingSet,
@@ -26,6 +27,7 @@ import { DEFAULT_UI_SETTINGS } from "@/lib/ipc-mock";
 import { useI18n } from "@/i18n";
 import { useTheme } from "@/lib/theme";
 import { formatTemplate } from "@/lib/format";
+import { AUTO_PROFILE_ID } from "@/lib/ipc-types";
 
 export type ServersTab = "servers" | "subscriptions" | "add";
 
@@ -51,6 +53,15 @@ interface AppContextValue {
   uiSettings: UiSettings;
   serviceState: ServiceInstallState;
   usage: UsageStats | null;
+  /** The usage request failed and there is nothing to show. */
+  usageFailed: boolean;
+  pings: Record<string, PingEntry>;
+  setPings: (p: Record<string, PingEntry>) => void;
+  /** Subscription that Auto is limited to when connecting; null = all servers. */
+  autoGroup: string | null;
+  setAutoGroup: (group: string | null) => void;
+  /** Pick a server (or Auto) from the UI, switching live when connected. */
+  selectServer: (profileId: string, group?: string | null) => Promise<void>;
   subscriptions: SubscriptionSummary[];
   logs: LogEntry[];
   connections: ConnectionInfo[];
@@ -73,7 +84,7 @@ interface AppContextValue {
   refreshRouting: () => Promise<void>;
   refreshSubscriptions: () => Promise<void>;
   refreshUsage: () => Promise<void>;
-  connect: (profileId?: string, mode?: Mode) => Promise<void>;
+  connect: (profileId?: string, mode?: Mode, group?: string | null) => Promise<void>;
   disconnect: () => Promise<void>;
   switchServer: (profileId: string) => Promise<boolean>;
   saveRouting: (profile: RoutingProfile) => Promise<void>;
@@ -109,6 +120,11 @@ const DEFAULT_SETTINGS: Settings = {
   tun_ipv6: false,
 };
 
+/** Background update checks: shortly after start, then once a day (failures retry sooner). */
+const UPDATE_FIRST_CHECK_MS = 10_000;
+const UPDATE_RETRY_MS = 30 * 60_000;
+const UPDATE_INTERVAL_MS = 24 * 60 * 60_000;
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
@@ -128,8 +144,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [routing, setRouting] = useState<RoutingSet>({ active: null, routing: [] });
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [uiSettings, setUiSettings] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
+  const [uiSettingsLoaded, setUiSettingsLoaded] = useState(false);
   const [serviceState, setServiceState] = useState<ServiceInstallState>("unknown");
   const [usage, setUsage] = useState<UsageStats | null>(null);
+  const [usageFailed, setUsageFailed] = useState(false);
+  const [pings, setPings] = useState<Record<string, PingEntry>>({});
+  const [autoGroup, setAutoGroup] = useState<string | null>(null);
   const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [connections, setConnections] = useState<ConnectionInfo[]>([]);
@@ -145,6 +165,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const mountedRef = useRef(true);
   const profilesRef = useRef<ProfileSummary[]>([]);
   profilesRef.current = profiles;
+  const tRef = useRef(t);
+  tRef.current = t;
+  /** Last real server Auto was seen on, to explain automatic switches. */
+  const resolvedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (status.resolved_profile_id) resolvedRef.current = status.resolved_profile_id;
+    else if (status.state === "stopped") resolvedRef.current = null;
+    if (status.state === "running" && status.active_profile_id === AUTO_PROFILE_ID) {
+      setAutoGroup(status.auto_group ?? null);
+    }
+  }, [status]);
 
   const isUserMode = hello?.runtime_mode === "user_mode";
 
@@ -154,9 +185,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!mountedRef.current) return;
       setProfiles(list);
       setSelectedProfileId((prev) => {
+        if (prev === AUTO_PROFILE_ID && list.length > 0) return prev;
         if (prev && list.some((p) => p.id === prev)) return prev;
         return list[0]?.id ?? null;
       });
+      setAutoGroup((prev) => (prev && list.some((p) => p.group === prev) ? prev : null));
     } catch (e) {
       if (mountedRef.current) setLastError(String(e));
     }
@@ -183,9 +216,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshUsage = useCallback(async () => {
     try {
       const u = await ipc.getUsage();
-      if (mountedRef.current) setUsage(u);
+      if (mountedRef.current) {
+        setUsage(u);
+        setUsageFailed(false);
+      }
     } catch {
       // Usage RPC may be unavailable on older daemons.
+      if (mountedRef.current) setUsageFailed(true);
     }
   }, []);
 
@@ -195,6 +232,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         const info = await ipc.checkUpdates(targetChannel);
         if (!mountedRef.current) return null;
+        if (info.error) {
+          if (!silent) toast.error(formatTemplate(t("updates_error"), info.error));
+          return info;
+        }
         setUpdateInfo(info);
         if (!silent) {
           if (info.available && info.latest_version) {
@@ -211,6 +252,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [t, uiSettings.update_channel]
   );
+  const checkForUpdatesRef = useRef(checkForUpdates);
+  checkForUpdatesRef.current = checkForUpdates;
+
+  // Quiet background check. Reconnecting restarts the timer, because GitHub may only be
+  // reachable through the tunnel; a check that already succeeded is not repeated within a day.
+  const autoCheck = uiSettingsLoaded && uiSettings.auto_check_updates;
+  const updateChannel = uiSettings.update_channel;
+  const tunnelUp = status.state === "running";
+  const lastUpdateCheck = useRef<{ channel: UpdateChannel; at: number } | null>(null);
+  const announcedUpdate = useRef<string | null>(null);
+  useEffect(() => {
+    if (!autoCheck) return;
+    let cancelled = false;
+    const run = async () => {
+      const last = lastUpdateCheck.current;
+      if (last?.channel === updateChannel && Date.now() - last.at < UPDATE_INTERVAL_MS) return;
+      const info = await checkForUpdatesRef.current(updateChannel, true);
+      if (cancelled || !info || info.error) return;
+      lastUpdateCheck.current = { channel: updateChannel, at: Date.now() };
+      const version = info.latest_version;
+      if (!info.available || !version || announcedUpdate.current === version) return;
+      announcedUpdate.current = version;
+      toast.info(formatTemplate(tRef.current("updates_available_title"), version), {
+        id: "update-available",
+        duration: 10_000,
+        action: {
+          label: tRef.current("updates_view_notes"),
+          onClick: () => setUpdateDialogOpen(true),
+        },
+      });
+    };
+    const first = window.setTimeout(() => void run(), UPDATE_FIRST_CHECK_MS);
+    const repeat = window.setInterval(() => void run(), UPDATE_RETRY_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(first);
+      window.clearInterval(repeat);
+    };
+  }, [autoCheck, updateChannel, tunnelUp]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -221,7 +301,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ipc.listProfiles().catch(() => []),
           ipc.listRouting().catch(() => ({ active: null, routing: [] })),
           ipc.getSettings().catch(() => DEFAULT_SETTINGS),
-          ipc.getUiSettings().catch(() => DEFAULT_UI_SETTINGS),
+          ipc.getUiSettings().catch(() => null),
           ipc.serviceStatus().catch(() => "unknown" as ServiceInstallState),
           ipc.getUsage().catch(() => null),
           ipc.listSubscriptions().catch(() => []),
@@ -234,9 +314,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setProfiles(profs);
       setRouting(rt);
       setSettings(cfg);
-      setUiSettings(uiCfg);
+      setUiSettings(uiCfg ?? DEFAULT_UI_SETTINGS);
+      setUiSettingsLoaded(uiCfg !== null);
       setServiceState(svc);
       setUsage(usg);
+      setUsageFailed(usg === null);
       setSubscriptions(subs);
       setLogs(lg);
       setConnections(conns);
@@ -250,8 +332,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSelectedProfileId(
         st.active_profile_id ?? cfg.last_profile_id ?? profs[0]?.id ?? null
       );
-      setLanguage(uiCfg.language);
-      setTheme(uiCfg.theme);
+      setAutoGroup(st.auto_group ?? cfg.last_group ?? null);
+      setLanguage((uiCfg ?? DEFAULT_UI_SETTINGS).language);
+      setTheme((uiCfg ?? DEFAULT_UI_SETTINGS).theme);
     } catch (e) {
       if (mountedRef.current) setLastError(String(e));
     }
@@ -263,6 +346,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsubs: Array<() => void> = [];
     void ipc.onStatusEvent((s) => {
       if (!mountedRef.current) return;
+      const previous = resolvedRef.current;
+      const next = s.resolved_profile_id ?? null;
+      if (
+        (s.detail === "auto_failover" || s.detail === "auto_better") &&
+        next &&
+        previous &&
+        next !== previous
+      ) {
+        const name = (id: string) => profilesRef.current.find((p) => p.id === id)?.name ?? id;
+        toast.info(
+          formatTemplate(
+            tRef.current(s.detail === "auto_failover" ? "auto_toast_failover" : "auto_toast_better"),
+            name(previous),
+            name(next)
+          ),
+          { id: "auto-switch", duration: 6000 }
+        );
+      }
+      if (next) resolvedRef.current = next;
       setStatus(s);
       if (s.state === "running" && s.mode) setSelectedMode(s.mode);
       if (s.state === "failed" && s.detail) setLastError(s.detail);
@@ -298,7 +400,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const tick = window.setInterval(() => {
-      setUptimeSeconds((u) => u + 1);
+      setUptimeSeconds((u) => u + 2);
       if (page === "home") {
         void ipc.listConnections().then((c) => {
           if (mountedRef.current) setConnections(c);
@@ -311,17 +413,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(tick);
   }, [page, refreshUsage, status.state]);
 
+  useEffect(() => {
+    if (page === "stats") void refreshUsage();
+  }, [page, refreshUsage]);
+
   const connect = useCallback(
-    async (profileId?: string, mode?: Mode) => {
+    async (profileId?: string, mode?: Mode, group?: string | null) => {
       const targetId = profileId ?? status.active_profile_id ?? selectedProfileId ?? profiles[0]?.id;
       if (!targetId) {
         toast.error(t("home_add_server_first"));
         return;
       }
       const targetMode: Mode = isUserMode ? "system_proxy" : (mode ?? selectedMode);
+      const targetGroup =
+        targetId === AUTO_PROFILE_ID ? (group !== undefined ? group : autoGroup) : null;
       setLastError(null);
       try {
-        await ipc.connect(targetId, targetMode);
+        await ipc.connect(targetId, targetMode, targetGroup);
         const st = await ipc.status();
         if (mountedRef.current) {
           setStatus(st);
@@ -335,7 +443,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast.error(msg);
       }
     },
-    [isUserMode, profiles, selectedMode, selectedProfileId, status.active_profile_id, t]
+    [autoGroup, isUserMode, profiles, selectedMode, selectedProfileId, status.active_profile_id, t]
   );
 
   const disconnect = useCallback(async () => {
@@ -358,7 +466,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const switchServer = useCallback(
     async (profileId: string): Promise<boolean> => {
       const targetProfile = profilesRef.current.find((p) => p.id === profileId);
-      const targetName = targetProfile?.name ?? profileId;
+      const targetName =
+        profileId === AUTO_PROFILE_ID ? t("auto_name") : targetProfile?.name ?? profileId;
       if (status.state !== "running") {
         setSelectedProfileId(profileId);
         return true;
@@ -397,9 +506,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshUsage, status.active_profile_id, status.state, t]
   );
 
+  const selectServer = useCallback(
+    async (profileId: string, group: string | null = null) => {
+      const auto = profileId === AUTO_PROFILE_ID;
+      if (auto) setAutoGroup(group);
+      if (status.state !== "running") {
+        setSelectedProfileId(profileId);
+        return;
+      }
+      if (!auto) {
+        await switchServer(profileId);
+        return;
+      }
+      const onAuto = status.active_profile_id === AUTO_PROFILE_ID;
+      if (onAuto && (status.auto_group ?? null) === group) return;
+      if (!onAuto && !group) {
+        await switchServer(AUTO_PROFILE_ID);
+        return;
+      }
+      // server.switch carries no group, so a scoped Auto reconnects.
+      setSwitchingTargetId(AUTO_PROFILE_ID);
+      try {
+        await connect(AUTO_PROFILE_ID, status.mode ?? undefined, group);
+      } finally {
+        if (mountedRef.current) setSwitchingTargetId(null);
+      }
+    },
+    [connect, status.active_profile_id, status.auto_group, status.mode, status.state, switchServer]
+  );
+
+  // Saves carry the whole profile and the shell runs calls in parallel, so send them strictly in
+  // order: an older copy arriving last would undo the newer edit.
+  const routingSaveRef = useRef<Promise<unknown>>(Promise.resolve());
   const saveRouting = useCallback(
     async (profile: RoutingProfile) => {
-      const res = await ipc.upsertRouting(profile);
+      const save = routingSaveRef.current.catch(() => {}).then(() => ipc.upsertRouting(profile));
+      routingSaveRef.current = save;
+      const res = await save;
       await refreshRouting();
       if (res.applied === "live") {
         toast.success(t("split_live_applied"));
@@ -428,7 +571,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const removeRouting = useCallback(
     async (id: string) => {
-      await ipc.removeRouting(id);
+      // After pending saves, or a late one would bring the profile back.
+      const removal = routingSaveRef.current.catch(() => {}).then(() => ipc.removeRouting(id));
+      routingSaveRef.current = removal;
+      await removal;
       await refreshRouting();
     },
     [refreshRouting]
@@ -495,6 +641,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         uiSettings,
         serviceState,
         usage,
+        usageFailed,
+        pings,
+        setPings,
+        autoGroup,
+        setAutoGroup,
+        selectServer,
         subscriptions,
         logs,
         connections,

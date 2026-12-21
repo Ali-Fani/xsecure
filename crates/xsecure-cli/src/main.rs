@@ -568,6 +568,9 @@ fn run(args: &[String]) -> Result<(), String> {
         ["match", host] => {
             let r: ipc::RouteMatchResult = parse(call_json(&mut open_client()?, "routing.match", json!({ "host": host }))?)?;
             match r.rule {
+                Some(rule) if r.group.is_some() => {
+                    println!("{} ({rule}, group {})", r.outbound, r.group.unwrap_or_default());
+                }
                 Some(rule) => println!("{} ({rule})", r.outbound),
                 None => println!("{}", r.outbound),
             }
