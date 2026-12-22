@@ -34,6 +34,7 @@ use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
 use crate::auto_select::{self, Book, Candidate, Decider, Decision, Scheduler};
 use crate::clash;
+use crate::bypass;
 use crate::quality::Quality;
 use crate::killswitch::Allow;
 use crate::log;
@@ -1157,7 +1158,8 @@ fn refresh(sh: &Shared, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, Strin
     Ok(out)
 }
 
-/// TCP connect time to each profile's server:port, at most `PING_THREADS` at a time.
+/// TCP connect time to each profile's server:port, at most `PING_THREADS` at a time. While our
+/// TUN is up the connections are sent around it, straight from the physical adapter.
 fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
     if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
         return Err("invalid ids".into());
@@ -1171,6 +1173,16 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
             })
             .collect()
     };
+    let bypass = bypass::tunnel_up();
+    // The kill switch does not permit this process; open TCP for it only while the test runs.
+    let _permit = if bypass && sh.ks_active.load(Ordering::SeqCst) {
+        Some(crate::killswitch::KillSwitch::permit_probes().map_err(|e| {
+            log_warn!("ping: could not open the kill switch for the test: {e}");
+            "cannot test servers while the kill switch is on".to_string()
+        })?)
+    } else {
+        None
+    };
     let next = AtomicUsize::new(0);
     let results = Mutex::new(vec![None; targets.len()]);
     std::thread::scope(|sc| {
@@ -1181,7 +1193,7 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
                     let Some((id, t)) = targets.get(i) else { return };
                     let (ms, error) = match t {
                         None => (None, Some("unknown profile".to_string())),
-                        Some((host, port)) => match tcp_ms(host, *port) {
+                        Some((host, port)) => match tcp_ms(host, *port, bypass) {
                             Ok(ms) => (Some(ms), None),
                             Err(e) => (None, Some(e)),
                         },
@@ -1324,11 +1336,19 @@ fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<Sock
     }
 }
 
-fn tcp_ms(host: &str, port: u16) -> Result<u32, String> {
+fn tcp_ms(host: &str, port: u16, bypass: bool) -> Result<u32, String> {
     let addr = resolve_with_timeout(host, port, PING_TIMEOUT)?;
-    let t = Instant::now();
-    match TcpStream::connect_timeout(&addr, PING_TIMEOUT) {
-        Ok(_) => Ok(t.elapsed().as_millis() as u32),
+    // A loopback server is not reachable through the physical adapter, and needs no bypass.
+    let connected = if bypass && !addr.ip().is_loopback() {
+        // Never fall back to an ordinary socket: its time would be the TUN's, not the server's.
+        let adapter = bypass::physical_interface(addr.is_ipv6()).ok_or("no network adapter for this address")?;
+        bypass::connect_ms(addr, adapter.index, PING_TIMEOUT)
+    } else {
+        let t = Instant::now();
+        TcpStream::connect_timeout(&addr, PING_TIMEOUT).map(|_| t.elapsed().as_millis() as u32)
+    };
+    match connected {
+        Ok(ms) => Ok(ms),
         Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => Err("timed out".into()),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Err("connection refused".into()),
         Err(_) => Err("connect failed".into()),
@@ -1844,13 +1864,17 @@ fn pick_best_sidecar(candidates: Vec<(String, xsecure_core::Profile)>) -> Option
     let next = AtomicUsize::new(0);
     let results = Mutex::new(vec![None::<u32>; candidates.len()]);
     let threads = 16.min(candidates.len());
+    let bypass = bypass::tunnel_up();
+    // Without a permit the probes just fail under a kill switch, and the first candidate is used.
+    let _permit = (bypass && crate::killswitch::KillSwitch::is_enabled())
+        .then(|| crate::killswitch::KillSwitch::permit_probes().ok());
     std::thread::scope(|sc| {
         for _ in 0..threads {
             sc.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some((_, p)) = candidates.get(i) else { return };
-                    if let Ok(ms) = tcp_ms(&p.server, p.port) {
+                    if let Ok(ms) = tcp_ms(&p.server, p.port, bypass) {
                         lock_or_recover(&results)[i] = Some(ms);
                     }
                 }

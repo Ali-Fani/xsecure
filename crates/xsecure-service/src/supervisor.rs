@@ -192,7 +192,9 @@ impl TempEngine {
         let clash_port = free_port()?;
         let secret = random_hex::<16>()?;
         let log_path = tmp_dir.join("sing-box.log").to_string_lossy().into_owned();
-        let cfg = config(clash_port, &secret, &log_path)?;
+        let mut cfg = config(clash_port, &secret, &log_path)?;
+        // Otherwise the running TUN captures this instance and tests go through the current server.
+        crate::bypass::pin_engine_config(&mut cfg)?;
         std::fs::write(tmp_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
 

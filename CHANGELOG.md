@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- In TUN mode, **Ping** showed about 0-3 ms for every server while connected. Ping, URL test, quality checks and Auto's choice among helper-based servers now go straight out of your network adapter, around the tunnel ([#15](https://github.com/Ali-Fani/xsecure/issues/15)).
+
 ## [0.2.0-alpha.5] - 2026-12-23
 
 Component versions: `service 0.2.4`, `ui 0.2.3`, `extension 0.2.0`.

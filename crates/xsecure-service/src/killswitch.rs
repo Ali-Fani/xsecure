@@ -146,9 +146,14 @@ struct Engine(HANDLE);
 
 impl Engine {
     fn open() -> io::Result<Self> {
+        Self::open_with(0) // non-dynamic: objects outlive this handle
+    }
+
+    fn open_with(flags: u32) -> io::Result<Self> {
         let mut h: HANDLE = null_mut();
         let mut name = wide("xsecure");
-        let mut session = FWPM_SESSION0::default(); // non-dynamic: objects outlive this handle
+        let mut session = FWPM_SESSION0::default();
+        session.flags = flags;
         session.displayData.name = name.as_mut_ptr();
         session.txnWaitTimeoutInMSec = 10_000;
         // SAFETY: valid session pointer; h receives the handle.
@@ -373,9 +378,55 @@ fn add_base(e: &Engine) -> io::Result<()> {
     check("FwpmSubLayerAdd0", unsafe { FwpmSubLayerAdd0(e.0, &s, null_mut()) })
 }
 
+/// Lets this process open TCP connections past the kill switch until dropped. The filters live in
+/// a dynamic session, so Windows also removes them if the process dies.
+pub struct ProbePermit {
+    _session: Engine,
+}
+
 pub struct KillSwitch;
 
 impl KillSwitch {
+    /// A separate, higher sublayer with a hard permit: it beats our block-all without touching the
+    /// persistent filters, so enabling or disabling the kill switch meanwhile is unaffected.
+    pub fn permit_probes() -> io::Result<ProbePermit> {
+        const DYNAMIC: u32 = 1; // FWPM_SESSION_FLAG_DYNAMIC
+        let e = Engine::open_with(DYNAMIC)?;
+        let exe = std::env::current_exe()?;
+        // SAFETY: a random key, so concurrent tests never collide.
+        let mut key = GUID::from_u128(0);
+        check("UuidCreate", unsafe { windows_sys::Win32::System::Rpc::UuidCreate(&mut key) } as u32)?;
+        let mut name = wide("xsecure server test");
+        let mut layer = FWPM_SUBLAYER0::default();
+        layer.subLayerKey = key;
+        layer.displayData.name = name.as_mut_ptr();
+        layer.weight = SUBLAYER_WEIGHT + 1;
+        // SAFETY: layer and name live across the call.
+        check("FwpmSubLayerAdd0", unsafe { FwpmSubLayerAdd0(e.0, &layer, null_mut()) })?;
+        for at in [Layer::ConnectV4, Layer::ConnectV6] {
+            const TCP: u8 = 6;
+            let mut st = Storage::default();
+            let mut conds = [Cond::App(exe.clone()), Cond::Proto(TCP)]
+                .iter()
+                .map(|c| ffi_cond(&mut st, c))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut f = FWPM_FILTER0::default();
+            f.displayData.name = name.as_mut_ptr();
+            f.flags = FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+            f.layerKey = at.key();
+            f.subLayerKey = key;
+            f.weight.r#type = FWP_UINT8;
+            f.weight.Anonymous.uint8 = PERMIT_WEIGHT;
+            f.numFilterConditions = conds.len() as u32;
+            f.filterCondition = conds.as_mut_ptr();
+            f.action.r#type = FWP_ACTION_PERMIT;
+            let mut id = 0u64;
+            // SAFETY: name, conditions and storage outlive the call.
+            check("FwpmFilterAdd0", unsafe { FwpmFilterAdd0(e.0, &f, null_mut(), &mut id) })?;
+        }
+        Ok(ProbePermit { _session: e })
+    }
+
     /// Atomically replaces any existing kill switch with one matching `allow`.
     pub fn enable(allow: &Allow) -> io::Result<()> {
         let e = Engine::open()?;

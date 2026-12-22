@@ -94,6 +94,11 @@ fn killswitch_blocks_and_restores() {
     assert!(!reach("1.1.1.1:443"), "blocked");
     assert!(reach(&lo), "loopback allowed");
 
+    let permit = KillSwitch::permit_probes().unwrap();
+    assert!(reach("1.1.1.1:443"), "server tests are permitted while the permit is held");
+    drop(permit);
+    assert!(!reach("1.1.1.1:443"), "blocked again once the permit is dropped");
+
     let app = Allow { app_paths: vec![std::env::current_exe().unwrap()], ..Allow::default() };
     KillSwitch::enable(&app).unwrap();
     dump("with app permit");
