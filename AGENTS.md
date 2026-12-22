@@ -20,7 +20,7 @@ Read this file and the scoped guide for your area ([crates/AGENTS.md](crates/AGE
 | `extensions/browser/` | Zero-dep MV3 browser extension for Chrome, Edge, and Firefox (`dist/chrome`, `dist/firefox`) | `MIT` |
 | `ui/windows/Xsecure.App/` | Self-contained unpackaged WinUI 3 desktop app (C#, .NET 8, `win-x64`) | `MIT` |
 | `helpers/xsecure-awg/` | Standalone Go AmneziaWG -> loopback SOCKS5 sidecar helper (`amneziawg-go` + gVisor) | `GPL-3.0-or-later` |
-| `engines/` | `versions.toml` engine pins (`sing-box` `1.14.4`, `xray` `26.11.9`, `tor` `16.0.1` + `lyrebird`, `psiphon`/`xsecure-awg`/`openconnect` notes) + `engines/bin/` | Separate processes |
+| `engines/` | `versions.toml` engine pins (`sing-box` `1.14.10`, `xray` `26.11.9`, `tor` `16.0.1` + `lyrebird`, `psiphon`/`xsecure-awg`/`openconnect` notes) + `engines/bin/` | Separate processes |
 | `scripts/` | `fetch-engines.ps1`, `test-fetch-engines.ps1`, `register-native-host.ps1`, `dev-service.ps1`, `elevated-checks.ps1` | `GPL-2.0-or-later` |
 | `docs/` | `architecture.md`, `features.md`, `known-issues.md`, `ipc-schema.json`, `adr/0001..0010` | — |
 

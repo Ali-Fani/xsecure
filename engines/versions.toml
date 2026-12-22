@@ -2,12 +2,12 @@
 # IMPORTANT: keep comments on their own '#' lines (no inline comments after [table] or key = "value").
 
 [sing-box]
-version = "1.14.4"
-asset = "sing-box-1.14.4-windows-amd64.zip"
-sha256 = "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df"
-url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip"
+version = "1.14.10"
+asset = "sing-box-1.14.10-windows-amd64.zip"
+sha256 = "d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77"
+url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-amd64.zip"
 # SHA-256 of the extracted sing-box.exe itself (the sha256 above is of the zip).
-exe_sha256 = "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9"
+exe_sha256 = "60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663"
 
 [xray]
 version = "26.11.9"

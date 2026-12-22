@@ -48,9 +48,9 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 ## Key Invariants & Gotchas
 
 - **Locking during `connect`:** `ipc_server::connect` clones state, sets `connect_gen` + `cancel`, **drops `sh.inner`**, then acquires `sh.connect_op` and calls `Supervisor::start_with`. Never hold `sh.inner` across engine startup, or `status`, `disconnect`, and other RPCs freeze.
-- **`sing-box 1.14.4` specifics:**
+- **`sing-box 1.14.10` specifics:**
   - `WireGuard` uses the top-level `"endpoints"` array (not `"outbounds"`).
-  - `Protocol::Naive` parses/exports in `xsecure-core` but returns `BuildError::Unsupported("naive outbound requires libcronet.dll (not bundled with sing-box 1.14.4)")`.
+  - `Protocol::Naive` parses/exports in `xsecure-core` but returns `BuildError::Unsupported("naive outbound requires libcronet.dll, which xsecure does not bundle")`.
   - `Quic` transport, `AnyTls`, and `ShadowTls` without TLS return `BuildError::Unsupported`.
   - PowerShell `Set-Content -Encoding UTF8` writes a BOM that `sing-box check` rejects; always write UTF-8 without BOM when invoking `sing-box`.
   - Use `free_port()` for ephemeral ports and avoid collisions when binding fixed `proxy_port` + `clash_port`.

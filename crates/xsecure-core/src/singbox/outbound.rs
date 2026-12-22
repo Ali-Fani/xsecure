@@ -213,7 +213,7 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
         }
         Protocol::Naive { .. } => {
             return Err(BuildError::Unsupported(
-                "naive outbound requires libcronet.dll (not bundled with sing-box 1.14.4)",
+                "naive outbound requires libcronet.dll, which xsecure does not bundle",
             ));
         }
         Protocol::Socks { username, password } => {

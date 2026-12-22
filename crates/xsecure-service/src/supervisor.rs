@@ -1321,7 +1321,7 @@ mod tests {
     #[test]
     fn pins_parse() {
         let p = EnginePins::embedded();
-        assert_eq!(p.get("sing-box", "version"), Some("1.14.4"));
+        assert_eq!(p.get("sing-box", "version"), Some("1.14.10"));
         assert_eq!(p.get("sing-box", "exe_sha256").map(str::len), Some(64));
     }
 

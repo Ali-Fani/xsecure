@@ -16,7 +16,7 @@ These binaries are invoked only as separate OS processes over loopback/TUN inter
 
 | Component | Version / Tag | License | Upstream Repository & Corresponding Source |
 |---|---|---|---|
-| **sing-box** (`sing-box.exe`) | `1.14.4` (`v1.14.4`) | GPL-3.0-or-later | <https://github.com/SagerNet/sing-box/tree/v1.14.4> |
+| **sing-box** (`sing-box.exe`) | `1.14.10` (`v1.14.10`) | GPL-3.0-or-later | <https://github.com/SagerNet/sing-box/tree/v1.14.10> |
 | **Xray-core** (`xray.exe`) | `26.11.9` (`v26.11.9`) | MPL-2.0 | <https://github.com/XTLS/Xray-core/tree/v26.11.9> |
 | **Tor Expert Bundle** (`tor.exe`, `lyrebird.exe`) | `16.0.1` (`tor-0.4.9.16`) | BSD-3-Clause | <https://gitlab.torproject.org/tpo/core/tor> / <https://dist.torproject.org/torbrowser/16.0.1/> |
 | **psiphon-tunnel-core** (`psiphon-tunnel-core.exe`, when bundled) | `2.0.43` (`v2.0.43`, commit `66e249dde58a8f90fed17d3773d987942f100425`) | GPL-3.0-or-later | <https://github.com/Psiphon-Labs/psiphon-tunnel-core/tree/66e249dde58a8f90fed17d3773d987942f100425> |
