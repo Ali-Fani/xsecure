@@ -384,15 +384,24 @@ pub struct ProbePermit {
     _session: Engine,
 }
 
+// SAFETY: a WFP engine handle may be used and closed from any thread.
+unsafe impl Send for ProbePermit {}
+unsafe impl Sync for ProbePermit {}
+
 pub struct KillSwitch;
 
 impl KillSwitch {
     /// A separate, higher sublayer with a hard permit: it beats our block-all without touching the
     /// persistent filters, so enabling or disabling the kill switch meanwhile is unaffected.
     pub fn permit_probes() -> io::Result<ProbePermit> {
+        const TCP: u8 = 6;
+        Self::permit_temporarily(&std::env::current_exe()?, Some(TCP))
+    }
+
+    /// The same for a helper that a server test starts, such as a temporary Xray.
+    pub fn permit_temporarily(exe: &std::path::Path, protocol: Option<u8>) -> io::Result<ProbePermit> {
         const DYNAMIC: u32 = 1; // FWPM_SESSION_FLAG_DYNAMIC
         let e = Engine::open_with(DYNAMIC)?;
-        let exe = std::env::current_exe()?;
         // SAFETY: a random key, so concurrent tests never collide.
         let mut key = GUID::from_u128(0);
         check("UuidCreate", unsafe { windows_sys::Win32::System::Rpc::UuidCreate(&mut key) } as u32)?;
@@ -404,9 +413,10 @@ impl KillSwitch {
         // SAFETY: layer and name live across the call.
         check("FwpmSubLayerAdd0", unsafe { FwpmSubLayerAdd0(e.0, &layer, null_mut()) })?;
         for at in [Layer::ConnectV4, Layer::ConnectV6] {
-            const TCP: u8 = 6;
             let mut st = Storage::default();
-            let mut conds = [Cond::App(exe.clone()), Cond::Proto(TCP)]
+            let mut conds = std::iter::once(Cond::App(exe.to_path_buf()))
+                .chain(protocol.map(Cond::Proto))
+                .collect::<Vec<_>>()
                 .iter()
                 .map(|c| ffi_cond(&mut st, c))
                 .collect::<io::Result<Vec<_>>>()?;

@@ -29,11 +29,11 @@ pub use profile::{
 pub use protocol::{EngineKind, ProtocolKind, SidecarKind};
 pub use sidecar::{
     SidecarConfigError, SidecarFiles, build_awg_config, build_openconnect_config, build_psiphon_config,
-    build_tor_config, build_xray_config, openconnect_stdin_secret,
+    build_tor_config, build_xray_config, build_xray_hub_config, openconnect_stdin_secret,
 };
 pub use singbox::{
     BuildError, BuildOptions, ConnectMode, ProbeInbound, RuleSetUrls, SidecarEndpoint, TUN_NAME, TunStack, build_config,
-    build_group_config, build_probe_config, build_urltest_config, build_user_rule_sets, validate_dns_url,
+    build_group_config, build_probe_config, build_selector_config_with, build_urltest_config, build_urltest_config_with, build_user_rule_sets, validate_dns_url,
     validate_rule_set_template, validate_split, validate_tun_stack,
 };
 pub use split_tunnel::{AppMatch, AppRoute, DomainMatch, NamedGroup, RouteMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel, match_host};

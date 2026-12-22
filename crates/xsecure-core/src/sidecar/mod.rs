@@ -16,7 +16,7 @@ pub use awg::build_awg_config;
 pub use openconnect::{build_openconnect_config, openconnect_stdin_secret};
 pub use psiphon::build_psiphon_config;
 pub use tor::build_tor_config;
-pub use xray::build_xray_config;
+pub use xray::{build_xray_config, build_xray_hub_config};
 
 /// Relative `(filename, contents)` pairs produced by a sidecar config builder.
 #[derive(Debug, Clone, PartialEq, Eq)]

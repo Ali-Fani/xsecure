@@ -103,6 +103,48 @@ pub fn pin_engine_config(config: &mut serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The same for a temporary Xray: every outbound leaves through the physical adapter.
+pub fn pin_xray_files(files: &mut xsecure_core::sidecar::SidecarFiles) -> Result<(), String> {
+    if !tunnel_up() {
+        return Ok(());
+    }
+    let adapter = physical_interface(false)
+        .or_else(|| physical_interface(true))
+        .ok_or("no network adapter found to test outside the tunnel")?;
+    for (name, bytes) in &mut files.files {
+        if name == "xray.json" {
+            let mut config: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            bind_xray_outbounds(&mut config, &adapter.name);
+            *bytes = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_xray_outbounds(config: &mut serde_json::Value, interface: &str) {
+    let Some(outbounds) = config["outbounds"].as_array_mut() else { return };
+    // A server on this machine is not reachable through the adapter; neither is the fragment
+    // outbound that dials for it.
+    let local: Vec<String> = outbounds
+        .iter()
+        .filter(|o| dials_loopback(o))
+        .filter_map(|o| o["streamSettings"]["sockopt"]["dialerProxy"].as_str().map(str::to_string))
+        .collect();
+    for outbound in outbounds {
+        if !dials_loopback(outbound) && !outbound["tag"].as_str().is_some_and(|t| local.iter().any(|l| l == t)) {
+            outbound["streamSettings"]["sockopt"]["interface"] = serde_json::json!(interface);
+        }
+    }
+}
+
+fn dials_loopback(outbound: &serde_json::Value) -> bool {
+    let settings = &outbound["settings"];
+    [&settings["address"], &settings["vnext"][0]["address"], &settings["servers"][0]["address"]]
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|a| a == "localhost" || a.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
 struct Socket(SOCKET);
 
 impl Drop for Socket {
@@ -203,6 +245,32 @@ pub fn connect_ms(addr: SocketAddr, if_index: u32, timeout: Duration) -> io::Res
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn every_xray_outbound_is_bound_and_keeps_its_settings() {
+        let mut config = serde_json::json!({"outbounds": [
+            {"protocol": "vless", "streamSettings": {"sockopt": {"dialerProxy": "frag"}}},
+            {"protocol": "freedom"},
+        ]});
+        bind_xray_outbounds(&mut config, "Ethernet");
+        let sockopt = |i: usize| &config["outbounds"][i]["streamSettings"]["sockopt"];
+        assert_eq!(*sockopt(0), serde_json::json!({"dialerProxy": "frag", "interface": "Ethernet"}));
+        assert_eq!(*sockopt(1), serde_json::json!({"interface": "Ethernet"}));
+    }
+
+    #[test]
+    fn a_server_on_this_machine_is_left_unbound() {
+        let mut config = serde_json::json!({"outbounds": [
+            {"tag": "a", "settings": {"vnext": [{"address": "127.0.0.1"}]},
+             "streamSettings": {"sockopt": {"dialerProxy": "a-frag"}}},
+            {"tag": "a-frag", "protocol": "freedom"},
+            {"tag": "b", "settings": {"address": "example.com"}},
+        ]});
+        bind_xray_outbounds(&mut config, "Ethernet");
+        assert!(config["outbounds"][0]["streamSettings"]["sockopt"]["interface"].is_null());
+        assert!(config["outbounds"][1]["streamSettings"].is_null());
+        assert_eq!(config["outbounds"][2]["streamSettings"]["sockopt"]["interface"], "Ethernet");
+    }
 
     #[test]
     fn pinned_connect_reports_success_and_refusal() {

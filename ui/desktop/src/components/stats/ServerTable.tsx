@@ -5,11 +5,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Bytes, SplitBar } from "@/components/stats/parts";
 import { useI18n } from "@/i18n";
 import { formatDuration } from "@/lib/format";
+import { useFlip } from "@/lib/motion";
 import type { ProfileUsage } from "@/lib/ipc-types";
 
 /** `tunnelOnly`: newer services count tunnel bytes per server, so the bar can be green. */
 export function ServerTable({ servers, tunnelOnly }: { servers: ProfileUsage[]; tunnelOnly: boolean }) {
   const { t } = useI18n();
+  const table = useFlip<HTMLTableElement>();
   const total = (p: ProfileUsage) => p.up_bytes + p.down_bytes;
   const sorted = [...servers].sort((a, b) => total(b) - total(a));
   const top = Math.max(0, ...sorted.map(total));
@@ -29,7 +31,7 @@ export function ServerTable({ servers, tunnelOnly }: { servers: ProfileUsage[]; 
         {sorted.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">{t("stats_empty_servers")}</p>
         ) : (
-          <table className="w-full text-sm">
+          <table ref={table} className="relative w-full text-sm">
             <thead>
               <tr className="border-b text-xs text-muted-foreground">
                 <th className="pb-2 text-start font-medium">{t("stats_col_server")}</th>
@@ -41,7 +43,7 @@ export function ServerTable({ servers, tunnelOnly }: { servers: ProfileUsage[]; 
             </thead>
             <tbody className="divide-y">
               {sorted.map((p) => (
-                <tr key={p.profile_id}>
+                <tr key={p.profile_id} data-flip-key={p.profile_id}>
                   <td className="w-full max-w-0 py-2.5">
                     <p className="truncate font-medium" title={p.name}>
                       {p.name}

@@ -35,7 +35,7 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 - `src/net/`: SOCKS5h/HTTP CONNECT + SChannel + HTTP/1.1 (reqwest and rustls are excluded by ADR 0008). Probe names are never resolved locally.
 - `src/probes/`, `src/offline_db.rs`: probe traits and live probes; optional `.mmdb` and CIDR datasets (DB-IP Lite needs CC-BY attribution in any UI).
 - `src/probes/games.rs`: `GAME_TARGETS` (AWS UDP beacons, publisher web/account endpoints, Minecraft status). Only targets that send a reply; ICMP-only hosts (Valve relays, Epic ping) cannot be probed through SOCKS.
-- Used by the service: `xsecure-service/src/quality.rs` runs checks in the background (`quality.start` / `quality.status` / `quality.cancel`) through temporary authenticated loopback inbounds from `build_probe_config`; datasets live in `<state>/ipdb`.
+- Used by the service: `xsecure-service/src/quality.rs` runs checks in the background (`quality.start` / `quality.status` / `quality.cancel`) through temporary authenticated loopback inbounds from `build_probe_config`, or through a temporary Xray sidecar for Xray profiles; datasets live in `<state>/ipdb`.
 - Opt-in re-export: `xsecure-core` feature `ip-quality`. Live check: `tests/live.rs` (ignored by default).
 - Wiring caveat: probes follow the engine's routing rules, so the service must give them an inbound that always uses the server under test.
 
@@ -48,6 +48,7 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 
 ## Key Invariants & Gotchas
 
+- **Xray in groups:** Auto and `profiles.urltest` run one shared `xray.exe` (`RunningSidecar::start_xray_hub`, one SOCKS port per profile) behind `socks` members of the sing-box group. Profiles Xray refuses (`run -test`) are left out, so the engine's `selector_ids()` can be fewer than requested. Only the shared process is restarted on exit; a single-profile sidecar still fails the connection.
 - **Locking during `connect`:** `ipc_server::connect` clones state, sets `connect_gen` + `cancel`, **drops `sh.inner`**, then acquires `sh.connect_op` and calls `Supervisor::start_with`. Never hold `sh.inner` across engine startup, or `status`, `disconnect`, and other RPCs freeze.
 - **`sing-box 1.14.10` specifics:**
   - `WireGuard` uses the top-level `"endpoints"` array (not `"outbounds"`).

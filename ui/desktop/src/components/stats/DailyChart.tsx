@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Bytes, Segmented, SERIES_FILL, Swatch, type Segment, type SeriesKey } from "@/components/stats/parts";
 import { useI18n } from "@/i18n";
 import { formatBytes } from "@/lib/format";
+import { Grow } from "@/lib/motion";
 import type { DailyUsage } from "@/lib/ipc-types";
 import {
   calendarDays,
@@ -212,21 +213,28 @@ export function DailyChart({ daily, hasPaths }: { daily: DailyUsage[]; hasPaths:
                     active === i && "bg-muted/60"
                   )}
                 >
-                  <span
+                  <Grow
+                    as="span"
+                    dimension="height"
+                    from="0%"
+                    value={`${(totals[i] / max) * 100}%`}
                     className="flex w-[70%] max-w-6 flex-col-reverse gap-0.5 overflow-hidden rounded-t-[4px]"
-                    style={{ height: `${(totals[i] / max) * 100}%`, minHeight: totals[i] > 0 ? 3 : 0 }}
+                    style={{ minHeight: totals[i] > 0 ? 3 : 0 }}
                   >
                     {daySegments(day, metric)
                       .filter((s) => s.value > 0)
                       .map((s) => (
-                        <span
+                        <Grow
+                          as="span"
+                          dimension="flexGrow"
+                          value={s.value}
                           key={s.series}
                           data-series={s.series}
                           className={cn("min-h-px w-full", SERIES_FILL[s.series])}
-                          style={{ flexGrow: s.value, flexBasis: 0 }}
+                          style={{ flexBasis: 0 }}
                         />
                       ))}
-                  </span>
+                  </Grow>
                 </button>
               ))}
             </div>

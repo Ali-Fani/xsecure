@@ -11,7 +11,7 @@ use crate::protocol::{EngineKind, SidecarKind};
 fn stream_settings(
     transport: &Transport,
     security: &Security,
-    fragment: Option<&TlsFragment>,
+    fragment_tag: Option<&str>,
 ) -> Result<Value, SidecarConfigError> {
     let mut ss = Map::new();
     match transport {
@@ -105,8 +105,8 @@ fn stream_settings(
         }
     }
 
-    if fragment.is_some() {
-        ss.insert("sockopt".into(), json!({"dialerProxy": "frag"}));
+    if let Some(tag) = fragment_tag {
+        ss.insert("sockopt".into(), json!({"dialerProxy": tag}));
     }
 
     Ok(Value::Object(ss))
@@ -119,15 +119,76 @@ pub fn build_xray_config(
     username: &str,
     password: &str,
 ) -> Result<SidecarFiles, SidecarConfigError> {
+    require_non_empty(username, "socks username")?;
+    require_non_empty(password, "socks password")?;
+    let inbound = socks_inbound("socks-in", socks_port, username, password)?;
+    let mut outbounds = server_outbounds(profile, "proxy", "frag")?;
+    outbounds.push(json!({"tag": "direct", "protocol": "freedom"}));
+    Ok(xray_files(vec![inbound], outbounds, None))
+}
+
+/// One Xray process serving several profiles: the SOCKS inbound on each port reaches only that
+/// profile's server. Used for the Xray members of a sing-box group.
+pub fn build_xray_hub_config(
+    members: &[(&Profile, u16)],
+    username: &str,
+    password: &str,
+) -> Result<SidecarFiles, SidecarConfigError> {
+    require_non_empty(username, "socks username")?;
+    require_non_empty(password, "socks password")?;
+    if members.is_empty() {
+        return Err(SidecarConfigError::Empty("profiles"));
+    }
+    let mut inbounds = Vec::with_capacity(members.len());
+    // The first outbound is Xray's default: anything no rule matches is dropped, never sent direct.
+    let mut outbounds = vec![json!({"tag": "block", "protocol": "blackhole"})];
+    let mut rules = Vec::with_capacity(members.len());
+    for (i, (profile, port)) in members.iter().enumerate() {
+        let (inbound, outbound) = (format!("in-{i}"), format!("out-{i}"));
+        inbounds.push(socks_inbound(&inbound, *port, username, password)?);
+        outbounds.extend(server_outbounds(profile, &outbound, &format!("frag-{i}"))?);
+        rules.push(json!({"type": "field", "inboundTag": [inbound], "outboundTag": outbound}));
+    }
+    Ok(xray_files(inbounds, outbounds, Some(json!({"rules": rules}))))
+}
+
+fn socks_inbound(tag: &str, port: u16, username: &str, password: &str) -> Result<Value, SidecarConfigError> {
+    if port == 0 {
+        return Err(SidecarConfigError::InvalidValue("socks_port"));
+    }
+    Ok(json!({
+        "tag": tag,
+        "listen": "127.0.0.1",
+        "port": port,
+        "protocol": "socks",
+        "settings": {
+            "auth": "password",
+            "accounts": [{"user": username, "pass": password}],
+            "udp": true,
+        }
+    }))
+}
+
+fn xray_files(inbounds: Vec<Value>, outbounds: Vec<Value>, routing: Option<Value>) -> SidecarFiles {
+    let mut cfg = json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+    });
+    if let Some(routing) = routing {
+        cfg["routing"] = routing;
+    }
+    let bytes = serde_json::to_vec_pretty(&cfg).expect("valid xray json");
+    SidecarFiles { files: vec![("xray.json".to_string(), bytes)] }
+}
+
+/// The outbound of one profile under `tag`, plus its TLS-fragment dialer under `frag_tag` if any.
+fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<Value>, SidecarConfigError> {
     if profile.engine() != EngineKind::Sidecar(SidecarKind::Xray) {
         return Err(SidecarConfigError::WrongEngine);
     }
-    if socks_port == 0 {
-        return Err(SidecarConfigError::InvalidValue("socks_port"));
-    }
     require_non_empty(&profile.server, "profile server")?;
-    require_non_empty(username, "socks username")?;
-    require_non_empty(password, "socks password")?;
+    let dialer = |fragment: &Option<TlsFragment>| fragment.as_ref().map(|_| frag_tag.to_string());
 
     let (outbound, frag_opt) = match &profile.protocol {
         Protocol::Vless { uuid, flow, encryption, security, transport, fragment, .. } => {
@@ -137,7 +198,7 @@ pub fn build_xray_config(
                 user["flow"] = json!(fl);
             }
             let out = json!({
-                "tag": "proxy",
+                "tag": tag,
                 "protocol": "vless",
                 "settings": {
                     "vnext": [{
@@ -146,14 +207,14 @@ pub fn build_xray_config(
                         "users": [user],
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, fragment.as_ref())?,
+                "streamSettings": stream_settings(transport, security, dialer(fragment).as_deref())?,
             });
             (out, fragment.as_ref())
         }
         Protocol::Vmess { uuid, alter_id, cipher, security, transport, fragment, .. } => {
             let scy = if cipher.is_empty() { "auto" } else { cipher.as_str() };
             let out = json!({
-                "tag": "proxy",
+                "tag": tag,
                 "protocol": "vmess",
                 "settings": {
                     "vnext": [{
@@ -166,13 +227,13 @@ pub fn build_xray_config(
                         }]
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, fragment.as_ref())?,
+                "streamSettings": stream_settings(transport, security, dialer(fragment).as_deref())?,
             });
             (out, fragment.as_ref())
         }
         Protocol::Trojan { password: pw, security, transport, fragment, .. } => {
             let out = json!({
-                "tag": "proxy",
+                "tag": tag,
                 "protocol": "trojan",
                 "settings": {
                     "servers": [{
@@ -181,7 +242,7 @@ pub fn build_xray_config(
                         "password": pw,
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, fragment.as_ref())?,
+                "streamSettings": stream_settings(transport, security, dialer(fragment).as_deref())?,
             });
             (out, fragment.as_ref())
         }
@@ -194,7 +255,7 @@ pub fn build_xray_config(
         require_non_empty(&frag.length, "fragment length")?;
         require_non_empty(&frag.interval, "fragment interval")?;
         outbounds.push(json!({
-            "tag": "frag",
+            "tag": frag_tag,
             "protocol": "freedom",
             "settings": {
                 "fragment": {
@@ -205,24 +266,5 @@ pub fn build_xray_config(
             }
         }));
     }
-    outbounds.push(json!({"tag": "direct", "protocol": "freedom"}));
-
-    let cfg = json!({
-        "log": {"loglevel": "warning"},
-        "inbounds": [{
-            "tag": "socks-in",
-            "listen": "127.0.0.1",
-            "port": socks_port,
-            "protocol": "socks",
-            "settings": {
-                "auth": "password",
-                "accounts": [{"user": username, "pass": password}],
-                "udp": true,
-            }
-        }],
-        "outbounds": outbounds,
-    });
-
-    let bytes = serde_json::to_vec_pretty(&cfg).expect("valid xray json");
-    Ok(SidecarFiles { files: vec![("xray.json".to_string(), bytes)] })
+    Ok(outbounds)
 }

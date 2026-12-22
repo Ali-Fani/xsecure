@@ -907,6 +907,208 @@ fn quality_check_e2e() {
     t.join().unwrap();
 }
 
+/// A local VLESS/XHTTP Xray server. With `redirect`, every proxied stream goes to that local
+/// port instead of its target; without, it is a normal server.
+struct XrayServer {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl XrayServer {
+    fn start(redirect: Option<u16>) -> Self {
+        let port = free_port();
+        let dir = tmp("xray-server");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("server.json");
+        // Xray blocks private targets for proxied streams unless a rule allows them.
+        let freedom = redirect.map_or_else(
+            || json!({}),
+            |to| json!({"redirect": format!("127.0.0.1:{to}"), "finalRules": [{"action": "allow"}]}),
+        );
+        let server_config = json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "listen": "127.0.0.1", "port": port, "protocol": "vless",
+                "settings": {"clients": [{"id": XRAY_UUID}], "decryption": "none"},
+                "streamSettings": {"network": "xhttp", "xhttpSettings": {"path": "/q"}},
+            }],
+            "outbounds": [{"protocol": "freedom", "settings": freedom}],
+        });
+        std::fs::write(&config, serde_json::to_vec(&server_config).unwrap()).unwrap();
+        let child = std::process::Command::new(engine_dir().join("xray.exe"))
+            .args(["run", "-c"])
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self { child, port }
+    }
+
+    fn link(&self) -> String {
+        format!("vless://{XRAY_UUID}@127.0.0.1:{}?type=xhttp&path=%2Fq#local-xray", self.port)
+    }
+}
+
+impl Drop for XrayServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const XRAY_UUID: &str = "11111111-2222-3333-4444-555555555555";
+
+/// Xray refuses VLESS without encryption to a public name, which must not take the others down.
+const XRAY_REFUSED: &str = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp#refused";
+
+/// Kills the `xray.exe` the service runs for `state`.
+fn kill_client_xray(state: &std::path::Path) {
+    let dir = state.file_name().unwrap().to_string_lossy();
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='xray.exe'\" | Where-Object {{ $_.CommandLine -like '*{dir}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+    );
+    assert!(std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status().unwrap().success());
+}
+
+#[test]
+fn auto_uses_xray_servers_and_restarts_the_shared_xray() {
+    if !e2e_or_skip() {
+        return;
+    }
+    if !engine_dir().join("xray.exe").is_file() {
+        skip_or_fail("xray.exe missing", false);
+        return;
+    }
+    watchdog(150);
+    let server = XrayServer::start(None);
+    let mut rig = AutoRig::new();
+    let import = |c: &mut Conn, link: &str| {
+        c.call("profiles.import", json!({ "text": link })).unwrap()["added"][0].as_str().unwrap().to_string()
+    };
+    add_server(&mut rig.c, free_port());
+    import(&mut rig.c, XRAY_REFUSED);
+    let id = import(&mut rig.c, &server.link());
+
+    let st = rig.connect("__auto__");
+    assert_eq!(st["state"], "running", "{st}");
+    assert_eq!(st["resolved_profile_id"], id.as_str(), "{st}");
+    assert_eq!(st["engine"], "xray", "{st}");
+    assert_eq!(st["quality"]["loss_pct"], 0, "{st}");
+    assert_eq!(engine_now(&rig.state), id);
+
+    kill_client_xray(&rig.state);
+    let delay = |state: &std::path::Path| {
+        let cfg: Value = serde_json::from_slice(&std::fs::read(state.join("run").join("config.json")).unwrap()).unwrap();
+        let api = &cfg["experimental"]["clash_api"];
+        let mut s = std::net::TcpStream::connect(api["external_controller"].as_str().unwrap()).unwrap();
+        let req = format!(
+            "GET /proxies/p-{id}/delay?url={}&timeout=2000 HTTP/1.0\r\nAuthorization: Bearer {}\r\n\r\n",
+            http_204(),
+            api["secret"].as_str().unwrap()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut s, &mut resp).unwrap();
+        resp.contains("\"delay\"")
+    };
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!((0..20).any(|_| delay(&rig.state) || { std::thread::sleep(std::time::Duration::from_millis(500)); false }));
+    assert_eq!(rig.c.call("status", json!({})).unwrap()["state"], "running");
+    rig.finish();
+}
+
+#[test]
+fn urltest_pings_xray_servers() {
+    if !e2e_or_skip() {
+        return;
+    }
+    if !engine_dir().join("xray.exe").is_file() {
+        skip_or_fail("xray.exe missing", false);
+        return;
+    }
+    watchdog(90);
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sink_port = sink.local_addr().unwrap().port();
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in sink.incoming().flatten() {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let xray_server = XrayServer::start(Some(sink_port));
+    let mut rig = AutoRig::new();
+    let added = rig.c.call("profiles.import", json!({ "text": format!("{}\n{XRAY_REFUSED}", xray_server.link()) })).unwrap();
+    let ids = added["added"].as_array().unwrap().clone();
+    let res = rig.c.call("profiles.urltest", json!({ "ids": ids })).unwrap();
+    // The sink is not the real check URL, so the ping fails, but only after going through both Xrays.
+    assert_ne!(res[0]["error"], "unsupported protocol for URL test", "{res}");
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0, "no ping reached the Xray server: {res}");
+    assert_eq!(res[1]["error"], "xray could not start this server", "{res}");
+    rig.finish();
+}
+
+/// A local Xray server that hands every proxied stream to a local listener, which proves the
+/// probes went through the client sidecar without needing the internet.
+#[test]
+fn quality_check_probes_through_the_xray_sidecar() {
+    if !e2e_or_skip() {
+        return;
+    }
+    if !engine_dir().join("xray.exe").is_file() {
+        skip_or_fail("xray.exe missing", false);
+        return;
+    }
+    watchdog(200);
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sink_port = sink.local_addr().unwrap().port();
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in sink.incoming().flatten() {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let xray_server = XrayServer::start(Some(sink_port));
+
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("state");
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+    let link = xray_server.link();
+    let id = c.call("profiles.import", json!({ "text": link })).unwrap()["added"][0].as_str().unwrap().to_string();
+
+    c.call("quality.start", json!({ "ids": [id] })).unwrap();
+    let res = loop {
+        let s = c.call("quality.status", json!({})).unwrap();
+        if s["running"] == false {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    // The sink is not a real website, so no probe succeeds.
+    assert_eq!(res["results"][0]["error"], "server did not respond", "{res}");
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0, "no probe reached the Xray server");
+    let leftovers: Vec<_> = std::fs::read_dir(state.join("run"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with("quality-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover quality dirs: {leftovers:?}");
+
+    handle.stop();
+    t.join().unwrap();
+}
+
 #[test]
 fn live_apply_domain_edits_and_route_match() {
     if !e2e_or_skip() {
@@ -1113,6 +1315,18 @@ fn sidecar_profiles_metadata_and_missing_binary() {
         .unwrap()
         .to_string();
     assert!(ps_link.starts_with("psiphon://"), "{ps_link}");
+
+    // A quality check tries to run Xray servers instead of rejecting them as unsupported.
+    c.call("quality.start", json!({ "ids": [xhttp["id"]] })).unwrap();
+    let res = loop {
+        let s = c.call("quality.status", json!({})).unwrap();
+        if s["running"] == false {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let error = res["results"][0]["error"].as_str().unwrap();
+    assert!(error.contains("xray.exe"), "{res}");
 
     // Connect against missing/unpinned sidecar binary fails fast and cleanly without hanging.
     let err = c

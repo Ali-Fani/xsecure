@@ -2,11 +2,11 @@
 
 //! SOCKS5 sidecar process supervision (Xray-core, Tor + lyrebird, Psiphon); see ADR 0002.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use xsecure_core::{
     Profile, Protocol, SidecarEndpoint, SidecarFiles, SidecarKind, build_awg_config, build_openconnect_config,
-    build_psiphon_config, build_tor_config, build_xray_config, openconnect_stdin_secret,
+    build_psiphon_config, build_tor_config, build_xray_config, build_xray_hub_config, openconnect_stdin_secret,
 };
 
 use crate::supervisor::{EnginePins, Job, free_port, hex, spawn_in_job_with_stdin, strip_ansi};
@@ -323,9 +323,60 @@ impl Sidecar for OpenConnectSidecar {
 pub struct RunningSidecar {
     child: Mutex<Child>,
     _locks: Vec<File>,
+    /// Held while a server test's Xray runs with the kill switch on.
+    _permit: Option<crate::killswitch::ProbePermit>,
     endpoint: SidecarEndpoint,
     binary_paths: Vec<PathBuf>,
     lines: Arc<Mutex<VecDeque<String>>>,
+    command: (PathBuf, Vec<OsString>, PathBuf),
+    /// Per-profile SOCKS endpoints of a shared Xray process; empty for a single-profile sidecar.
+    members: BTreeMap<String, SidecarEndpoint>,
+}
+
+fn launch_process(
+    exe: &Path,
+    args: &[OsString],
+    dir: &Path,
+    job: &Job,
+    label: &str,
+    stdin: Option<&[u8]>,
+    lines: &Arc<Mutex<VecDeque<String>>>,
+) -> Result<Child, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args).current_dir(dir);
+    let mut child = spawn_in_job_with_stdin(&mut cmd, job, label, stdin)?;
+    if let Some(out) = child.stdout.take() {
+        pump_sidecar(out, lines.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        pump_sidecar(err, lines.clone());
+    }
+    Ok(child)
+}
+
+/// Whether Xray accepts `files` (`run -test`), e.g. it refuses VLESS without encryption to a public
+/// address. The config is removed again: it holds credentials.
+fn xray_accepts(exe: &Path, files: &SidecarFiles, dir: &Path, job: &Job) -> bool {
+    let accepted = write_sidecar_files(dir, files).is_ok() && {
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let args = ["run", "-test", "-c", "xray.json"].map(OsString::from);
+        launch_process(exe, &args, dir, job, "xray", None, &lines).ok().is_some_and(|mut child| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status.success(),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                }
+            }
+        })
+    };
+    let _ = std::fs::remove_dir_all(dir);
+    accepted
 }
 
 fn pump_sidecar(src: impl Read + Send + 'static, lines: Arc<Mutex<VecDeque<String>>>) {
@@ -436,25 +487,113 @@ impl RunningSidecar {
             SidecarKind::OpenConnect => Box::new(OpenConnectSidecar),
         };
         let spec = impl_box.build_config(profile, engine_dir, &sidecar_dir)?;
-        write_sidecar_files(&sidecar_dir, &spec.files)?;
+        Self::launch(spec, sidecar_dir, BTreeMap::new(), job, cancel)
+    }
 
-        let mut cmd = Command::new(&spec.exe_path);
-        cmd.args(&spec.args).current_dir(&sidecar_dir);
-        let mut child = spawn_in_job_with_stdin(&mut cmd, job, spec.label, spec.stdin_secret.as_deref())?;
+    /// One Xray process serving every profile in `profiles` on its own port. Profiles whose config
+    /// Xray refuses are left out; see [`RunningSidecar::members`].
+    pub(crate) fn start_xray_hub(
+        profiles: &[(&str, &Profile)],
+        engine_dir: &Path,
+        run_dir: &Path,
+        job: &Job,
+        cancel: &AtomicBool,
+        // A server test rather than a connection: go around our TUN.
+        probe: bool,
+    ) -> Result<Self, String> {
+        let pins = EnginePins::embedded();
+        let want = pins.get("xray", "exe_sha256").ok_or("xray exe_sha256 pin missing")?;
+        let exe_path = engine_dir.join("xray.exe");
+        let lock = open_verified_exe_with(&exe_path, want, "xray.exe")?;
+        let (username, password) = random_socks_creds()?;
+        // Held together so the ports differ, then freed for Xray.
+        let listeners = profiles
+            .iter()
+            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let ports = listeners
+            .iter()
+            .map(|l| l.local_addr().map(|a| a.port()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(listeners);
+
+        let check_dir = run_dir.join("sidecar-check");
+        let config = |members: &[(&Profile, u16)]| build_xray_hub_config(members, &username, &password);
+        let mut members: Vec<(&str, &Profile, u16)> =
+            profiles.iter().zip(ports).map(|(&(id, p), port)| (id, p, port)).collect();
+        let all: Vec<(&Profile, u16)> = members.iter().map(|&(_, p, port)| (p, port)).collect();
+        // One check for the usual case; one per profile only to find the refused ones.
+        if !config(&all).is_ok_and(|files| xray_accepts(&exe_path, &files, &check_dir, job)) {
+            members.retain(|&(id, p, port)| {
+                let ok = !cancel.load(Ordering::SeqCst)
+                    && config(&[(p, port)]).is_ok_and(|files| xray_accepts(&exe_path, &files, &check_dir, job));
+                if !ok {
+                    crate::log_warn!("xray rejected the config of server {id}; leaving it out");
+                }
+                ok
+            });
+        }
+        let Some(&(_, _, first_port)) = members.first() else {
+            return Err("xray rejected every server config".into());
+        };
+        let mut files = config(&members.iter().map(|&(_, p, port)| (p, port)).collect::<Vec<_>>())
+            .map_err(|e| e.to_string())?;
+        let mut permit = None;
+        if probe {
+            crate::bypass::pin_xray_files(&mut files)?;
+            if crate::bypass::tunnel_up() && crate::killswitch::KillSwitch::is_enabled() {
+                permit = crate::killswitch::KillSwitch::permit_temporarily(&exe_path, None).ok();
+            }
+        }
+        let endpoint = |port| SidecarEndpoint {
+            port,
+            username: Some(username.clone()),
+            password: Some(password.clone()),
+            udp: true,
+        };
+        let endpoints = members.iter().map(|&(id, _, port)| (id.to_string(), endpoint(port))).collect();
+        let sidecar_dir = run_dir.join("sidecar");
+        let cfg_path = sidecar_dir.join("xray.json");
+        let spec = SidecarSpec {
+            label: "xray",
+            exe_path: exe_path.clone(),
+            args: vec![OsString::from("run"), OsString::from("-c"), cfg_path.into_os_string()],
+            files,
+            endpoint: endpoint(first_port),
+            binary_paths: vec![exe_path],
+            locks: vec![lock],
+            readiness: Readiness::TcpConnect,
+            timeout: Duration::from_secs(15),
+            stdin_secret: None,
+        };
+        let mut running = Self::launch(spec, sidecar_dir, endpoints, job, cancel)?;
+        running._permit = permit;
+        Ok(running)
+    }
+
+    fn launch(
+        spec: SidecarSpec,
+        sidecar_dir: PathBuf,
+        members: BTreeMap<String, SidecarEndpoint>,
+        job: &Job,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        write_sidecar_files(&sidecar_dir, &spec.files)?;
         let lines = Arc::new(Mutex::new(VecDeque::new()));
-        if let Some(out) = child.stdout.take() {
-            pump_sidecar(out, lines.clone());
-        }
-        if let Some(err) = child.stderr.take() {
-            pump_sidecar(err, lines.clone());
-        }
+        let stdin = spec.stdin_secret.as_deref();
+        let child = launch_process(&spec.exe_path, &spec.args, &sidecar_dir, job, spec.label, stdin, &lines)?;
 
         let running = Self {
             child: Mutex::new(child),
             _locks: spec.locks,
+            _permit: None,
             endpoint: spec.endpoint,
             binary_paths: spec.binary_paths,
             lines,
+            command: (spec.exe_path, spec.args, sidecar_dir),
+            members,
         };
 
         let deadline = Instant::now() + spec.timeout;
@@ -482,6 +621,21 @@ impl RunningSidecar {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    pub fn members(&self) -> &BTreeMap<String, SidecarEndpoint> {
+        &self.members
+    }
+
+    /// Starts an exited shared Xray again on the same ports, unless `stopped` is set.
+    pub(crate) fn respawn(&self, job: &Job, stopped: &AtomicBool) -> Result<(), String> {
+        let mut child = self.child.lock().unwrap();
+        // Checked under the lock `stop()` takes, so a stop cannot interleave.
+        if !stopped.load(Ordering::SeqCst) {
+            let (exe, args, dir) = &self.command;
+            *child = launch_process(exe, args, dir, job, "xray", None, &self.lines)?;
+        }
+        Ok(())
     }
 
     pub fn endpoint(&self) -> SidecarEndpoint {
