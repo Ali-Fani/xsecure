@@ -1,6 +1,6 @@
 # Product release & independent component versions (managed via scripts/bump-version.ps1).
 [release]
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 
 [service]
 version = "0.2.4"

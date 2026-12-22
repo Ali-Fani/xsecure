@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-alpha.5] - 2026-12-23
+
+Component versions: `service 0.2.4`, `ui 0.2.3`, `extension 0.2.0`.
+
+An engine update. There are no new xsecure features in this release.
+
+### Changed
+- Updated the bundled **sing-box** engine from 1.14.4 to 1.14.10. The fixes below are the upstream ones most relevant to how xsecure uses it ([all changes](https://github.com/SagerNet/sing-box/compare/v1.14.4...v1.14.10)).
+- The error shown for NaiveProxy servers now says that xsecure does not bundle the library they need. They still cannot connect.
+
+### Fixed (from sing-box)
+- **TUN mode:** TCP connection leaks, recovery after running out of NAT ports, and unnecessary network resets when an unrelated interface changed.
+- **Split tunneling:** app rules in rule sets updated while connected are now tracked, and several faults in matching domains from DNS and sniffed traffic are fixed.
+- **DNS:** TCP and TLS DNS queries no longer stall on dead reused connections.
+- **WireGuard:** better recovery after a failed resume or rebind.
+- **REALITY and TLS:** changes to the REALITY client handshake and browser fingerprints, and a fix for TLS fragmentation after a retry request.
+- **Other protocols:** fixes for Hysteria and Hysteria2, Shadowsocks UDP, VMess/VLESS, SOCKS, ShadowTLS, WebSocket and HTTPUpgrade transports, and missing handshake timeouts in SSH.
+
 ## [0.2.0-alpha.4] - 2026-12-22
 
 Component versions: `service 0.2.3`, `ui 0.2.3`, `extension 0.2.0`.
