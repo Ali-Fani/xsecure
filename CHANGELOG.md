@@ -6,9 +6,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Fixed
-- The update dialog now shows what changed in the new version instead of only its number.
-
 ## [0.2.0-alpha.4] - 2026-12-22
 
 Component versions: `service 0.2.3`, `ui 0.2.3`, `extension 0.2.0`.
@@ -17,6 +14,9 @@ Component versions: `service 0.2.3`, `ui 0.2.3`, `extension 0.2.0`.
 - **Server quality check:** on the Servers page, **Check quality** tests each server for blocked or CAPTCHA'd sites, connection speed and stability, and the reputation of its exit IP, then ranks servers for Everyday, Accounts & AI, Streaming or Gaming & calls. No third-party reputation service or API key is used; a check uses a few MB of data per server.
 - **Game server checks:** UDP ping to AWS regions in Frankfurt, Virginia and Singapore, and reply times from Battle.net, Riot, Steam, Epic Games and Minecraft services. Valve match relays and Epic ping servers cannot be checked through a proxy.
 - IP type and country come from datasets downloaded through one of your servers and refreshed monthly. IP geolocation by [DB-IP](https://db-ip.com) (CC BY 4.0).
+
+### Fixed
+- The update dialog now shows what changed in the new version instead of only its number.
 
 Tor, Psiphon, NaiveProxy and kernel-tunnel servers are not checked yet. In TUN mode, checks go through the current server first; disconnect for accurate results.
 
