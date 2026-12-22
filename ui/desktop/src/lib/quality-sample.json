@@ -1,0 +1,2635 @@
+{
+  "Balanced": {
+    "reports": {
+      "de-fra-01": {
+        "applied_caps": [],
+        "asn": 64500,
+        "asn_org": "Example Fiber BV",
+        "category_scores": {
+          "behavioral": 100.0,
+          "hygiene": 100.0,
+          "ip_profile": 100.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.10",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 100,
+        "ip_type": "Residential",
+        "profile_used": "Balanced",
+        "ptr_record": "cust-10.dsl.example.net",
+        "raw_metrics": {
+          "asn": 64500,
+          "asn_org": "Example Fiber BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.10",
+          "egress_ipv6": null,
+          "ip_type": "Residential",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 34.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 112.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 198.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 310.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 150.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 190.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 170.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 160.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 14.0,
+            "median_ms": 182.0,
+            "p95_ms": 260.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 41.0
+          },
+          "ptr_class": "residential",
+          "ptr_record": "cust-10.dsl.example.net",
+          "server_id": "de-fra-01",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "de-fra-01",
+        "tier": "S",
+        "warnings": []
+      },
+      "nl-ams-02": {
+        "applied_caps": [],
+        "asn": 64501,
+        "asn_org": "Example Hosting BV",
+        "category_scores": {
+          "behavioral": 75.625,
+          "hygiene": 75.0,
+          "ip_profile": 50.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.77",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 78,
+        "ip_type": "Datacenter",
+        "profile_used": "Balanced",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64501,
+          "asn_org": "Example Hosting BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.77",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 38.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 116.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 202.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 314.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 154.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 194.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 174.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 224.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 164.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 6.0,
+            "median_ms": 96.0,
+            "p95_ms": 130.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 88.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "nl-ams-02",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "nl-ams-02",
+        "tier": "A",
+        "warnings": []
+      },
+      "tor-obfs4": {
+        "applied_caps": [
+          "listed on blocklist: tor_exit (max 40)",
+          "request failure rate 25% (max 45)"
+        ],
+        "asn": 64503,
+        "asn_org": "Example Relay e.V.",
+        "category_scores": {
+          "behavioral": 51.25,
+          "hygiene": 0.0,
+          "ip_profile": 50.0,
+          "network": 39.938996138996146
+        },
+        "country_code": "DE",
+        "egress_ipv4": "203.0.113.5",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 40,
+        "ip_type": "Datacenter",
+        "profile_used": "Balanced",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64503,
+          "asn_org": "Example Relay e.V.",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [
+            "tor_exit"
+          ],
+          "collected_at": 0,
+          "db_country": "DE",
+          "egress_ipv4": "203.0.113.5",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.25,
+            "failures": 2,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 60.0,
+                "median_ms": 710.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 60.0,
+                "median_ms": 590.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 60.0,
+                "median_ms": 620.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 260.0,
+            "median_ms": 940.0,
+            "p95_ms": 2100.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 2.4
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "tor-obfs4",
+          "trace_country": "DE",
+          "warnings": []
+        },
+        "server_id": "tor-obfs4",
+        "tier": "C",
+        "warnings": []
+      },
+      "us-nyc-01": {
+        "applied_caps": [
+          "'google_search' hard block (max 40)"
+        ],
+        "asn": 64502,
+        "asn_org": "Example Cloud Inc",
+        "category_scores": {
+          "behavioral": 50.0,
+          "hygiene": 75.0,
+          "ip_profile": 50.0,
+          "network": 98.11042471042471
+        },
+        "country_code": "US",
+        "egress_ipv4": "198.51.100.23",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 40,
+        "ip_type": "Datacenter",
+        "profile_used": "Balanced",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64502,
+          "asn_org": "Example Cloud Inc",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "blocked"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "US",
+          "egress_ipv4": "198.51.100.23",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 104.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 182.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 268.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 380.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 260.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 240.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 290.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 230.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 38.0,
+            "median_ms": 310.0,
+            "p95_ms": 520.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 33.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "us-nyc-01",
+          "trace_country": "US",
+          "warnings": []
+        },
+        "server_id": "us-nyc-01",
+        "tier": "C",
+        "warnings": []
+      }
+    },
+    "weights": {
+      "behavioral": 0.4,
+      "hygiene": 0.1,
+      "ip_profile": 0.2,
+      "network": 0.3
+    }
+  },
+  "GamingRealtime": {
+    "reports": {
+      "de-fra-01": {
+        "applied_caps": [],
+        "asn": 64500,
+        "asn_org": "Example Fiber BV",
+        "category_scores": {
+          "behavioral": 100.0,
+          "hygiene": 100.0,
+          "ip_profile": 100.0,
+          "network": 97.35948920644572
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.10",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 98,
+        "ip_type": "Residential",
+        "profile_used": "GamingRealtime",
+        "ptr_record": "cust-10.dsl.example.net",
+        "raw_metrics": {
+          "asn": 64500,
+          "asn_org": "Example Fiber BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.10",
+          "egress_ipv6": null,
+          "ip_type": "Residential",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 34.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 112.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 198.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 310.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 150.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 190.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 170.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 160.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 14.0,
+            "median_ms": 182.0,
+            "p95_ms": 260.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 41.0
+          },
+          "ptr_class": "residential",
+          "ptr_record": "cust-10.dsl.example.net",
+          "server_id": "de-fra-01",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "de-fra-01",
+        "tier": "S",
+        "warnings": []
+      },
+      "nl-ams-02": {
+        "applied_caps": [],
+        "asn": 64501,
+        "asn_org": "Example Hosting BV",
+        "category_scores": {
+          "behavioral": 67.5,
+          "hygiene": 75.0,
+          "ip_profile": 70.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.77",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 90,
+        "ip_type": "Datacenter",
+        "profile_used": "GamingRealtime",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64501,
+          "asn_org": "Example Hosting BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.77",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 38.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 116.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 202.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 314.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 154.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 194.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 174.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 224.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 164.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 6.0,
+            "median_ms": 96.0,
+            "p95_ms": 130.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 88.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "nl-ams-02",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "nl-ams-02",
+        "tier": "S",
+        "warnings": []
+      },
+      "tor-obfs4": {
+        "applied_caps": [
+          "listed on blocklist: tor_exit (max 40)",
+          "request failure rate 25% (max 45)",
+          "UDP does not get through (max 60)"
+        ],
+        "asn": 64503,
+        "asn_org": "Example Relay e.V.",
+        "category_scores": {
+          "behavioral": 35.0,
+          "hygiene": 0.0,
+          "ip_profile": 70.0,
+          "network": 6.0
+        },
+        "country_code": "DE",
+        "egress_ipv4": "203.0.113.5",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 16,
+        "ip_type": "Datacenter",
+        "profile_used": "GamingRealtime",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64503,
+          "asn_org": "Example Relay e.V.",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [
+            "tor_exit"
+          ],
+          "collected_at": 0,
+          "db_country": "DE",
+          "egress_ipv4": "203.0.113.5",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.25,
+            "failures": 2,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 60.0,
+                "median_ms": 710.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 60.0,
+                "median_ms": 590.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 60.0,
+                "median_ms": 620.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 260.0,
+            "median_ms": 940.0,
+            "p95_ms": 2100.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 2.4
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "tor-obfs4",
+          "trace_country": "DE",
+          "warnings": []
+        },
+        "server_id": "tor-obfs4",
+        "tier": "C",
+        "warnings": []
+      },
+      "us-nyc-01": {
+        "applied_caps": [
+          "'google_search' hard block (max 40)"
+        ],
+        "asn": 64502,
+        "asn_org": "Example Cloud Inc",
+        "category_scores": {
+          "behavioral": 50.0,
+          "hygiene": 75.0,
+          "ip_profile": 70.0,
+          "network": 77.2435998783825
+        },
+        "country_code": "US",
+        "egress_ipv4": "198.51.100.23",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 40,
+        "ip_type": "Datacenter",
+        "profile_used": "GamingRealtime",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64502,
+          "asn_org": "Example Cloud Inc",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "blocked"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "US",
+          "egress_ipv4": "198.51.100.23",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 104.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 182.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 268.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 380.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 260.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 240.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 290.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 230.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 38.0,
+            "median_ms": 310.0,
+            "p95_ms": 520.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 33.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "us-nyc-01",
+          "trace_country": "US",
+          "warnings": []
+        },
+        "server_id": "us-nyc-01",
+        "tier": "C",
+        "warnings": []
+      }
+    },
+    "weights": {
+      "behavioral": 0.15,
+      "hygiene": 0.1,
+      "ip_profile": 0.1,
+      "network": 0.65
+    }
+  },
+  "SensitiveAccounts": {
+    "reports": {
+      "de-fra-01": {
+        "applied_caps": [],
+        "asn": 64500,
+        "asn_org": "Example Fiber BV",
+        "category_scores": {
+          "behavioral": 100.0,
+          "hygiene": 100.0,
+          "ip_profile": 100.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.10",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 100,
+        "ip_type": "Residential",
+        "profile_used": "SensitiveAccounts",
+        "ptr_record": "cust-10.dsl.example.net",
+        "raw_metrics": {
+          "asn": 64500,
+          "asn_org": "Example Fiber BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.10",
+          "egress_ipv6": null,
+          "ip_type": "Residential",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 34.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 112.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 198.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 310.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 150.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 190.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 170.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 160.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 14.0,
+            "median_ms": 182.0,
+            "p95_ms": 260.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 41.0
+          },
+          "ptr_class": "residential",
+          "ptr_record": "cust-10.dsl.example.net",
+          "server_id": "de-fra-01",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "de-fra-01",
+        "tier": "S",
+        "warnings": []
+      },
+      "nl-ams-02": {
+        "applied_caps": [
+          "datacenter exit IP (max 69)"
+        ],
+        "asn": 64501,
+        "asn_org": "Example Hosting BV",
+        "category_scores": {
+          "behavioral": 61.42857142857143,
+          "hygiene": 75.0,
+          "ip_profile": 20.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.77",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 52,
+        "ip_type": "Datacenter",
+        "profile_used": "SensitiveAccounts",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64501,
+          "asn_org": "Example Hosting BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.77",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 38.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 116.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 202.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 314.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 154.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 194.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 174.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 224.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 164.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 6.0,
+            "median_ms": 96.0,
+            "p95_ms": 130.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 88.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "nl-ams-02",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "nl-ams-02",
+        "tier": "B",
+        "warnings": []
+      },
+      "tor-obfs4": {
+        "applied_caps": [
+          "listed on blocklist: tor_exit (max 40)",
+          "request failure rate 25% (max 45)",
+          "datacenter exit IP (max 69)"
+        ],
+        "asn": 64503,
+        "asn_org": "Example Relay e.V.",
+        "category_scores": {
+          "behavioral": 8.571428571428571,
+          "hygiene": 0.0,
+          "ip_profile": 20.0,
+          "network": 48.91666666666667
+        },
+        "country_code": "DE",
+        "egress_ipv4": "203.0.113.5",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 16,
+        "ip_type": "Datacenter",
+        "profile_used": "SensitiveAccounts",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64503,
+          "asn_org": "Example Relay e.V.",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [
+            "tor_exit"
+          ],
+          "collected_at": 0,
+          "db_country": "DE",
+          "egress_ipv4": "203.0.113.5",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.25,
+            "failures": 2,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 60.0,
+                "median_ms": 710.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 60.0,
+                "median_ms": 590.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 60.0,
+                "median_ms": 620.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 260.0,
+            "median_ms": 940.0,
+            "p95_ms": 2100.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 2.4
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "tor-obfs4",
+          "trace_country": "DE",
+          "warnings": []
+        },
+        "server_id": "tor-obfs4",
+        "tier": "C",
+        "warnings": []
+      },
+      "us-nyc-01": {
+        "applied_caps": [
+          "'google_search' hard block (max 40)",
+          "datacenter exit IP (max 69)"
+        ],
+        "asn": 64502,
+        "asn_org": "Example Cloud Inc",
+        "category_scores": {
+          "behavioral": 57.142857142857146,
+          "hygiene": 75.0,
+          "ip_profile": 20.0,
+          "network": 99.81818181818181
+        },
+        "country_code": "US",
+        "egress_ipv4": "198.51.100.23",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 40,
+        "ip_type": "Datacenter",
+        "profile_used": "SensitiveAccounts",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64502,
+          "asn_org": "Example Cloud Inc",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "blocked"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "US",
+          "egress_ipv4": "198.51.100.23",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 104.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 182.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 268.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 380.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 260.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 240.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 290.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 230.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 38.0,
+            "median_ms": 310.0,
+            "p95_ms": 520.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 33.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "us-nyc-01",
+          "trace_country": "US",
+          "warnings": []
+        },
+        "server_id": "us-nyc-01",
+        "tier": "C",
+        "warnings": []
+      }
+    },
+    "weights": {
+      "behavioral": 0.45,
+      "hygiene": 0.1,
+      "ip_profile": 0.35,
+      "network": 0.1
+    }
+  },
+  "Streaming": {
+    "reports": {
+      "de-fra-01": {
+        "applied_caps": [],
+        "asn": 64500,
+        "asn_org": "Example Fiber BV",
+        "category_scores": {
+          "behavioral": 100.0,
+          "hygiene": 100.0,
+          "ip_profile": 100.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.10",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 100,
+        "ip_type": "Residential",
+        "profile_used": "Streaming",
+        "ptr_record": "cust-10.dsl.example.net",
+        "raw_metrics": {
+          "asn": 64500,
+          "asn_org": "Example Fiber BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.10",
+          "egress_ipv6": null,
+          "ip_type": "Residential",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 34.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 112.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 198.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 310.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 150.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 190.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 170.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 160.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 14.0,
+            "median_ms": 182.0,
+            "p95_ms": 260.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 41.0
+          },
+          "ptr_class": "residential",
+          "ptr_record": "cust-10.dsl.example.net",
+          "server_id": "de-fra-01",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "de-fra-01",
+        "tier": "S",
+        "warnings": []
+      },
+      "nl-ams-02": {
+        "applied_caps": [],
+        "asn": 64501,
+        "asn_org": "Example Hosting BV",
+        "category_scores": {
+          "behavioral": 100.0,
+          "hygiene": 75.0,
+          "ip_profile": 40.0,
+          "network": 100.0
+        },
+        "country_code": "NL",
+        "egress_ipv4": "192.0.2.77",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 93,
+        "ip_type": "Datacenter",
+        "profile_used": "Streaming",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64501,
+          "asn_org": "Example Hosting BV",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "NL",
+          "egress_ipv4": "192.0.2.77",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 38.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 116.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 202.0,
+                "received": 6,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 314.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 154.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 194.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 174.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 224.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 164.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 6.0,
+            "median_ms": 96.0,
+            "p95_ms": 130.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 88.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "nl-ams-02",
+          "trace_country": "NL",
+          "warnings": []
+        },
+        "server_id": "nl-ams-02",
+        "tier": "S",
+        "warnings": []
+      },
+      "tor-obfs4": {
+        "applied_caps": [
+          "listed on blocklist: tor_exit (max 40)",
+          "request failure rate 25% (max 45)"
+        ],
+        "asn": 64503,
+        "asn_org": "Example Relay e.V.",
+        "category_scores": {
+          "behavioral": 41.0,
+          "hygiene": 0.0,
+          "ip_profile": 40.0,
+          "network": 31.497060931899647
+        },
+        "country_code": "DE",
+        "egress_ipv4": "203.0.113.5",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 31,
+        "ip_type": "Datacenter",
+        "profile_used": "Streaming",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64503,
+          "asn_org": "Example Relay e.V.",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "challenged"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "pass"
+            }
+          ],
+          "blocklist_hits": [
+            "tor_exit"
+          ],
+          "collected_at": 0,
+          "db_country": "DE",
+          "egress_ipv4": "203.0.113.5",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.25,
+            "failures": 2,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 60.0,
+                "median_ms": 710.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 60.0,
+                "median_ms": 590.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 60.0,
+                "median_ms": 620.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": null,
+                "median_ms": null,
+                "received": 0,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 260.0,
+            "median_ms": 940.0,
+            "p95_ms": 2100.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 2.4
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "tor-obfs4",
+          "trace_country": "DE",
+          "warnings": []
+        },
+        "server_id": "tor-obfs4",
+        "tier": "C",
+        "warnings": []
+      },
+      "us-nyc-01": {
+        "applied_caps": [
+          "'google_search' hard block (max 40)"
+        ],
+        "asn": 64502,
+        "asn_org": "Example Cloud Inc",
+        "category_scores": {
+          "behavioral": 20.0,
+          "hygiene": 75.0,
+          "ip_profile": 40.0,
+          "network": 98.68129032258065
+        },
+        "country_code": "US",
+        "egress_ipv4": "198.51.100.23",
+        "egress_ipv6": null,
+        "evaluated_at": 0,
+        "final_score": 40,
+        "ip_type": "Datacenter",
+        "profile_used": "Streaming",
+        "ptr_record": null,
+        "raw_metrics": {
+          "asn": 64502,
+          "asn_org": "Example Cloud Inc",
+          "behavioral": [
+            {
+              "detail": null,
+              "id": "google_search",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "cloudflare_challenge",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "youtube",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "netflix",
+              "status": null,
+              "verdict": "blocked"
+            },
+            {
+              "detail": null,
+              "id": "openai",
+              "status": null,
+              "verdict": "pass"
+            },
+            {
+              "detail": null,
+              "id": "reddit",
+              "status": null,
+              "verdict": "blocked"
+            }
+          ],
+          "blocklist_hits": [],
+          "collected_at": 0,
+          "db_country": "US",
+          "egress_ipv4": "198.51.100.23",
+          "egress_ipv6": null,
+          "ip_type": "Datacenter",
+          "network": {
+            "attempts": 8,
+            "failure_rate": 0.0,
+            "failures": 0,
+            "games": [
+              {
+                "id": "aws_eu_central",
+                "jitter_ms": 4.0,
+                "median_ms": 104.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_us_east",
+                "jitter_ms": 4.0,
+                "median_ms": 182.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "aws_ap_southeast",
+                "jitter_ms": 4.0,
+                "median_ms": 268.0,
+                "received": 5,
+                "sent": 6,
+                "udp": true
+              },
+              {
+                "id": "battlenet_us",
+                "jitter_ms": 4.0,
+                "median_ms": 380.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "battlenet_eu",
+                "jitter_ms": 4.0,
+                "median_ms": 220.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "riot",
+                "jitter_ms": 4.0,
+                "median_ms": 260.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "steam",
+                "jitter_ms": 4.0,
+                "median_ms": 240.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "epic",
+                "jitter_ms": 4.0,
+                "median_ms": 290.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              },
+              {
+                "id": "minecraft_hypixel",
+                "jitter_ms": 4.0,
+                "median_ms": 230.0,
+                "received": 2,
+                "sent": 2,
+                "udp": false
+              }
+            ],
+            "games_attempted": true,
+            "jitter_ms": 38.0,
+            "median_ms": 310.0,
+            "p95_ms": 520.0,
+            "throughput_attempted": true,
+            "throughput_mbps": 33.0
+          },
+          "ptr_class": "missing",
+          "ptr_record": null,
+          "server_id": "us-nyc-01",
+          "trace_country": "US",
+          "warnings": []
+        },
+        "server_id": "us-nyc-01",
+        "tier": "C",
+        "warnings": []
+      }
+    },
+    "weights": {
+      "behavioral": 0.45,
+      "hygiene": 0.15,
+      "ip_profile": 0.05,
+      "network": 0.35
+    }
+  }
+}

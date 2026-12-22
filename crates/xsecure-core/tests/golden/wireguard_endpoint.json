@@ -80,6 +80,7 @@
     "auto_detect_interface": true,
     "default_domain_resolver": "local",
     "final": "proxy",
+    "find_process": true,
     "rules": [
       {
         "action": "sniff"

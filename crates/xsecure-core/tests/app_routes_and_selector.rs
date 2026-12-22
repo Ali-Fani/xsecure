@@ -66,6 +66,7 @@ fn check_with_singbox(name: &str, cfg: &Value) {
 #[test]
 fn app_routes_emit_explicit_proxy_and_direct_rules_before_default_and_dns() {
     let split = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Include,
         apps: vec![AppMatch::Name("Legacy.exe".into())],
         ips: vec![],
@@ -111,6 +112,7 @@ fn app_routes_emit_explicit_proxy_and_direct_rules_before_default_and_dns() {
 #[test]
 fn app_routes_work_in_off_mode_and_live_user_rule_sets() {
     let split = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Off,
         apps: vec![],
         ips: vec![],
@@ -136,6 +138,7 @@ fn app_routes_work_in_off_mode_and_live_user_rule_sets() {
 #[test]
 fn app_routes_reject_empty_matcher() {
     let split = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Off,
         apps: vec![],
         ips: vec![],

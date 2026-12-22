@@ -6,6 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-alpha.4] - 2026-12-22
+
+Component versions: `service 0.2.3`, `ui 0.2.3`, `extension 0.2.0`.
+
+### Added
+- **Server quality check:** on the Servers page, **Check quality** tests each server for blocked or CAPTCHA'd sites, connection speed and stability, and the reputation of its exit IP, then ranks servers for Everyday, Accounts & AI, Streaming or Gaming & calls. No third-party reputation service or API key is used; a check uses a few MB of data per server.
+- **Game server checks:** UDP ping to AWS regions in Frankfurt, Virginia and Singapore, and reply times from Battle.net, Riot, Steam, Epic Games and Minecraft services. Valve match relays and Epic ping servers cannot be checked through a proxy.
+- IP type and country come from datasets downloaded through one of your servers and refreshed monthly. IP geolocation by [DB-IP](https://db-ip.com) (CC BY 4.0).
+
+Tor, Psiphon, NaiveProxy and kernel-tunnel servers are not checked yet. In TUN mode, checks go through the current server first; disconnect for accurate results.
+
+## [0.2.0-alpha.3] - 2026-12-22
+
+Component versions: `service 0.2.2`, `ui 0.2.2`, `extension 0.2.0`.
+
+### Added
+- **Auto server picker:** **Auto (best server)** on Home and Servers, for all servers or one subscription. The service scores servers by delay, stability and failures, moves you when the current server stops responding or another stays clearly better, and shows which server is in use and its quality.
+- **Per-app usage:** the Statistics page shows which apps used data and whether it went through the tunnel or direct, for this session, 7 days, 30 days and all time, plus a daily Tunnel/Direct chart. Only app file names are stored, on this device.
+- **Split tunneling groups:** put websites and IPs in named boxes such as "Work" or "Streaming", each set to Direct or VPN. Switch a group on or off, move rules between groups, and undo changes. If rules overlap, the more specific one wins.
+- **Add rule for websites and IPs:** paste a site, link, IP, range or a whole list, and the app works out what each one is and shows where it will go before you add it. Rules are now rows with remove and Undo; the text list is under **Edit as text**.
+
+### Changed
+- **Split tunneling toolbar:** one tidy row with **Add app**, **Test a route**, **View** and **Rules**. Deleting a profile or removing all apps now asks first. The box for typing a program name has a **Browse** button, and cancelling the file picker no longer opens it.
+- Per-server usage now counts tunnel traffic only; it used to include direct traffic. Figures already recorded are kept as they are.
+
+### Fixed
+- Connecting to a server could silently use the previously selected one, because sing-box restored its cached choice from `cache.db`.
+- With Xray, Tor, Psiphon and similar engines in TUN mode, usage totals counted tunnel traffic twice.
+- Settings always shows the current app version under Updates, and labels the background service's separate number clearly.
+- **Split tunneling:** clicking the IP box opened the domain list too, and both boxes said they followed My System when they go the opposite way. Each box now has its own editor and shows Direct or VPN. Switching profiles no longer leaves the old profile's text in the editors, and an auto-save can no longer overwrite rules you just saved.
+- A disconnect during a server switch could be undone when the switch finished.
+- The Home uptime clock ran at half speed, and numbers with units were scrambled in Persian.
+- **Automatically check for updates** did nothing. The app now checks shortly after it starts and then daily, and only tells you when there is an update. **Check now** also reports a failed check instead of saying you are up to date.
+- Settings showed a **Stable** badge and an outdated version number on alpha builds. The badge and version now describe the installed build, and pre-release builds follow the pre-release update channel unless you turn it off.
+
 ## [0.2.0-alpha.2] - 2026-12-19
 
 Component versions: `service 0.2.1`, `ui 0.2.1`, `extension 0.2.0`.

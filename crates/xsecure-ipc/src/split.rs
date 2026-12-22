@@ -103,6 +103,22 @@ impl RuleGroups {
     }
 }
 
+/// A named set of websites and IPs with its own target, on top of the base `domains` / `ips`.
+/// Where entries with different targets overlap, the most specific one wins; ties go `Direct`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub target: RouteTarget,
+    #[serde(default)]
+    pub domains: Vec<DomainMatch>,
+    #[serde(default)]
+    pub ips: Vec<String>,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SplitTunnel {
@@ -119,6 +135,9 @@ pub struct SplitTunnel {
     /// Per-family enable switch and optional explicit target (defaults: enabled, follow mode).
     #[serde(default, skip_serializing_if = "RuleGroups::is_default")]
     pub rule_groups: RuleGroups,
+    /// Named groups; they apply only in `Include` and `Exclude` mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<NamedGroup>,
 }
 
 #[cfg(test)]
@@ -140,6 +159,12 @@ mod tests {
         assert!(parsed.rule_groups.is_default());
         // Defaults never appear on the wire, keeping legacy profiles byte-stable.
         assert!(!serde_json::to_string(&parsed).unwrap().contains("rule_groups"));
+        assert!(!serde_json::to_string(&parsed).unwrap().contains("\"groups\""));
+
+        // Omitted group fields default; the target is required.
+        let group: NamedGroup = serde_json::from_str(r#"{"id":"g1","name":"Work","target":"Proxy"}"#).unwrap();
+        assert!(group.enabled && group.domains.is_empty() && group.ips.is_empty());
+        assert!(serde_json::from_str::<NamedGroup>(r#"{"id":"g1","name":"Work"}"#).is_err());
 
         let with_routes = SplitTunnel {
             mode: SplitMode::Include,
@@ -159,6 +184,14 @@ mod tests {
                 geo: RuleGroup { enabled: false, target: Some(RouteTarget::Proxy) },
                 ..RuleGroups::default()
             },
+            groups: vec![NamedGroup {
+                id: "g1".into(),
+                name: "Streaming".into(),
+                enabled: false,
+                target: RouteTarget::Direct,
+                domains: vec![DomainMatch::Suffix("example.org".into())],
+                ips: vec!["203.0.113.0/24".into()],
+            }],
         };
         let encoded = serde_json::to_string(&with_routes).expect("serialize");
         let round_trip: SplitTunnel = serde_json::from_str(&encoded).expect("deserialize");

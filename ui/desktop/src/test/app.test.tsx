@@ -118,6 +118,7 @@ describe("App integration (mock IPC)", () => {
     await waitFor(() => {
       expect(screen.getByTestId("split-canvas")).toBeInTheDocument();
     });
+    fireEvent.keyDown(screen.getByTestId("add-app"), { key: "Enter" });
     fireEvent.click(await screen.findByTestId("preset-telegram"));
     await waitFor(() => {
       expect(screen.getByTestId("node-app-telegram.exe")).toBeInTheDocument();
@@ -138,14 +139,17 @@ describe("App integration (mock IPC)", () => {
     fireEvent.click(screen.getByTestId("node-rules-domains"));
     expect(screen.getByTestId("split-inspector")).toBeInTheDocument();
 
-    fireEvent.change(screen.getByTestId("toolbar-test-input"), { target: { value: "localhost" } });
     fireEvent.click(screen.getByTestId("toolbar-test-btn"));
+    fireEvent.change(screen.getByTestId("tester-input"), { target: { value: "localhost" } });
+    fireEvent.click(screen.getByTestId("tester-run"));
     await waitFor(() => expect(screen.getByTestId("test-result-pill")).toBeInTheDocument());
   });
 
   it("only offers presets for apps detected on the device", async () => {
     render(<App />);
     fireEvent.click(screen.getByTestId("nav-split"));
+    await screen.findByTestId("split-canvas");
+    fireEvent.keyDown(screen.getByTestId("add-app"), { key: "Enter" });
     await screen.findByTestId("preset-steam");
     expect(screen.queryByTestId("preset-nonexistent")).not.toBeInTheDocument();
   });

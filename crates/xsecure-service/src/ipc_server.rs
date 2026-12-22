@@ -32,13 +32,16 @@ use xsecure_core::{
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
+use crate::auto_select::{self, Book, Candidate, Decider, Decision, Scheduler};
+use crate::clash;
+use crate::quality::Quality;
 use crate::killswitch::Allow;
 use crate::log;
 use crate::netif;
 use crate::platform::{killswitch as ks_plat, transport};
 use crate::store::{self, Store};
 use crate::subscriptions::{self, FetchOptions};
-use crate::supervisor::{Clash, EngineState, StartOptions, Supervisor, Target, lock_or_recover};
+use crate::supervisor::{Clash, EngineState, StartOptions, Supervisor, Target, lock_or_recover, probe_worker};
 use crate::usage::UsageTracker;
 use crate::winsec::Sd;
 use crate::{log_debug, log_error, log_info, log_warn};
@@ -46,7 +49,11 @@ use crate::{log_debug, log_error, log_info, log_warn};
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\xsecure";
 const MAX_CONNECTIONS: usize = 32;
 const MAX_INFLIGHT_PER_CONN: usize = 16;
-const MAX_SELECTOR_MEMBERS: usize = 64;
+const MAX_SELECTOR_MEMBERS: usize = auto_select::MAX_MEMBERS;
+/// How long an Auto connect waits for probe results before it chooses.
+const SETTLE_BUDGET: Duration = Duration::from_secs(5);
+const PROBE_THREADS: usize = 8;
+const NO_REPLY: &str = "no server answered the speed check yet; staying on the first one and checking again";
 const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 const REQUIRES_PRIV_TUN: &str = "requires_privileged_service: TUN mode requires the privileged background service";
 const REQUIRES_PRIV_KS: &str = "requires_privileged_service: Kill Switch requires the privileged background service";
@@ -61,15 +68,23 @@ pub struct Config {
     pub engine_dir: PathBuf,
     /// Privileged daemon (default) vs unprivileged `--user-mode` (System Proxy only).
     pub runtime_mode: ipc::RuntimeMode,
+    /// Tests only (no client or stored data can set it): latency check URL instead of the public one.
+    pub probe_url: Option<String>,
 }
 
 impl Config {
+    #[doc(hidden)]
+    pub fn with_probe_url(mut self, url: &str) -> Self {
+        self.probe_url = Some(url.to_string());
+        self
+    }
+
     pub fn privileged(pipe_name: String, dev_owner_access: bool, engine_dir: PathBuf) -> Self {
-        Self { pipe_name, dev_owner_access, engine_dir, runtime_mode: ipc::RuntimeMode::PrivilegedDaemon }
+        Self { pipe_name, dev_owner_access, engine_dir, runtime_mode: ipc::RuntimeMode::PrivilegedDaemon, probe_url: None }
     }
 
     pub fn user_mode(pipe_name: String, engine_dir: PathBuf) -> Self {
-        Self { pipe_name, dev_owner_access: false, engine_dir, runtime_mode: ipc::RuntimeMode::UserMode }
+        Self { pipe_name, dev_owner_access: false, engine_dir, runtime_mode: ipc::RuntimeMode::UserMode, probe_url: None }
     }
 }
 
@@ -90,6 +105,61 @@ struct Inner {
     cancel: Option<Arc<AtomicBool>>,
 }
 
+/// The server automatic selection is using.
+#[derive(Debug, Clone)]
+struct Resolved {
+    id: String,
+    tcp_only: bool,
+    engine: String,
+}
+
+impl Resolved {
+    fn of(id: &str, p: &xsecure_core::Profile) -> Self {
+        Self { id: id.into(), tcp_only: !p.supports_udp(), engine: p.engine_name().to_string() }
+    }
+}
+
+/// Present while the connection (or the one being made) is Auto.
+#[derive(Debug, Clone)]
+struct Auto {
+    /// Tells apart successive Auto connections, so a probe round never applies to a newer one.
+    epoch: u64,
+    group: Option<String>,
+    members: Vec<String>,
+    /// False for sidecar-only lists, which cannot be switched live.
+    live: bool,
+    resolved: Option<Resolved>,
+    /// Set once the connect has chosen; the controller waits for it.
+    ready: bool,
+    /// The next probe round picks the best server outright (Auto entered on a running engine).
+    choose: bool,
+    sched: Scheduler,
+    decider: Decider,
+    pushed_quality: Option<ipc::ServerQuality>,
+    /// The `NO_REPLY` warning is showing.
+    no_reply: bool,
+}
+
+impl Auto {
+    fn new(group: Option<String>, members: Vec<String>, live: bool) -> Self {
+        static EPOCH: AtomicU64 = AtomicU64::new(0);
+        let now = Instant::now();
+        Self {
+            epoch: EPOCH.fetch_add(1, Ordering::Relaxed),
+            group,
+            members,
+            live,
+            resolved: None,
+            ready: false,
+            choose: false,
+            sched: Scheduler::new(now),
+            decider: Decider::new(now),
+            pushed_quality: None,
+            no_reply: false,
+        }
+    }
+}
+
 const REFRESH_FIRST: Duration = Duration::from_secs(60);
 const REFRESH_EVERY: Duration = Duration::from_secs(12 * 3600);
 const MAX_SUBSCRIPTIONS: usize = 50;
@@ -98,7 +168,7 @@ const PING_THREADS: usize = 8;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_INFLIGHT_MAX: usize = 32;
 const DELAY_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
-const AUTO_PROFILE_ID: &str = "__auto__";
+const AUTO_PROFILE_ID: &str = ipc::AUTO_PROFILE_ID;
 
 struct Shared {
     inner: Mutex<Inner>,
@@ -119,6 +189,13 @@ struct Shared {
     ks_active: AtomicBool,
     /// Held for a whole subscription refresh so refreshes never overlap.
     refresh_lock: Mutex<()>,
+    /// Lock order: `connect_op`, `inner`, `auto`, `book`.
+    auto: Mutex<Option<Auto>>,
+    /// Probe history of the servers, kept across connects.
+    book: Arc<Mutex<Book>>,
+    /// Percent-encoded latency check URL.
+    probe_url: String,
+    quality: Arc<Quality>,
 }
 
 pub struct Server {
@@ -137,6 +214,7 @@ impl ServerHandle {
     /// Ask `run` to return: sets the flag and connects once to wake the blocked accept.
     pub fn stop(&self) {
         self.0.stop.store(true, Ordering::SeqCst);
+        self.0.quality.cancel();
         let _ = File::open(&self.0.pipe_name);
     }
 }
@@ -153,6 +231,10 @@ fn empty_status() -> ipc::Status {
         tcp_only: false,
         engine: None,
         kill_switch_blocking: false,
+        resolved_profile_id: None,
+        quality: None,
+        auto_candidates: None,
+        auto_group: None,
     }
 }
 
@@ -167,6 +249,7 @@ impl Server {
         let pending = transport::create_pipe_instance(&cfg.pipe_name, true, &sd)?;
         log_info!("pipe accepted at {} (mode={:?})", cfg.pipe_name, cfg.runtime_mode);
         let run_dir = store.dir().join("run");
+        let quality = Arc::new(Quality::new(store.dir().join("ipdb"), cfg.engine_dir.clone(), run_dir.clone()));
         let usage = Arc::new(UsageTracker::open(store.dir()));
         log_info!("pipe {} starting", cfg.pipe_name);
         log_info!("engine dir: {}", cfg.engine_dir.display());
@@ -176,7 +259,10 @@ impl Server {
         let auto = if cfg.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon {
             let s = store.settings();
             if s.auto_connect {
-                s.last_profile_id.clone().map(|id| (id, s.last_mode.unwrap_or(ipc::Mode::Tun)))
+                s.last_profile_id.clone().map(|id| {
+                    let group = s.last_group.clone().filter(|_| id == AUTO_PROFILE_ID);
+                    (id, s.last_mode.unwrap_or(ipc::Mode::Tun), group)
+                })
             } else {
                 None
             }
@@ -210,12 +296,16 @@ impl Server {
             pipe_name: cfg.pipe_name,
             engine_dir: cfg.engine_dir,
             run_dir,
+            quality,
             runtime_mode: cfg.runtime_mode,
             usage,
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
             ks_active: AtomicBool::new(ks_adopted),
             refresh_lock: Mutex::new(()),
+            auto: Mutex::new(None),
+            book: Arc::default(),
+            probe_url: cfg.probe_url.map_or_else(|| DELAY_URL.to_string(), |u| percent_encode(&u)),
         });
         let weak = Arc::downgrade(&shared);
         log::set_listener(Some(Arc::new(move |entry| {
@@ -225,11 +315,11 @@ impl Server {
                 sh.push("log", val);
             }
         })));
-        for f in [monitor, traffic_loop, refresher] {
+        for f in [monitor, traffic_loop, refresher, auto_loop] {
             let s = shared.clone();
             std::thread::spawn(move || f(&s));
         }
-        if let Some((profile_id, saved_mode)) = auto {
+        if let Some((profile_id, saved_mode, mut group)) = auto {
             let s = shared.clone();
             std::thread::spawn(move || {
                 if !s.stop.load(Ordering::SeqCst) {
@@ -242,10 +332,20 @@ impl Server {
                     } else {
                         None
                     };
+                    if let Some(g) = group.as_deref() {
+                        let inner = lock_or_recover(&s.inner);
+                        let in_group = |sp: &store::StoredProfile| {
+                            sp.group.as_deref() == Some(g) && !is_info_banner_profile(&sp.profile)
+                        };
+                        if !inner.store.list().iter().any(in_group) {
+                            log_warn!("auto-connect: the saved group has no servers any more; using all servers");
+                            group = None;
+                        }
+                    }
                     log_info!("auto-connect: starting {profile_id} in tun mode");
                     if let Err(e) = connect_with_warning(
                         &s,
-                        ipc::ConnectParams { profile_id, mode: ipc::Mode::Tun, group: None },
+                        ipc::ConnectParams { profile_id, mode: ipc::Mode::Tun, group },
                         forced_warn,
                     ) {
                         log_warn!("auto-connect failed: {e}");
@@ -340,9 +440,46 @@ impl Shared {
             tcp_only,
             engine,
             kill_switch_blocking,
+            resolved_profile_id: None,
+            quality: None,
+            auto_candidates: None,
+            auto_group: None,
         };
+        self.emit_state(st, None);
+    }
+
+    /// Fills the automatic-selection fields of an Auto status; a no-op for anything else.
+    fn decorate(&self, st: &mut ipc::Status) {
+        if st.active_profile_id.as_deref() != Some(AUTO_PROFILE_ID) {
+            return;
+        }
+        let auto = lock_or_recover(&self.auto);
+        let Some(a) = auto.as_ref() else { return };
+        st.auto_group = a.group.clone();
+        st.auto_candidates = Some(a.members.len() as u32);
+        st.resolved_profile_id = None;
+        st.quality = None;
+        if st.state != ipc::State::Starting
+            && let Some(r) = &a.resolved
+        {
+            st.resolved_profile_id = Some(r.id.clone());
+            st.quality = lock_or_recover(&self.book).quality(&r.id);
+            st.tcp_only = r.tcp_only;
+            st.engine = Some(r.engine.clone());
+        }
+    }
+
+    /// Stores and pushes a status. `reason` replaces `detail` in the event only, so a later `status`
+    /// call does not repeat it.
+    fn emit_state(&self, mut st: ipc::Status, reason: Option<&str>) -> ipc::Status {
+        self.decorate(&mut st);
         *lock_or_recover(&self.status) = st.clone();
-        self.push("state", serde_json::to_value(st).unwrap());
+        let mut event = st.clone();
+        if let Some(r) = reason {
+            event.detail = r.to_string();
+        }
+        self.push("state", serde_json::to_value(event).unwrap());
+        st
     }
 
     fn push(&self, event: &str, data: Value) {
@@ -393,7 +530,6 @@ fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathB
             };
             (!p.supports_udp(), Some(p.engine_name().to_string()), bins)
         }
-        Target::Group(_) => (false, Some("sing-box".to_string()), Vec::new()),
         Target::Selector { profiles, active_id } => {
             let tcp_only = profiles
                 .iter()
@@ -489,6 +625,7 @@ fn monitor(sh: &Shared) {
                 inner.tcp_only = false;
                 inner.engine = None;
                 inner.sidecar_bins.clear();
+                *lock_or_recover(&sh.auto) = None;
                 Some((inner.store.settings().kill_switch, sessions))
             } else {
                 None
@@ -524,6 +661,7 @@ fn monitor(sh: &Shared) {
                     inner.tcp_only = false;
                     inner.engine = None;
                     inner.sidecar_bins.clear();
+                    *lock_or_recover(&sh.auto) = None;
                     (attempt_seen, reconnecting) = (0, false);
                     Some((0u8, m, ks, false, None, None, None, None, String::new(), false, None, Vec::new()))
                 }
@@ -617,31 +755,62 @@ fn monitor(sh: &Shared) {
     }
 }
 
-/// Polls clash_api `/connections` every second while running — EVEN with 0 connected IPC clients —
-/// to keep persistent usage statistics accurate, and pushes enriched `traffic` events when clients
-/// are subscribed.
+/// Polls clash_api `/connections` twice a second while running — EVEN with 0 connected IPC clients —
+/// to keep persistent usage statistics accurate, and pushes enriched `traffic` events once a second
+/// when clients are subscribed. Bytes a connection moves after its last sample cannot be attributed
+/// to an app, so the interval bounds the "Unidentified" share.
 fn traffic_loop(sh: &Shared) {
+    // Rates of the first half of the current second, until the second half completes the event.
+    let mut half: Option<(u64, u64)> = None;
     while !sh.stop.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_secs(1));
-        let clash = {
+        std::thread::sleep(Duration::from_millis(500));
+        let engine = {
             let inner = lock_or_recover(&sh.inner);
-            inner.sup.as_ref().filter(|s| s.state() == EngineState::Running).map(Supervisor::clash)
+            inner
+                .sup
+                .as_ref()
+                .filter(|s| s.state() == EngineState::Running)
+                .map(|s| (s.clash(), inner.sidecar_bins.clone(), sh.connect_gen.load(Ordering::SeqCst)))
         };
-        let Some(c) = clash else {
+        let Some((c, sidecar_bins, snap_gen)) = engine else {
             sh.usage.flush_if_due(Instant::now());
+            half = None;
             continue;
         };
         let Ok(body) = c.get("/connections", Duration::from_secs(2)) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
-        let up = v["uploadTotal"].as_u64().unwrap_or(0);
-        let down = v["downloadTotal"].as_u64().unwrap_or(0);
+        let Some(snap) = clash::parse_connections(&body) else { continue };
+        let (up, down) = (snap.upload_total, snap.download_total);
+        let unknown = sh.usage.unknown_profile_ids(&snap.connections);
+        if !unknown.is_empty() {
+            let names: Vec<(String, String)> = {
+                let inner = lock_or_recover(&sh.inner);
+                unknown
+                    .into_iter()
+                    .filter_map(|id| inner.store.get(&id).map(|sp| (id, sp.profile.name.clone())))
+                    .collect()
+            };
+            for (id, name) in names {
+                sh.usage.remember_profile_name(&id, &name);
+            }
+        }
         let now = Instant::now();
-        let sample = sh.usage.record_sample(up, down, now, now_unix());
+        let sample = {
+            // Under `inner`, so the engine cannot be swapped (and the baseline reset) in between.
+            let inner = lock_or_recover(&sh.inner);
+            if inner.sup.is_none() || sh.connect_gen.load(Ordering::SeqCst) != snap_gen {
+                continue;
+            }
+            sh.usage.record_sample(up, down, &snap.connections, &sidecar_bins, now, now_unix())
+        };
         sh.usage.flush_if_due(now);
+        let Some((first_up, first_down)) = half.take() else {
+            half = Some((sample.up_bps, sample.down_bps));
+            continue;
+        };
         if !lock_or_recover(&sh.clients).is_empty() {
             let t = ipc::Traffic {
-                up_bps: sample.up_bps,
-                down_bps: sample.down_bps,
+                up_bps: first_up.midpoint(sample.up_bps),
+                down_bps: first_down.midpoint(sample.down_bps),
                 up_total: up,
                 down_total: down,
                 session_up: sample.session_up,
@@ -652,6 +821,270 @@ fn traffic_loop(sh: &Shared) {
             sh.push("traffic", serde_json::to_value(t).unwrap());
         }
     }
+}
+
+fn percent_encode(url: &str) -> String {
+    url.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// The engine answers 503/504 when the server itself could not be reached; anything else (the API
+/// gone, a malformed reply) says nothing about the server.
+fn server_failed(error: &str) -> bool {
+    ["engine API: HTTP/1.1 408", "engine API: HTTP/1.1 503", "engine API: HTTP/1.1 504"]
+        .iter()
+        .any(|p| error.starts_with(p) || error.starts_with(&p.replace("1.1", "1.0")))
+}
+
+/// Probes `ids` through the running engine on detached threads, so a slow server blocks nobody.
+/// Yields `(id, delay)` with `None` for a failed server; disconnects when all workers are done.
+/// Setting `cancel` or dropping the receiver stops the remaining work.
+fn spawn_probes(clash: Clash, ids: Vec<String>, url: String, cancel: Arc<AtomicBool>) -> Receiver<(String, Option<u32>)> {
+    let (tx, rx) = sync_channel(ids.len().max(1));
+    let workers = ids.len().min(PROBE_THREADS);
+    let (ids, next) = (Arc::new(ids), Arc::new(AtomicUsize::new(0)));
+    for _ in 0..workers {
+        let (clash, ids, next, url, cancel, tx) =
+            (clash.clone(), ids.clone(), next.clone(), url.clone(), cancel.clone(), tx.clone());
+        std::thread::spawn(move || {
+            probe_worker(&clash, &ids, &next, &url, |i, res| {
+                if cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let delay = match res {
+                    Ok(ms) => Some(ms),
+                    Err(e) if server_failed(&e) => None,
+                    Err(_) => return true,
+                };
+                tx.send((ids[i].clone(), delay)).is_ok()
+            });
+        });
+    }
+    rx
+}
+
+/// Moves the running selector to `id` and updates everything that names the server in use.
+fn switch_member(sh: &Shared, inner: &mut Inner, id: &str, flush: bool) -> Result<(), String> {
+    let profile = inner.store.get(id).ok_or("unknown profile")?.profile.clone();
+    inner.sup.as_ref().ok_or("not connected")?.switch_selector(id, flush)?;
+    inner.tcp_only = !profile.supports_udp();
+    inner.engine = Some(profile.engine_name().to_string());
+    if let Some(a) = lock_or_recover(&sh.auto).as_mut() {
+        a.resolved = Some(Resolved::of(id, &profile));
+    }
+    sh.usage.on_switch(id, &profile.name, false, now_unix());
+    Ok(())
+}
+
+/// The first choice of an Auto connection: probes every member through the running engine and moves
+/// to the best within `SETTLE_BUDGET`; `keep` stays if it answers. The caller holds `connect_op` and
+/// has published the engine. Returns a warning when nothing answered, `Err` when cancelled.
+fn auto_settle(sh: &Shared, my_gen: u64, cancel: &Arc<AtomicBool>, keep: Option<&str>) -> Result<Option<String>, String> {
+    let cancelled = || cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
+    let (clash, pid, members, start) = {
+        let inner = lock_or_recover(&sh.inner);
+        if cancelled() {
+            return Err("connection cancelled".into());
+        }
+        let auto = lock_or_recover(&sh.auto);
+        let (Some(sup), Some(a)) = (inner.sup.as_ref(), auto.as_ref()) else { return Ok(None) };
+        let Some(start) = a.resolved.as_ref().map(|r| r.id.clone()) else { return Ok(None) };
+        (sup.clash(), sup.pid(), a.members.clone(), start)
+    };
+    let round = Instant::now();
+    let rx = spawn_probes(clash, members.clone(), sh.probe_url.clone(), cancel.clone());
+    let mut done = false;
+    while !done && round.elapsed() < SETTLE_BUDGET {
+        if cancelled() {
+            return Err("connection cancelled".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((id, delay)) => lock_or_recover(&sh.book).record(&id, round, delay),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => done = true,
+        }
+    }
+    if !done {
+        // Late answers still count for the next decision.
+        let (book, cancel) = (sh.book.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            for (id, delay) in rx {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                lock_or_recover(&book).record(&id, round, delay);
+            }
+        });
+    }
+
+    let mut inner = lock_or_recover(&sh.inner);
+    if cancelled() {
+        return Err("connection cancelled".into());
+    }
+    let (best, start_ok) = {
+        let book = lock_or_recover(&sh.book);
+        let kept = keep.filter(|k| members.iter().any(|m| m == k) && book.responding(k)).map(String::from);
+        (kept.or_else(|| auto_select::best_responding(&book, &members, round)), book.responding(&start))
+    };
+    if let Some(best) = best.as_deref().filter(|b| *b != start)
+        && let Err(e) = switch_member(sh, &mut inner, best, !start_ok)
+    {
+        log_warn!("auto: could not move to the best server: {}", sh.scrub(&e));
+    }
+    // An engine restart while probing may have gone unseen by the monitor (it waits for `connect_op`).
+    let restarted = inner.sup.as_ref().filter(|s| s.pid() != pid && s.state() == EngineState::Running);
+    if let Some(sup) = restarted {
+        sh.usage.reset_raw_baseline();
+        let settings = inner.store.settings();
+        if settings.kill_switch
+            && inner.mode == Some(ipc::Mode::Tun)
+            && sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon
+        {
+            let _ = ks_enable_tun(sh, sup.tun_name(), &inner.sidecar_bins, settings.allow_lan);
+        }
+    }
+    let mut auto = lock_or_recover(&sh.auto);
+    let Some(a) = auto.as_mut() else { return Ok(None) };
+    let now = Instant::now();
+    a.ready = true;
+    a.sched = Scheduler::new(now);
+    a.decider = Decider::new(now);
+    a.no_reply = best.is_none();
+    let resolved = a.resolved.as_ref().map(|r| r.id.clone()).unwrap_or_default();
+    a.pushed_quality = lock_or_recover(&sh.book).quality(&resolved);
+    if best.is_none() {
+        a.sched.after_round(1, now);
+        log_warn!("auto: {NO_REPLY}");
+    } else {
+        log_info!("auto: using {resolved}");
+    }
+    Ok(best.is_none().then(|| NO_REPLY.to_string()))
+}
+
+/// While an Auto connection runs: probes on schedule and switches when the rules say so.
+fn auto_loop(sh: &Shared) {
+    while !sh.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(500));
+        auto_round(sh);
+    }
+}
+
+fn auto_round(sh: &Shared) {
+    // Snapshot, then probe holding no locks.
+    let (clash, snap_gen, epoch, cancel, current, due) = {
+        let inner = lock_or_recover(&sh.inner);
+        let Some(sup) = inner.sup.as_ref().filter(|s| s.state() == EngineState::Running) else { return };
+        let Some(cancel) = inner.cancel.clone() else { return };
+        let mut auto = lock_or_recover(&sh.auto);
+        let Some(a) = auto.as_mut().filter(|a| a.live && a.ready) else { return };
+        let Some(current) = a.resolved.as_ref().map(|r| r.id.clone()) else { return };
+        let members: Vec<String> = a.members.iter().filter(|id| inner.store.get(id).is_some()).cloned().collect();
+        let mut book = lock_or_recover(&sh.book);
+        book.retain(|id| inner.store.get(id).is_some());
+        let due = a.sched.due(&book, &current, &members, Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        (sup.clash(), sh.connect_gen.load(Ordering::SeqCst), a.epoch, cancel, current, due)
+    };
+    let stale = || sh.stop.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != snap_gen;
+    let round = Instant::now();
+    let rx = spawn_probes(clash, due, sh.probe_url.clone(), cancel);
+    let mut results = Vec::new();
+    loop {
+        if stale() {
+            return;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(r) => results.push(r),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let _op = lock_or_recover(&sh.connect_op);
+    let mut inner = lock_or_recover(&sh.inner);
+    let running = inner.sup.as_ref().is_some_and(|s| s.state() == EngineState::Running);
+    if stale() || !running || lock_or_recover(&sh.status).state != ipc::State::Running {
+        return;
+    }
+    let now = Instant::now();
+    let (decision, choose) = {
+        let mut auto = lock_or_recover(&sh.auto);
+        let Some(a) = auto.as_mut().filter(|a| a.ready && a.epoch == epoch) else { return };
+        if a.resolved.as_ref().is_none_or(|r| r.id != current) {
+            return;
+        }
+        let members: Vec<String> = a.members.iter().filter(|id| inner.store.get(id).is_some()).cloned().collect();
+        let mut book = lock_or_recover(&sh.book);
+        // Several servers and none answered: most likely the local network, so only the current
+        // server is charged with the failure.
+        let outage = results.len() > 1 && results.iter().all(|(_, d)| d.is_none());
+        for (id, delay) in &results {
+            if !outage || *id == current {
+                book.record(id, round, *delay);
+            }
+        }
+        let choose = std::mem::take(&mut a.choose);
+        let decision = if choose {
+            match auto_select::best_responding(&book, &members, round) {
+                Some(best) if best != current && !book.responding(&current) => Decision::Failover(best),
+                Some(best) if best != current => Decision::Better(best),
+                _ => Decision::Stay,
+            }
+        } else {
+            a.decider.decide(&book, &current, &members, now)
+        };
+        (decision, choose)
+    };
+    let switched = match &decision {
+        Decision::Stay => None,
+        Decision::Failover(id) => Some((id, true, "auto_failover")),
+        Decision::Better(id) => Some((id, false, "auto_better")),
+    };
+    let mut reason = None;
+    if let Some((id, flush, why)) = switched {
+        match switch_member(sh, &mut inner, id, flush) {
+            Ok(()) => {
+                log_info!("auto: {why} {current} -> {id}");
+                // Choosing right after entering Auto is what the user asked for, not a surprise.
+                reason = (!choose).then_some(why);
+                if let Some(a) = lock_or_recover(&sh.auto).as_mut() {
+                    a.decider.switched(now);
+                }
+            }
+            Err(e) => log_warn!("auto: switch failed: {}", sh.scrub(&e)),
+        }
+    }
+
+    let (changed, cleared) = {
+        let mut auto = lock_or_recover(&sh.auto);
+        let Some(a) = auto.as_mut() else { return };
+        let Some(resolved) = a.resolved.as_ref().map(|r| r.id.clone()) else { return };
+        let book = lock_or_recover(&sh.book);
+        a.sched.after_round(book.failures_in_a_row(&resolved), now);
+        let quality = book.quality(&resolved);
+        let changed = resolved != current || auto_select::quality_changed(a.pushed_quality, quality);
+        let cleared = a.no_reply && book.responding(&resolved);
+        if changed || cleared {
+            a.pushed_quality = quality;
+        }
+        a.no_reply &= !cleared;
+        (changed, cleared)
+    };
+    if !changed && !cleared {
+        return;
+    }
+    let mut st = lock_or_recover(&sh.status).clone();
+    if cleared {
+        let strip = |w: &str| w.replace(NO_REPLY, "").trim_matches([' ', '|']).to_string();
+        inner.warning = inner.warning.as_deref().map(strip).filter(|w| !w.is_empty());
+        st.warning = inner.warning.clone();
+        st.detail = strip(&st.detail);
+    }
+    drop(inner);
+    sh.emit_state(st, reason);
 }
 
 /// Refreshes every subscription 1 min after start, then every 12 h.
@@ -838,6 +1271,34 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     Ok(entries.into_iter().flatten().collect())
 }
 
+/// Starts a background quality check; results are read with `quality.status`.
+fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
+    if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
+        return Err("invalid ids".into());
+    }
+    let mut targets = Vec::new();
+    let mut rejected = Vec::new();
+    let remote_dns = {
+        let inner = lock_or_recover(&sh.inner);
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match inner.store.get(&id) {
+                None => rejected.push((id, "unknown profile")),
+                Some(s) if is_info_banner_profile(&s.profile) => rejected.push((id, "info banner (not a server)")),
+                Some(s) if !is_buildable_singbox(&id, &s.profile) => {
+                    rejected.push((id, "unsupported protocol for quality check"))
+                }
+                Some(s) => targets.push((id, s.profile.clone())),
+            }
+        }
+        inner.store.settings().remote_dns.clone()
+    };
+    Quality::start(&sh.quality, targets, rejected, remote_dns)
+}
+
 static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
@@ -875,8 +1336,8 @@ fn tcp_ms(host: &str, port: u16) -> Result<u32, String> {
 }
 
 /// Delay through the proxy outbound via the engine's own delay test; None on any failure.
-fn proxy_delay(c: &Clash) -> Option<u32> {
-    let path = format!("/proxies/proxy/delay?url={DELAY_URL}&timeout=5000");
+fn proxy_delay(c: &Clash, url: &str) -> Option<u32> {
+    let path = format!("/proxies/proxy/delay?url={url}&timeout=5000");
     let v: Value = serde_json::from_str(&c.get(&path, Duration::from_secs(7)).ok()?).ok()?;
     v["delay"].as_u64().map(|d| d as u32)
 }
@@ -1103,10 +1564,11 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         "hello" => Err("already greeted".into()),
         "status" => {
             let mut st = lock_or_recover(&sh.status).clone();
+            sh.decorate(&mut st);
             if st.state == ipc::State::Running {
                 // try_lock: never stall `status` behind any long lock.
                 let clash = sh.inner.try_lock().ok().and_then(|i| i.sup.as_ref().map(Supervisor::clash));
-                st.delay_ms = clash.and_then(|c| proxy_delay(&c));
+                st.delay_ms = clash.and_then(|c| proxy_delay(&c, &sh.probe_url));
             } else if st.state == ipc::State::Failed && !st.kill_switch_blocking && sh.ks_active.load(Ordering::SeqCst) {
                 st.kill_switch_blocking = true;
             }
@@ -1213,7 +1675,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let p: ipc::RouteMatchParams = params(p)?;
             let split = active_split(&lock_or_recover(&sh.inner).store);
             let m = xsecure_core::match_host(&split, &p.host);
-            json(ipc::RouteMatchResult { outbound: m.outbound, rule: m.rule })
+            json(ipc::RouteMatchResult { outbound: m.outbound, rule: m.rule, group: m.group })
         }
         "profiles.ping" => {
             let p: ipc::PingParams = params(p)?;
@@ -1222,6 +1684,15 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         "profiles.urltest" => {
             let p: ipc::PingParams = params(p)?;
             json(urltest(sh, p.ids)?)
+        }
+        "quality.start" => {
+            let p: ipc::PingParams = params(p)?;
+            json(quality_start(sh, p.ids)?)
+        }
+        "quality.status" => json(sh.quality.state()),
+        "quality.cancel" => {
+            sh.quality.cancel();
+            json(())
         }
         "subscriptions.add" => {
             let p: ipc::SubscriptionAddParams = params(p)?;
@@ -1308,41 +1779,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let Ok(body) = c.get("/connections", Duration::from_secs(2)) else {
                 return json(Vec::<ipc::ConnectionInfo>::new());
             };
-            let Ok(v) = serde_json::from_str::<Value>(&body) else {
-                return json(Vec::<ipc::ConnectionInfo>::new());
-            };
-            let list: Vec<ipc::ConnectionInfo> = v["connections"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| {
-                    let md = &c["metadata"];
-                    let process = md["processPath"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| md["process"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let chains = c["chains"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect();
-                    ipc::ConnectionInfo {
-                        id: c["id"].as_str().unwrap_or("").to_string(),
-                        host: md["host"].as_str().unwrap_or("").to_string(),
-                        dst_ip: md["destinationIP"].as_str().unwrap_or("").to_string(),
-                        dst_port: md["destinationPort"].as_str().unwrap_or("").to_string(),
-                        network: md["network"].as_str().unwrap_or("").to_string(),
-                        process,
-                        rule: c["rule"].as_str().unwrap_or("").to_string(),
-                        chains,
-                        upload: c["upload"].as_u64().unwrap_or(0),
-                        download: c["download"].as_u64().unwrap_or(0),
-                    }
-                })
-                .collect();
+            let list = clash::parse_connections(&body).map(|c| c.connections).unwrap_or_default();
             json(list)
         }
         "logs.tail" => {
@@ -1382,6 +1819,7 @@ fn active_split(store: &Store) -> SplitTunnel {
             geosite: vec![],
             app_routes: vec![],
             rule_groups: Default::default(),
+            groups: vec![],
         })
 }
 
@@ -1399,7 +1837,7 @@ fn is_info_banner_profile(p: &xsecure_core::Profile) -> bool {
         && matches!(srv.to_ascii_lowercase().as_str(), "0.0.0.0" | "::")
 }
 
-fn pick_best_sidecar(candidates: Vec<xsecure_core::Profile>) -> Option<xsecure_core::Profile> {
+fn pick_best_sidecar(candidates: Vec<(String, xsecure_core::Profile)>) -> Option<(String, xsecure_core::Profile)> {
     if candidates.len() <= 1 {
         return candidates.into_iter().next();
     }
@@ -1411,7 +1849,7 @@ fn pick_best_sidecar(candidates: Vec<xsecure_core::Profile>) -> Option<xsecure_c
             sc.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(p) = candidates.get(i) else { return };
+                    let Some((_, p)) = candidates.get(i) else { return };
                     if let Ok(ms) = tcp_ms(&p.server, p.port) {
                         lock_or_recover(&results)[i] = Some(ms);
                     }
@@ -1436,39 +1874,85 @@ fn is_buildable_singbox(id: &str, p: &xsecure_core::Profile) -> bool {
 }
 
 fn profile_display_name(store: &Store, id: &str) -> String {
-    if id == AUTO_PROFILE_ID {
-        "Auto".to_string()
-    } else {
-        store.get(id).map_or_else(|| id.to_string(), |sp| sp.profile.name.clone())
+    store.get(id).map_or_else(|| id.to_string(), |sp| sp.profile.name.clone())
+}
+
+/// What a connect will start. Built under `inner`; `resolve` finishes it outside.
+enum Built {
+    Manual(Target),
+    /// Native members of the Auto selector, the starting one first.
+    Auto { group: Option<String>, profiles: Vec<(String, xsecure_core::Profile)> },
+    /// Only sidecar servers can be used; one is picked by TCP ping.
+    AutoSidecar { group: Option<String>, candidates: Vec<(String, xsecure_core::Profile)> },
+}
+
+impl Built {
+    /// The Auto state before a server is chosen; `None` for a manual connection.
+    fn auto_state(&self) -> Option<Auto> {
+        let (group, list, live) = match self {
+            Built::Manual(_) => return None,
+            Built::Auto { group, profiles } => (group, profiles, true),
+            Built::AutoSidecar { group, candidates } => (group, candidates, false),
+        };
+        Some(Auto::new(group.clone(), list.iter().map(|(id, _)| id.clone()).collect(), live))
+    }
+
+    /// The engine target and, for Auto, its state with the starting server. May ping servers over
+    /// the network, so never call it holding `inner`. `prefer` avoids pinging on a restart.
+    fn resolve(self, prefer: Option<&str>) -> Result<(Target, Option<Auto>), String> {
+        let mut auto = self.auto_state();
+        let none = || "no compatible servers available for auto-select".to_string();
+        let (target, start) = match self {
+            Built::Manual(target) => (target, None),
+            Built::Auto { profiles, .. } => {
+                let (id, p) = profiles.first().ok_or_else(none)?;
+                let start = Resolved::of(id, p);
+                (Target::Selector { active_id: id.clone(), profiles }, Some(start))
+            }
+            Built::AutoSidecar { mut candidates, .. } => {
+                let (id, p) = match candidates.iter().position(|(id, _)| Some(id.as_str()) == prefer) {
+                    Some(i) => candidates.swap_remove(i),
+                    None => pick_best_sidecar(candidates).ok_or_else(none)?,
+                };
+                let start = Resolved::of(&id, &p);
+                (Target::Single(Box::new(p)), Some(start))
+            }
+        };
+        if let Some(a) = auto.as_mut() {
+            a.resolved = start;
+        }
+        Ok((target, auto))
     }
 }
 
-fn build_target(store: &Store, p: &ipc::ConnectParams) -> Result<Target, String> {
+fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefer: Option<&str>) -> Result<Built, String> {
     if p.profile_id == AUTO_PROFILE_ID {
-        let group_filter = p.group.as_deref();
-        let eligible: Vec<_> = store
-            .list()
+        let group = p.group.clone();
+        let usable: Vec<_> = store.list().iter().filter(|sp| !is_info_banner_profile(&sp.profile)).collect();
+        let candidates: Vec<Candidate> = usable
             .iter()
-            .filter(|sp| group_filter.is_none_or(|g| sp.group.as_deref() == Some(g)))
-            .filter(|sp| !is_info_banner_profile(&sp.profile))
+            .filter(|sp| group.is_none() || sp.group == group)
+            .filter(|sp| is_buildable_singbox(&sp.id, &sp.profile))
+            .map(|sp| Candidate { id: sp.id.clone(), tcp_only: !sp.profile.supports_udp(), group: sp.group.clone() })
             .collect();
-        let list: Vec<_> = eligible
-            .iter()
-            .filter(|sp| {
-                sp.profile.kind() == ProtocolKind::SingBox && !matches!(sp.profile.protocol, Protocol::Naive { .. })
-            })
-            .map(|sp| sp.profile.clone())
-            .collect();
-        if !list.is_empty() {
-            return Ok(Target::Group(list));
+        let members = {
+            let mut book = lock_or_recover(book);
+            book.retain(|id| store.get(id).is_some());
+            auto_select::select_members(&candidates, group.as_deref(), prefer, &book)
+        };
+        if !members.is_empty() {
+            let profiles =
+                members.into_iter().filter_map(|id| store.get(&id).map(|sp| (id, sp.profile.clone()))).collect();
+            return Ok(Built::Auto { group, profiles });
         }
-        let sidecars: Vec<_> = eligible
+        let sidecars: Vec<_> = usable
             .iter()
+            .filter(|sp| group.is_none() || sp.group == group)
             .filter(|sp| matches!(sp.profile.engine(), EngineKind::Sidecar(SidecarKind::Xray | SidecarKind::AmneziaWg)))
-            .map(|sp| sp.profile.clone())
+            .map(|sp| (sp.id.clone(), sp.profile.clone()))
             .collect();
-        if let Some(best) = pick_best_sidecar(sidecars) {
-            return Ok(Target::Single(Box::new(best)));
+        if !sidecars.is_empty() {
+            return Ok(Built::AutoSidecar { group, candidates: sidecars });
         }
         Err("no compatible servers available for auto-select".into())
     } else {
@@ -1487,11 +1971,16 @@ fn build_target(store: &Store, p: &ipc::ConnectParams) -> Result<Target, String>
                 }
             }
             if profiles.len() > 1 {
-                return Ok(Target::Selector { profiles, active_id: sp.id.clone() });
+                return Ok(Built::Manual(Target::Selector { profiles, active_id: sp.id.clone() }));
             }
         }
-        Ok(Target::Single(Box::new(sp.profile.clone())))
+        Ok(Built::Manual(Target::Single(Box::new(sp.profile.clone()))))
     }
+}
+
+/// The server Auto is using now, if the connection is Auto.
+fn resolved_id(sh: &Shared) -> Option<String> {
+    lock_or_recover(&sh.auto).as_ref().and_then(|a| a.resolved.as_ref().map(|r| r.id.clone()))
 }
 
 fn edit_domains(sh: &Arc<Shared>, p: ipc::DomainEditParams, add: bool) -> Result<Value, String> {
@@ -1586,7 +2075,8 @@ fn trigger_restart_in_place(
     p: ipc::ConnectParams,
     enable_ks_before: bool,
 ) -> Result<ipc::AppliedKind, String> {
-    let target = build_target(&inner.store, &p)?;
+    let prefer = resolved_id(sh).filter(|_| p.profile_id == AUTO_PROFILE_ID);
+    let built = build_target(&inner.store, &p, &sh.book, prefer.as_deref())?;
     let split = active_split(&inner.store);
     if let Some(prev_cancel) = inner.cancel.take() {
         prev_cancel.store(true, Ordering::SeqCst);
@@ -1603,12 +2093,15 @@ fn trigger_restart_in_place(
     inner.sidecar_bins.clear();
     inner.active_profile_id = Some(p.profile_id.clone());
     inner.connected_target = Some(p.clone());
+    *lock_or_recover(&sh.auto) = built.auto_state();
 
     let sh_bg = sh.clone();
     std::thread::spawn(move || {
         log_info!("restarting engine in place for settings/routing change");
         if let Err(e) =
-            start_engine_lifecycle(&sh_bg, p, target, split, settings, my_gen, my_cancel, old, enable_ks_before, None, false, None)
+            start_engine_lifecycle(
+                &sh_bg, p, built, prefer, split, settings, my_gen, my_cancel, old, enable_ks_before, None, false, None,
+            )
         {
             log_warn!("in-place restart failed: {e}");
         }
@@ -1624,11 +2117,11 @@ fn connect_with_warning(sh: &Shared, p: ipc::ConnectParams, extra_warning: Optio
     if sh.runtime_mode == ipc::RuntimeMode::UserMode && p.mode == ipc::Mode::Tun {
         return Err(REQUIRES_PRIV_TUN.into());
     }
-    let (target, split, settings, my_gen, my_cancel, old) = {
+    let (built, split, settings, my_gen, my_cancel, old) = {
         let mut inner = lock_or_recover(&sh.inner);
-        let target = build_target(&inner.store, &p)?;
+        let built = build_target(&inner.store, &p, &sh.book, None)?;
         if sh.runtime_mode == ipc::RuntimeMode::UserMode
-            && matches!(&target, Target::Single(prof) if prof.engine() == EngineKind::KernelTunnel)
+            && matches!(&built, Built::Manual(Target::Single(prof)) if prof.engine() == EngineKind::KernelTunnel)
         {
             return Err(REQUIRES_PRIV_KERNEL.into());
         }
@@ -1649,10 +2142,57 @@ fn connect_with_warning(sh: &Shared, p: ipc::ConnectParams, extra_warning: Optio
         inner.sidecar_bins.clear();
         inner.active_profile_id = Some(p.profile_id.clone());
         inner.connected_target = Some(p.clone());
-        (target, split, settings, my_gen, my_cancel, old)
+        *lock_or_recover(&sh.auto) = built.auto_state();
+        (built, split, settings, my_gen, my_cancel, old)
     };
-    start_engine_lifecycle(sh, p, target, split, settings, my_gen, my_cancel, old, true, extra_warning, true, None)?;
+    start_engine_lifecycle(sh, p, built, None, split, settings, my_gen, my_cancel, old, true, extra_warning, true, None)?;
     Ok(Value::Null)
+}
+
+/// Enters Auto on the running engine when its selector already holds everything Auto would use.
+/// `None` when the engine has to be rebuilt instead.
+fn enter_auto_live(sh: &Shared, inner: &mut Inner, mode: ipc::Mode) -> Result<Option<ipc::Status>, String> {
+    let Some(sup) = inner.sup.as_ref().filter(|s| s.state() == EngineState::Running) else { return Ok(None) };
+    let params = ipc::ConnectParams { profile_id: AUTO_PROFILE_ID.into(), mode, group: None };
+    let active = inner.active_profile_id.clone();
+    let built = build_target(&inner.store, &params, &sh.book, active.as_deref())?;
+    let Built::Auto { profiles, .. } = &built else { return Ok(None) };
+    let udp = |id: &String| inner.store.get(id).is_some_and(|sp| sp.profile.supports_udp());
+    // A selector with one TCP-only member has UDP disabled: rebuild if Auto would not need that.
+    if !profiles.iter().all(|(id, _)| sup.selector_ids().contains(id))
+        || (profiles.iter().all(|(_, p)| p.supports_udp()) && !sup.selector_ids().iter().all(udp))
+    {
+        return Ok(None);
+    }
+    let start = profiles[0].0.clone();
+    let Some(mut auto) = built.auto_state() else { return Ok(None) };
+    auto.ready = true;
+    auto.choose = true;
+    auto.sched.probe_all_now(Instant::now());
+    *lock_or_recover(&sh.auto) = Some(auto);
+    if let Err(e) = switch_member(sh, inner, &start, false) {
+        *lock_or_recover(&sh.auto) = None;
+        return Err(e);
+    }
+    inner.active_profile_id = Some(params.profile_id.clone());
+    inner.connected_target = Some(params);
+    let _ = inner.store.set_last_connection(AUTO_PROFILE_ID.into(), mode, None);
+    Ok(Some(running_status(inner, mode)))
+}
+
+/// A `running` status describing the engine held by `inner`.
+fn running_status(inner: &Inner, mode: ipc::Mode) -> ipc::Status {
+    ipc::Status {
+        state: ipc::State::Running,
+        detail: inner.warning.clone().unwrap_or_default(),
+        mode: Some(mode),
+        proxy_port: inner.mixed_port,
+        active_profile_id: inner.active_profile_id.clone(),
+        warning: inner.warning.clone(),
+        tcp_only: inner.tcp_only,
+        engine: inner.engine.clone(),
+        ..empty_status()
+    }
 }
 
 /// Live server switching (`server.switch`):
@@ -1661,10 +2201,14 @@ fn connect_with_warning(sh: &Shared, p: ipc::ConnectParams, extra_warning: Optio
 /// - Sidecar / cross-engine path: emit `State::Switching` (keeping `active_profile_id = old_id`),
 ///   pre-start & health-check any new sidecar on a fresh loopback port while holding the WFP Kill
 ///   Switch closed, swap cleanly, and roll back to the previous active profile on failure.
+///
+/// `__auto__` enters automatic selection over all servers; a real id leaves it.
 fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
     if !valid_id(&p.profile_id) {
         return Err("invalid profile id".into());
     }
+    let to_auto = p.profile_id == AUTO_PROFILE_ID;
+    // Held throughout, so the Auto controller cannot override the user's choice.
     let _op = lock_or_recover(&sh.connect_op);
     let (
         old_id,
@@ -1675,85 +2219,83 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         old_engine,
         old_sidecar_bins,
         old_connected_target,
-        new_prof,
-        new_target,
+        old_built,
+        old_auto,
+        new_built,
         split,
         settings,
-        old_target,
+        my_gen,
+        cancel,
+        prev_cancel,
     ) = {
-        let inner = lock_or_recover(&sh.inner);
+        let mut inner = lock_or_recover(&sh.inner);
         let has_running = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
         if !has_running {
             return Err("not connected".into());
         }
         let old_id = inner.active_profile_id.clone().ok_or("not connected")?;
         let old_mode = inner.mode.unwrap_or(ipc::Mode::SystemProxy);
-        let sp = inner.store.get(&p.profile_id).ok_or("unknown profile")?;
-        let new_prof = sp.profile.clone();
-        if sh.runtime_mode == ipc::RuntimeMode::UserMode && new_prof.engine() == EngineKind::KernelTunnel {
-            return Err(REQUIRES_PRIV_KERNEL.into());
-        }
-        if new_prof.engine() == EngineKind::KernelTunnel && old_mode == ipc::Mode::SystemProxy {
-            return Err("kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".into());
-        }
 
-        // Fast path: already on this profile.
+        // Fast path: already on this profile (or already in Auto).
         if old_id == p.profile_id {
-            return json(lock_or_recover(&sh.status).clone());
+            drop(inner);
+            let mut st = lock_or_recover(&sh.status).clone();
+            sh.decorate(&mut st);
+            return json(st);
         }
 
-        // Fast path: native sing-box selector hot-swap (< 50 ms, zero TUN drop).
-        if let Some(sup) = inner.sup.as_ref()
-            && sup.state() == EngineState::Running
-            && sup.selector_ids().iter().any(|id| id == &p.profile_id)
-        {
-            sup.switch_selector(&p.profile_id, p.flush_connections)?;
-            let new_name = new_prof.name.clone();
-            let tcp_only = !new_prof.supports_udp();
-            let engine = Some(new_prof.engine_name().to_string());
-            let mixed_port = inner.mixed_port;
-            let warning = inner.warning.clone();
+        if !to_auto {
+            let new_prof = &inner.store.get(&p.profile_id).ok_or("unknown profile")?.profile;
+            if sh.runtime_mode == ipc::RuntimeMode::UserMode && new_prof.engine() == EngineKind::KernelTunnel {
+                return Err(REQUIRES_PRIV_KERNEL.into());
+            }
+            if new_prof.engine() == EngineKind::KernelTunnel && old_mode == ipc::Mode::SystemProxy {
+                return Err("kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".into());
+            }
+
+            // Fast path: native sing-box selector hot-swap (< 50 ms, zero TUN drop).
+            if inner
+                .sup
+                .as_ref()
+                .is_some_and(|s| s.state() == EngineState::Running && s.selector_ids().contains(&p.profile_id))
+            {
+                switch_member(sh, &mut inner, &p.profile_id, p.flush_connections)?;
+                *lock_or_recover(&sh.auto) = None;
+                inner.active_profile_id = Some(p.profile_id.clone());
+                inner.connected_target =
+                    Some(ipc::ConnectParams { profile_id: p.profile_id.clone(), mode: old_mode, group: None });
+                let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode, None);
+                let mut st = running_status(&inner, old_mode);
+                drop(inner);
+                st = sh.emit_state(st, None);
+                log_info!("server.switch fast-path selector -> {}", p.profile_id);
+                return json(st);
+            }
+        } else if let Some(st) = enter_auto_live(sh, &mut inner, old_mode)? {
             drop(inner);
-            let mut inner = lock_or_recover(&sh.inner);
-            inner.active_profile_id = Some(p.profile_id.clone());
-            inner.connected_target = Some(ipc::ConnectParams {
-                profile_id: p.profile_id.clone(),
-                mode: old_mode,
-                group: None,
-            });
-            inner.tcp_only = tcp_only;
-            inner.engine = engine.clone();
-            let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode);
-            drop(inner);
-            sh.usage.on_switch(&p.profile_id, &new_name, false, now_unix());
-            let st = ipc::Status {
-                state: ipc::State::Running,
-                detail: warning.clone().unwrap_or_default(),
-                delay_ms: None,
-                mode: Some(old_mode),
-                proxy_port: mixed_port,
-                active_profile_id: Some(p.profile_id.clone()),
-                warning,
-                tcp_only,
-                engine,
-                kill_switch_blocking: false,
-            };
-            *lock_or_recover(&sh.status) = st.clone();
-            sh.push("state", serde_json::to_value(&st).unwrap());
-            log_info!("server.switch fast-path selector -> {}", p.profile_id);
+            let st = sh.emit_state(st, None);
+            log_info!("server.switch entered Auto on the running engine");
             return json(st);
         }
 
         let old_connected_target = inner.connected_target.clone();
-        let old_target = old_connected_target
+        let old_auto = lock_or_recover(&sh.auto).clone();
+        let old_resolved = old_auto.as_ref().and_then(|a| a.resolved.as_ref().map(|r| r.id.clone()));
+        let old_built = old_connected_target
             .as_ref()
-            .and_then(|ct| build_target(&inner.store, ct).ok());
-        let new_target = build_target(
+            .and_then(|ct| build_target(&inner.store, ct, &sh.book, old_resolved.as_deref()).ok().map(|b| (b, old_resolved)));
+        let new_built = build_target(
             &inner.store,
             &ipc::ConnectParams { profile_id: p.profile_id.clone(), mode: old_mode, group: None },
+            &sh.book,
+            to_auto.then_some(old_id.as_str()),
         )?;
         let split = active_split(&inner.store);
         let settings = inner.store.settings().clone();
+        // A disconnect or a new connect from here on cancels this switch.
+        let my_gen = sh.connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let prev_cancel = inner.cancel.replace(cancel.clone());
         (
             old_id,
             old_mode,
@@ -1763,13 +2305,17 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
             inner.engine.clone(),
             inner.sidecar_bins.clone(),
             old_connected_target,
-            new_prof,
-            new_target,
+            old_built,
+            old_auto,
+            new_built,
             split,
             settings,
-            old_target,
+            my_gen,
+            cancel,
+            prev_cancel,
         )
     };
+    let superseded = || cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
 
     // Emit State::Switching while keeping active_profile_id = old_id (truthfulness rule).
     sh.set_status_ex(
@@ -1783,8 +2329,20 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         old_engine.clone(),
         false,
     );
+    let keep_old = |detail: String| {
+        sh.set_status_ex(
+            ipc::State::Running,
+            detail,
+            Some(old_mode),
+            old_mixed_port,
+            Some(old_id.clone()),
+            old_warning.clone(),
+            old_tcp_only,
+            old_engine.clone(),
+            false,
+        );
+    };
 
-    let cancel = Arc::new(AtomicBool::new(false));
     let connect_mode = match old_mode {
         ipc::Mode::Tun => ConnectMode::Tun,
         ipc::Mode::SystemProxy => ConnectMode::SystemProxy,
@@ -1809,30 +2367,34 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         tun_stack: settings.tun_stack.parse().unwrap_or_default(),
     };
 
+    let (new_target, new_auto) = match new_built.resolve(None) {
+        Ok(r) => r,
+        Err(e) => {
+            keep_old(e.clone());
+            return Err(e);
+        }
+    };
+
     // Make-before-break: if the target is a sidecar, start and verify it on a fresh loopback port
     // in an isolated directory BEFORE touching the currently running engine!
-    let prestarted = if matches!(new_prof.engine(), EngineKind::Sidecar(_)) {
+    let sidecar_prof = match &new_target {
+        Target::Single(prof) if matches!(prof.engine(), EngineKind::Sidecar(_)) => Some(prof),
+        _ => None,
+    };
+    let prestarted = if let Some(new_prof) = sidecar_prof {
         let stage_dir = sh.run_dir.join("sidecar-switch");
         let _ = std::fs::remove_dir_all(&stage_dir);
         let _ = std::fs::create_dir_all(&stage_dir);
-        match Supervisor::prestart_sidecar(&new_prof, &sh.engine_dir, &stage_dir, &cancel) {
+        match Supervisor::prestart_sidecar(new_prof, &sh.engine_dir, &stage_dir, &cancel) {
             Ok(pair) => Some((pair, stage_dir)),
             Err(e) => {
                 crate::supervisor::remove_run_secrets(&stage_dir);
                 let _ = std::fs::remove_dir_all(&stage_dir);
                 let scrubbed = sh.scrub(&e);
                 log_warn!("server.switch prestart failed for {}: {scrubbed}; keeping {old_id}", p.profile_id);
-                sh.set_status_ex(
-                    ipc::State::Running,
-                    scrubbed.clone(),
-                    Some(old_mode),
-                    old_mixed_port,
-                    Some(old_id),
-                    old_warning,
-                    old_tcp_only,
-                    old_engine,
-                    false,
-                );
+                if !superseded() {
+                    keep_old(scrubbed.clone());
+                }
                 return Err(scrubbed);
             }
         }
@@ -1856,6 +2418,13 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
 
     let old_sessions = {
         let mut inner = lock_or_recover(&sh.inner);
+        if superseded() {
+            return Err("connection cancelled".into());
+        }
+        // Stop probes still running against the engine that is about to go.
+        if let Some(c) = prev_cancel {
+            c.store(true, Ordering::SeqCst);
+        }
         take_sessions(&mut inner)
     };
     drop(old_sessions);
@@ -1865,6 +2434,8 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         None => (None, None),
     };
 
+    let start_id = new_auto.as_ref().and_then(|a| a.resolved.as_ref()).map_or_else(|| p.profile_id.clone(), |r| r.id.clone());
+    let live_auto = new_auto.as_ref().is_some_and(|a| a.live);
     match Supervisor::start_with_sidecar(&new_target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, pre_pair) {
         Ok(new_sup) => {
             let tun_name = new_sup.tun_name().to_string();
@@ -1876,34 +2447,38 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
             };
             {
                 let mut inner = lock_or_recover(&sh.inner);
+                if superseded() {
+                    drop(inner);
+                    drop(new_sup);
+                    return Err("connection cancelled".into());
+                }
+                // Before `sup` is visible to `traffic_loop`: this resets the counter baseline.
+                sh.usage.on_switch(&start_id, &profile_display_name(&inner.store, &start_id), true, now_unix());
+                *lock_or_recover(&sh.auto) = new_auto;
                 inner.sup = Some(new_sup);
                 inner.mode = Some(old_mode);
                 inner.mixed_port = mixed_port;
                 inner.active_profile_id = Some(p.profile_id.clone());
                 inner.connected_target = Some(new_params);
+                inner.warning = None;
                 inner.tcp_only = new_tcp_only;
-                inner.engine = new_engine.clone();
+                inner.engine = new_engine;
                 inner.sidecar_bins = new_sidecar_bins.clone();
-                let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode);
+                let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode, None);
             }
             if ks && old_mode == ipc::Mode::Tun {
                 let _ = ks_enable_tun(sh, &tun_name, &new_sidecar_bins, settings.allow_lan);
             }
-            sh.usage.on_switch(&p.profile_id, &new_prof.name, true, now_unix());
-            let st = ipc::Status {
-                state: ipc::State::Running,
-                detail: String::new(),
-                delay_ms: None,
-                mode: Some(old_mode),
-                proxy_port: mixed_port,
-                active_profile_id: Some(p.profile_id.clone()),
-                warning: None,
-                tcp_only: new_tcp_only,
-                engine: new_engine,
-                kill_switch_blocking: false,
+            let warning = if live_auto { auto_settle(sh, my_gen, &cancel, None)? } else { None };
+            let st = {
+                let mut inner = lock_or_recover(&sh.inner);
+                if superseded() {
+                    return Err("connection cancelled".into());
+                }
+                inner.warning = warning;
+                running_status(&inner, old_mode)
             };
-            *lock_or_recover(&sh.status) = st.clone();
-            sh.push("state", serde_json::to_value(&st).unwrap());
+            let st = sh.emit_state(st, None);
             log_info!("server.switch swapped cleanly -> {}", p.profile_id);
             json(st)
         }
@@ -1912,17 +2487,32 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                 crate::supervisor::remove_run_secrets(&d);
                 let _ = std::fs::remove_dir_all(&d);
             }
+            if superseded() {
+                return Err("connection cancelled".into());
+            }
             let scrubbed = sh.scrub(&e);
             log_warn!("server.switch failed for {}: {scrubbed}; rolling back to {old_id}", p.profile_id);
 
             // Roll back to previous active profile.
-            if let Some(ref ot) = old_target
-                && let Ok(restored) = Supervisor::start_with(ot, &split, &start_opts, &sh.engine_dir, &sh.run_dir)
+            if let Some((built, prefer)) = old_built
+                && let Ok((target, rebuilt)) = built.resolve(prefer.as_deref())
+                && let Ok(restored) = Supervisor::start_with(&target, &split, &start_opts, &sh.engine_dir, &sh.run_dir)
             {
                 let tun_name = restored.tun_name().to_string();
                 let mixed_port = restored.mixed_port();
                 {
                     let mut inner = lock_or_recover(&sh.inner);
+                    if superseded() {
+                        drop(inner);
+                        drop(restored);
+                        return Err("connection cancelled".into());
+                    }
+                    sh.usage.reset_raw_baseline();
+                    *lock_or_recover(&sh.auto) = old_auto.zip(rebuilt).map(|(mut old, new)| {
+                        old.members = new.members;
+                        old.resolved = new.resolved;
+                        old
+                    });
                     inner.sup = Some(restored);
                     inner.mode = Some(old_mode);
                     inner.mixed_port = mixed_port;
@@ -1932,11 +2522,13 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                     inner.tcp_only = old_tcp_only;
                     inner.engine = old_engine.clone();
                     inner.sidecar_bins = old_sidecar_bins.clone();
+                    if let Some(id) = resolved_id(sh) {
+                        sh.usage.on_switch(&id, &profile_display_name(&inner.store, &id), false, now_unix());
+                    }
                 }
                 if ks && old_mode == ipc::Mode::Tun {
                     let _ = ks_enable_tun(sh, &tun_name, &old_sidecar_bins, settings.allow_lan);
                 }
-                sh.usage.reset_raw_baseline();
                 sh.set_status_ex(
                     ipc::State::Running,
                     scrubbed.clone(),
@@ -1953,6 +2545,9 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
 
             {
                 let mut inner = lock_or_recover(&sh.inner);
+                if superseded() {
+                    return Err("connection cancelled".into());
+                }
                 inner.active_profile_id = None;
                 inner.connected_target = None;
                 inner.mode = None;
@@ -1961,6 +2556,8 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                 inner.tcp_only = false;
                 inner.engine = None;
                 inner.sidecar_bins.clear();
+                *lock_or_recover(&sh.auto) = None;
+                sh.usage.end_session();
             }
             sh.set_status_ex(ipc::State::Failed, scrubbed.clone(), None, None, None, None, false, None, ks);
             Err(scrubbed)
@@ -1972,7 +2569,8 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
 fn start_engine_lifecycle(
     sh: &Shared,
     p: ipc::ConnectParams,
-    target: Target,
+    built: Built,
+    prefer: Option<String>,
     split: SplitTunnel,
     settings: store::Settings,
     my_gen: u64,
@@ -1990,6 +2588,13 @@ fn start_engine_lifecycle(
         return Err("connection cancelled".into());
     }
 
+    // May ping servers (sidecar-only Auto), so outside `inner`.
+    let (target, auto) = built.resolve(prefer.as_deref())?;
+    if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+        return Err("connection cancelled".into());
+    }
+    let group = auto.as_ref().and_then(|a| a.group.clone());
+
     if let Target::Single(ref prof) = target
         && prof.engine() == EngineKind::KernelTunnel
         && p.mode == ipc::Mode::SystemProxy
@@ -2002,6 +2607,8 @@ fn start_engine_lifecycle(
             inner.tcp_only = false;
             inner.engine = None;
             inner.sidecar_bins.clear();
+            *lock_or_recover(&sh.auto) = None;
+            sh.usage.end_session();
         }
         drop(inner);
         sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
@@ -2024,6 +2631,8 @@ fn start_engine_lifecycle(
                     inner.tcp_only = false;
                     inner.engine = None;
                     inner.sidecar_bins.clear();
+                    *lock_or_recover(&sh.auto) = None;
+                    sh.usage.end_session();
                 }
                 drop(inner);
                 sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
@@ -2110,6 +2719,13 @@ fn start_engine_lifecycle(
                             return Err("connection cancelled".into());
                         }
                         let tun_name = "OpenVPN";
+                        let warning = match (&warning, &sess.route_warning) {
+                            (Some(a), Some(b)) => Some(format!("{a} | {b}")),
+                            (a, b) => a.clone().or_else(|| b.clone()),
+                        };
+                        if let Some(w) = &warning {
+                            detail = w.clone();
+                        }
                         {
                             let mut inner = lock_or_recover(&sh.inner);
                             if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
@@ -2126,7 +2742,7 @@ fn start_engine_lifecycle(
                             inner.tcp_only = tcp_only;
                             inner.engine = engine.clone();
                             inner.sidecar_bins = sidecar_bins.clone();
-                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
+                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode, None);
                         }
                         if ks
                             && p.mode == ipc::Mode::Tun
@@ -2163,6 +2779,7 @@ fn start_engine_lifecycle(
                                 inner.tcp_only = false;
                                 inner.engine = None;
                                 inner.sidecar_bins.clear();
+                                sh.usage.end_session();
                             }
                         }
                         log_error!("OpenVPN connect failed after {:?}: {e}", t.elapsed());
@@ -2189,6 +2806,13 @@ fn start_engine_lifecycle(
                             return Err("connection cancelled".into());
                         }
                         let tun_name = "WAN Miniport (IKEv2)";
+                        let warning = match (&warning, &sess.route_warning) {
+                            (Some(a), Some(b)) => Some(format!("{a} | {b}")),
+                            (a, b) => a.clone().or_else(|| b.clone()),
+                        };
+                        if let Some(w) = &warning {
+                            detail = w.clone();
+                        }
                         {
                             let mut inner = lock_or_recover(&sh.inner);
                             if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
@@ -2205,7 +2829,7 @@ fn start_engine_lifecycle(
                             inner.tcp_only = tcp_only;
                             inner.engine = engine.clone();
                             inner.sidecar_bins = sidecar_bins.clone();
-                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
+                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode, None);
                         }
                         if ks
                             && p.mode == ipc::Mode::Tun
@@ -2242,6 +2866,7 @@ fn start_engine_lifecycle(
                                 inner.tcp_only = false;
                                 inner.engine = None;
                                 inner.sidecar_bins.clear();
+                                sh.usage.end_session();
                             }
                         }
                         log_error!("IKEv2 connect failed after {:?}: {e}", t.elapsed());
@@ -2297,13 +2922,30 @@ fn start_engine_lifecycle(
                 tun_ipv6
             );
 
-            let display_name = {
+            let live_auto = auto.as_ref().is_some_and(|a| a.live);
+            {
                 let mut inner = lock_or_recover(&sh.inner);
                 if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
                     drop(inner);
                     drop(s);
                     return Err("connection cancelled".into());
                 }
+                // The usage session is set up before `sup` is visible, so `traffic_loop` cannot
+                // sample this engine first.
+                let real = auto.as_ref().and_then(|a| a.resolved.as_ref()).map_or(&p.profile_id, |r| &r.id);
+                let name = profile_display_name(&inner.store, real);
+                if start_new_session {
+                    sh.usage.start_session(real, &name, now_unix());
+                } else {
+                    sh.usage.reset_raw_baseline();
+                    if auto.is_some() {
+                        sh.usage.on_switch(real, &name, false, now_unix());
+                    }
+                }
+                *lock_or_recover(&sh.auto) = auto.map(|mut a| {
+                    a.ready = !a.live;
+                    a
+                });
                 inner.sup = Some(s);
                 inner.mode = Some(p.mode);
                 inner.mixed_port = mixed_port;
@@ -2313,13 +2955,7 @@ fn start_engine_lifecycle(
                 inner.tcp_only = tcp_only;
                 inner.engine = engine.clone();
                 inner.sidecar_bins = sidecar_bins.clone();
-                let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode);
-                profile_display_name(&inner.store, &p.profile_id)
-            };
-            if start_new_session {
-                sh.usage.start_session(&p.profile_id, &display_name, now_unix());
-            } else {
-                sh.usage.reset_raw_baseline();
+                let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode, group);
             }
 
             if ks
@@ -2327,6 +2963,26 @@ fn start_engine_lifecycle(
                 && let Err(e) = ks_enable_tun(sh, &tun_name, &sidecar_bins, settings.allow_lan)
             {
                 detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
+            }
+            // Probe after the kill switch is in place; `running` is reported only once chosen.
+            let mut warning = warning;
+            if live_auto && let Some(w) = auto_settle(sh, my_gen, &my_cancel, prefer.as_deref())? {
+                detail = if detail.is_empty() { w.clone() } else { format!("{detail} | {w}") };
+                warning = Some(warning.map_or_else(|| w.clone(), |old| format!("{old} | {w}")));
+                let mut inner = lock_or_recover(&sh.inner);
+                if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
+                    inner.warning = warning.clone();
+                }
+            }
+            if live_auto {
+                let inner = lock_or_recover(&sh.inner);
+                if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
+                    return Err("connection cancelled".into());
+                }
+                // Restarting or failed while probing: the monitor reports that instead.
+                if inner.sup.as_ref().is_some_and(|s| s.state() != EngineState::Running) {
+                    return Ok(());
+                }
             }
             sh.set_status_ex(
                 ipc::State::Running,
@@ -2357,6 +3013,8 @@ fn start_engine_lifecycle(
                     inner.tcp_only = false;
                     inner.engine = None;
                     inner.sidecar_bins.clear();
+                    *lock_or_recover(&sh.auto) = None;
+                    sh.usage.end_session();
                 }
             }
             log_error!("connect failed after {:?}: {e}", t.elapsed());
@@ -2387,6 +3045,7 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
         inner.tcp_only = false;
         inner.engine = None;
         inner.sidecar_bins.clear();
+        *lock_or_recover(&sh.auto) = None;
         take_sessions(&mut inner)
     };
     drop(old);
@@ -2456,6 +3115,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             proxy_port: p.proxy_port,
             last_profile_id: p.last_profile_id.or(prev.last_profile_id),
             last_mode: p.last_mode.or(prev.last_mode),
+            last_group: p.last_group.or(prev.last_group),
             tun_stack,
             tun_ipv6: p.tun_ipv6,
         };
@@ -2563,7 +3223,29 @@ fn validate_routing_profile(p: &ipc::RoutingProfile) -> Result<(), String> {
             return Err("app path must be an absolute local path".into());
         }
     }
+    validate_groups(&p.split.groups)?;
     xsecure_core::validate_split(&p.split).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+const MAX_GROUPS: usize = 50;
+
+/// Group ids and names are labels only; errors never echo them. Entries are checked by
+/// `validate_split`.
+fn validate_groups(groups: &[ipc::NamedGroup]) -> Result<(), String> {
+    if groups.len() > MAX_GROUPS {
+        return Err("too many groups in a routing profile".into());
+    }
+    let mut seen = BTreeSet::new();
+    for g in groups {
+        if !valid_id(&g.id) || !seen.insert(g.id.as_str()) {
+            return Err("invalid or duplicate group id".into());
+        }
+        let len = g.name.trim().chars().count();
+        if len == 0 || len > 64 || g.name.chars().any(char::is_control) {
+            return Err("group name must be 1 to 64 characters without control characters".into());
+        }
+    }
     Ok(())
 }
 
@@ -2584,6 +3266,26 @@ fn validate_routing(r: &ipc::RoutingSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_groups_are_bounded_and_checked() {
+        let group = |id: &str, name: &str| ipc::NamedGroup {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            target: ipc::RouteTarget::Proxy,
+            domains: vec![],
+            ips: vec![],
+        };
+        assert!(validate_groups(&[group("a", "Work"), group("b", &"x".repeat(64))]).is_ok());
+        for bad in [group("a b", "n"), group("", "n"), group("a", "  "), group("a", "x\ny"), group("a", &"x".repeat(65))] {
+            assert!(validate_groups(&[bad]).is_err());
+        }
+        assert!(validate_groups(&[group("a", "n"), group("a", "m")]).is_err());
+        let many: Vec<_> = (0..MAX_GROUPS + 1).map(|i| group(&format!("g{i}"), "n")).collect();
+        assert!(validate_groups(&many).is_err());
+        assert!(validate_groups(&many[..MAX_GROUPS]).is_ok());
+    }
 
     #[test]
     fn write_watchdog_decision() {
@@ -2636,6 +3338,7 @@ mod tests {
                 geosite: vec![],
                 app_routes: vec![],
                 rule_groups: Default::default(),
+                groups: vec![],
             },
         }
     }
@@ -2728,18 +3431,39 @@ mod tests {
         assert!(errs.is_empty());
         assert_eq!(ids.len(), 2);
 
-        let target = build_target(
-            &st,
-            &ipc::ConnectParams { profile_id: AUTO_PROFILE_ID.into(), mode: ipc::Mode::Tun, group: None },
-        )
-        .unwrap();
+        let params = ipc::ConnectParams { profile_id: AUTO_PROFILE_ID.into(), mode: ipc::Mode::Tun, group: None };
+        let (target, auto) = build_target(&st, &params, &Mutex::default(), None).unwrap().resolve(None).unwrap();
+        assert!(auto.is_some_and(|a| !a.live && a.resolved.is_some() && a.members.len() == 1));
         match target {
             Target::Single(p) => assert_eq!(p.server, "cdn.example.com"),
-            Target::Group(_) | Target::Selector { .. } => {
+            Target::Selector { .. } => {
                 panic!("expected Xray sidecar fallback instead of info-banner sing-box group")
             }
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_builds_a_selector_even_for_one_server_and_honours_the_group() {
+        let tmp = std::env::temp_dir().join(format!("xsecure-auto-build-{}", store::new_id()));
+        let mut st = Store::open(tmp.clone()).unwrap();
+        let (ids, _, _) = st.import_links("trojan://pw@127.0.0.1:9?sni=a.example#A").unwrap();
+        let mut params = ipc::ConnectParams { profile_id: AUTO_PROFILE_ID.into(), mode: ipc::Mode::Tun, group: None };
+        let (target, auto) = build_target(&st, &params, &Mutex::default(), None).unwrap().resolve(None).unwrap();
+        assert!(matches!(target, Target::Selector { ref active_id, .. } if *active_id == ids[0]));
+        assert_eq!(auto.and_then(|a| a.resolved).map(|r| r.id), Some(ids[0].clone()));
+        params.group = Some("nothing here".into());
+        assert!(build_target(&st, &params, &Mutex::default(), None).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn probe_url_and_failure_classification() {
+        assert_eq!(percent_encode("https://www.gstatic.com/generate_204"), "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204");
+        assert!(server_failed("engine API: HTTP/1.1 503 Service Unavailable"));
+        assert!(server_failed("engine API: HTTP/1.0 504 Gateway Timeout"));
+        assert!(!server_failed("engine API: HTTP/1.1 404 Not Found"));
+        assert!(!server_failed("connection refused"));
     }
 
     #[test]

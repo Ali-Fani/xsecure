@@ -2,10 +2,13 @@
 
 import { createContext, useContext } from "react";
 import type { RouteTarget, SplitMode } from "@/lib/ipc";
+import type { NamedGroup } from "@/lib/ipc-types";
 import type { GroupKey } from "@/lib/split-helpers";
 import type { Rate } from "./layout";
 
-export type InspectorSection = "domains" | "geo" | "tester";
+export type InspectorSection = "domains" | "ips" | "geo" | "tester" | `group:${string}`;
+/** A section that has an add field. */
+export type AddSection = "domains" | "ips" | `group:${string}`;
 
 export interface SplitCanvasCtx {
   isRtl: boolean;
@@ -28,6 +31,9 @@ export interface SplitCanvasCtx {
   removeApps: (keys: string[]) => void;
   toggleExact: (key: string) => void;
   openInspector: (s: InspectorSection) => void;
+  /** Opens a rule section with its add field focused. */
+  addRule: (s: AddSection) => void;
+  updateNamedGroup: (id: string, patch: Partial<NamedGroup>) => void;
   t: (key: string) => string;
 }
 

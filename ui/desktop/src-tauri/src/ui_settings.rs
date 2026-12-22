@@ -37,6 +37,9 @@ pub struct UiSettings {
     pub auto_check_updates: bool,
     /// `"stable"` (default) or opt-in `"beta"`.
     pub update_channel: UpdateChannel,
+    /// True once the user picked a channel with the toggle. Until then a
+    /// pre-release build follows Beta (see [`resolve_update_channel`]).
+    pub update_channel_chosen: bool,
 }
 
 impl Default for UiSettings {
@@ -52,7 +55,20 @@ impl Default for UiSettings {
             sentry_enabled: false,
             auto_check_updates: true,
             update_channel: UpdateChannel::Stable,
+            update_channel_chosen: false,
         }
+    }
+}
+
+/// The channel that applies to a build of `version`, given the stored value.
+/// An explicit choice always wins; otherwise pre-release builds use Beta and
+/// stable builds keep what is stored.
+pub fn resolve_update_channel(stored: UpdateChannel, chosen: bool, version: &str) -> UpdateChannel {
+    let is_prerelease = version.split('+').next().is_some_and(|v| v.contains('-'));
+    if !chosen && is_prerelease {
+        UpdateChannel::Beta
+    } else {
+        stored
     }
 }
 
@@ -73,6 +89,23 @@ impl UiSettings {
             "light" | "dark" => theme,
             _ => "system".to_string(),
         };
+        self
+    }
+
+    /// Copy with the channel resolved for a build of `version`.
+    pub fn resolved_for(mut self, version: &str) -> Self {
+        self.update_channel =
+            resolve_update_channel(self.update_channel, self.update_channel_chosen, version);
+        self
+    }
+
+    /// Without an explicit choice an incoming channel is only the resolved
+    /// value echoed back, so keep what was stored.
+    pub fn keeping_unchosen_channel(mut self, stored: &Self) -> Self {
+        if !self.update_channel_chosen {
+            self.update_channel = stored.update_channel;
+            self.update_channel_chosen = stored.update_channel_chosen;
+        }
         self
     }
 
@@ -153,17 +186,25 @@ fn store() -> &'static Mutex<UiSettings> {
     STORE.get_or_init(|| Mutex::new(UiSettings::load_from(&settings_path())))
 }
 
+/// Version of this build; `bump-version.ps1 -Check` keeps it equal to
+/// `tauri.conf.json`.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Current settings, with the update channel resolved for this build.
 pub fn get() -> UiSettings {
-    store().lock().map(|g| g.clone()).unwrap_or_default()
+    store()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+        .resolved_for(APP_VERSION)
 }
 
 pub fn set(next: UiSettings) -> io::Result<UiSettings> {
-    let clean = next.normalized();
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    let clean = next.keeping_unchosen_channel(&guard).normalized();
     clean.save_to(&settings_path())?;
-    if let Ok(mut guard) = store().lock() {
-        *guard = clean.clone();
-    }
-    Ok(clean)
+    *guard = clean.clone();
+    Ok(clean.resolved_for(APP_VERSION))
 }
 
 #[cfg(test)]
@@ -193,6 +234,59 @@ mod tests {
         assert_eq!(fa.language, "fa");
         assert_eq!(fa.theme, "dark");
         assert!(fa.is_rtl());
+    }
+
+    #[test]
+    fn update_channel_resolution() {
+        use UpdateChannel::{Beta, Stable};
+        const ALPHA: &str = "0.2.0-alpha.2";
+        const STABLE: &str = "0.2.0";
+        // Alpha build, never chosen (legacy files always hold "stable").
+        assert_eq!(resolve_update_channel(Stable, false, ALPHA), Beta);
+        // Alpha build, explicit Stable.
+        assert_eq!(resolve_update_channel(Stable, true, ALPHA), Stable);
+        // Stable build, never chosen; build metadata is not a pre-release.
+        assert_eq!(resolve_update_channel(Stable, false, STABLE), Stable);
+        assert_eq!(resolve_update_channel(Stable, false, "0.2.0+build-7"), Stable);
+        // Stable build keeps a legacy Beta opt-in.
+        assert_eq!(resolve_update_channel(Beta, false, STABLE), Beta);
+    }
+
+    #[test]
+    fn unchosen_channel_is_not_persisted_by_unrelated_saves() {
+        let stored = UiSettings::default();
+        let mut incoming = stored.clone().resolved_for("0.2.0-alpha.2");
+        assert_eq!(incoming.update_channel, UpdateChannel::Beta);
+        incoming.theme = "dark".into();
+        let saved = incoming.keeping_unchosen_channel(&stored);
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(saved.update_channel, UpdateChannel::Stable);
+        assert!(!saved.update_channel_chosen);
+    }
+
+    #[test]
+    fn explicit_channel_choice_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "xsecure-ui-channel-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("ui-settings.json");
+        let chosen = UiSettings {
+            update_channel_chosen: true,
+            ..Default::default()
+        }
+        .keeping_unchosen_channel(&UiSettings::default());
+        chosen.save_to(&path).expect("save settings");
+        let loaded = UiSettings::load_from(&path).resolved_for("0.2.0-alpha.2");
+        assert!(loaded.update_channel_chosen);
+        assert_eq!(loaded.update_channel, UpdateChannel::Stable);
+
+        fs::write(&path, r#"{"update_channel":"beta"}"#).unwrap();
+        let legacy = UiSettings::load_from(&path);
+        assert!(!legacy.update_channel_chosen);
+        assert_eq!(legacy.resolved_for("0.2.0").update_channel, UpdateChannel::Beta);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

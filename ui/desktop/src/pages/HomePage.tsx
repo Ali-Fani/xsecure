@@ -19,17 +19,15 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { ServerPicker } from "@/components/ServerPicker";
+import { SignalBars } from "@/components/SignalBars";
 import { useApp } from "@/state/app-state";
 import { useI18n } from "@/i18n";
 import { formatBytes, formatDuration, formatRate, formatTemplate } from "@/lib/format";
 import type { Mode } from "@/lib/ipc";
+import { effectiveServerId, isAuto } from "@/lib/auto";
+import { AUTO_PROFILE_ID } from "@/lib/ipc-types";
+import { isStable } from "@/lib/quality";
 
 export function HomePage() {
   const { t } = useI18n();
@@ -44,14 +42,12 @@ export function HomePage() {
     updateInfo,
     setUpdateDialogOpen,
     selectedProfileId,
-    setSelectedProfileId,
     selectedMode,
     setSelectedMode,
     isUserMode,
     uptimeSeconds,
     connect,
     disconnect,
-    switchServer,
     upgradeToService,
     setPage,
   } = useApp();
@@ -64,12 +60,12 @@ export function HomePage() {
     isSwitching;
 
   // Strictly bind hero display to service's confirmed truth when connected.
-  const activeProfile = status.active_profile_id
-    ? profiles.find((p) => p.id === status.active_profile_id) ?? null
-    : null;
-  const selectorProfileId = isConnected
-    ? status.active_profile_id ?? ""
-    : selectedProfileId ?? profiles[0]?.id ?? "";
+  const serverId = effectiveServerId(status);
+  const activeProfile = serverId ? profiles.find((p) => p.id === serverId) ?? null : null;
+  const auto = isAuto(status);
+  const autoSelected = !status.active_profile_id && selectedProfileId === AUTO_PROFILE_ID;
+  const choosing = auto && status.state === "starting";
+  const quality = auto && isConnected ? status.quality ?? null : null;
 
   const stateLabel =
     status.state === "running"
@@ -83,14 +79,6 @@ export function HomePage() {
       : status.state === "failed"
       ? t("state_failed")
       : t("state_stopped");
-
-  const handleServerChange = (nextId: string) => {
-    if (isConnected) {
-      void switchServer(nextId);
-    } else {
-      setSelectedProfileId(nextId);
-    }
-  };
 
   const handleModeChange = (nextMode: Mode) => {
     if (isUserMode && nextMode === "tun") return;
@@ -165,7 +153,7 @@ export function HomePage() {
 
       {/* Hero Connection Card */}
       <Card
-        className={`overflow-hidden border transition-colors ${
+        className={`relative overflow-hidden border transition-colors ${
           isConnected
             ? "border-vpn/40 bg-gradient-to-br from-vpn/10 via-card to-card"
             : isSwitching
@@ -173,9 +161,10 @@ export function HomePage() {
             : "bg-card"
         }`}
       >
+        {choosing && <span className="progress-sweep" aria-hidden />}
         <CardContent className="p-6">
           <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
-            <div className="space-y-2 min-w-0">
+            <div className="min-w-0 flex-1 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
                   variant={
@@ -229,26 +218,68 @@ export function HomePage() {
                 )}
               </div>
 
-              <h1
-                data-testid="hero-server-name"
-                className="text-2xl font-bold tracking-tight truncate"
-              >
-                {activeProfile
-                  ? activeProfile.name
-                  : isConnected && status.active_profile_id
-                  ? status.active_profile_id
-                  : t("home_ready_to_connect")}
-              </h1>
+              <div className="flex h-8 min-w-0 items-center gap-2">
+                <h1
+                  key={choosing ? "choosing" : serverId ?? "none"}
+                  data-testid="hero-server-name"
+                  dir="auto"
+                  className="fade-in truncate rtl:text-right text-2xl font-bold tracking-tight"
+                  aria-live="polite"
+                >
+                  {choosing
+                    ? t("auto_finding")
+                    : activeProfile
+                    ? activeProfile.name
+                    : auto
+                    ? t("auto_name")
+                    : isConnected && status.active_profile_id
+                    ? status.active_profile_id
+                    : t("home_ready_to_connect")}
+                </h1>
+                {(auto || autoSelected) && (
+                  <Badge variant="vpn" data-testid="hero-auto-badge">
+                    <Sparkles className="h-3 w-3" />
+                    {t("auto_badge")}
+                  </Badge>
+                )}
+              </div>
 
-              <p className="text-sm text-muted-foreground truncate">
-                {activeProfile
-                  ? `${activeProfile.server}:${activeProfile.port} · ${activeProfile.protocol.toUpperCase()}${
-                      status.mode === "system_proxy" && status.proxy_port
-                        ? ` · 127.0.0.1:${status.proxy_port}`
-                        : ""
-                    }`
-                  : t("home_select_server")}
-              </p>
+              <div className="flex h-5 min-w-0 items-center gap-3 text-sm text-muted-foreground">
+                {auto && !choosing ? (
+                  <>
+                    <p className="min-w-0 truncate" data-testid="hero-auto-line">
+                      {status.auto_candidates != null && status.auto_candidates > 1
+                        ? formatTemplate(t("auto_best_of"), status.auto_candidates)
+                        : t("auto_chosen")}
+                      {quality && ` · ${formatTemplate(t("unit_ms"), quality.delay_ms)}`}
+                      {quality && (
+                        // The signal bars carry this word too, so it gives way on narrow windows.
+                        <span className="hidden lg:inline">
+                          {` · ${t(isStable(quality) ? "auto_stable" : "auto_unstable")}`}
+                        </span>
+                      )}
+                      {status.mode === "system_proxy" && status.proxy_port && (
+                        <bdi dir="ltr">{` · 127.0.0.1:${status.proxy_port}`}</bdi>
+                      )}
+                    </p>
+                    {quality && <SignalBars quality={quality} />}
+                  </>
+                ) : (
+                  <p className="truncate">
+                    {choosing
+                      ? t("auto_finding_sub")
+                      : activeProfile
+                      ? `${activeProfile.server}:${activeProfile.port} · ${activeProfile.protocol.toUpperCase()}${
+                          status.mode === "system_proxy" && status.proxy_port
+                            ? ` · 127.0.0.1:${status.proxy_port}`
+                            : ""
+                        }`
+                      : autoSelected
+                      ? t("auto_ready_sub")
+                      : t("home_select_server")}
+                  </p>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center gap-3 shrink-0">
@@ -274,7 +305,7 @@ export function HomePage() {
           </div>
 
           {/* Server Selector + Mode Selector */}
-          <div className="mt-6 grid gap-4 border-t pt-5 md:grid-cols-2">
+          <div className="mt-6 grid gap-4 border-t pt-5 lg:grid-cols-2">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
                 <span>{t("home_server")}</span>
@@ -286,22 +317,7 @@ export function HomePage() {
                 )}
               </div>
               {profiles.length > 0 ? (
-                <Select
-                  value={selectorProfileId}
-                  onValueChange={handleServerChange}
-                  disabled={isSwitching}
-                >
-                  <SelectTrigger aria-label={t("home_server")} data-testid="home-server-select">
-                    <SelectValue placeholder={t("home_pick_server")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {profiles.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        {p.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <ServerPicker disabled={isSwitching} />
               ) : (
                 <Button
                   variant="outline"
@@ -351,11 +367,11 @@ export function HomePage() {
               <p className="text-xs text-muted-foreground">{t("home_kpi_speed")}</p>
               <p className="text-lg font-semibold tabular-nums flex items-center gap-1.5">
                 <ArrowDown className="h-4 w-4 text-vpn" />
-                {formatRate(traffic.down_bps)}
+                <bdi dir="ltr">{formatRate(traffic.down_bps)}</bdi>
               </p>
               <p className="text-xs text-muted-foreground tabular-nums flex items-center gap-1">
                 <ArrowUp className="h-3 w-3 text-direct" />
-                {formatRate(traffic.up_bps)}
+                <bdi dir="ltr">{formatRate(traffic.up_bps)}</bdi>
               </p>
             </div>
             <Gauge className="h-5 w-5 text-muted-foreground/60" />
@@ -367,11 +383,15 @@ export function HomePage() {
             <div className="space-y-1">
               <p className="text-xs text-muted-foreground">{t("home_session_traffic")}</p>
               <p className="text-lg font-semibold tabular-nums">
-                {formatBytes((traffic.session_down ?? traffic.down_total) + (traffic.session_up ?? traffic.up_total))}
+                <bdi dir="ltr">
+                  {formatBytes((traffic.session_down ?? traffic.down_total) + (traffic.session_up ?? traffic.up_total))}
+                </bdi>
               </p>
               <p className="text-xs text-muted-foreground tabular-nums">
-                ↓ {formatBytes(traffic.session_down ?? traffic.down_total)} · ↑{" "}
-                {formatBytes(traffic.session_up ?? traffic.up_total)}
+                <bdi dir="ltr">
+                  ↓ {formatBytes(traffic.session_down ?? traffic.down_total)} · ↑{" "}
+                  {formatBytes(traffic.session_up ?? traffic.up_total)}
+                </bdi>
               </p>
             </div>
             <Activity className="h-5 w-5 text-muted-foreground/60" />
@@ -396,9 +416,19 @@ export function HomePage() {
             <div className="space-y-1">
               <p className="text-xs text-muted-foreground">{t("home_kpi_latency")}</p>
               <p className="text-lg font-semibold tabular-nums">
-                {isConnected && status.delay_ms != null ? `${status.delay_ms} ms` : "—"}
+                <bdi dir="ltr">
+                  {quality
+                    ? `${quality.delay_ms} ms`
+                    : isConnected && status.delay_ms != null
+                    ? `${status.delay_ms} ms`
+                    : "—"}
+                </bdi>
               </p>
-              <p className="text-xs text-muted-foreground">{t("home_delay_sub")}</p>
+              <p className="text-xs text-muted-foreground" data-testid="latency-sub">
+                {quality
+                  ? formatTemplate(t("latency_quality_sub"), quality.jitter_ms, quality.loss_pct)
+                  : t("home_delay_sub")}
+              </p>
             </div>
             <Shield className="h-5 w-5 text-muted-foreground/60" />
           </CardContent>
@@ -444,7 +474,9 @@ export function HomePage() {
                         </Badge>
                       </td>
                       <td className="py-2 text-end text-xs tabular-nums text-muted-foreground">
-                        ↓ {formatBytes(c.download)} / ↑ {formatBytes(c.upload)}
+                        <bdi dir="ltr">
+                          ↓ {formatBytes(c.download)} / ↑ {formatBytes(c.upload)}
+                        </bdi>
                       </td>
                     </tr>
                   ))}

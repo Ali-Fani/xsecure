@@ -85,9 +85,12 @@ export function UpdateDialog({
               {t("updates_current_version")}: {info.current_version}
             </span>
             <Badge variant={info.channel === "beta" ? "warning" : "default"}>
-              {info.channel === "beta"
-                ? t("updates_channel_beta")
-                : t("updates_channel_stable")}
+              {formatTemplate(
+                t("updates_channel_badge"),
+                info.channel === "beta"
+                  ? t("updates_channel_beta")
+                  : t("updates_channel_stable")
+              )}
             </Badge>
           </DialogDescription>
         </DialogHeader>

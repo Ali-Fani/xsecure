@@ -196,7 +196,7 @@ function ShellContent() {
         {page === "split" ? (
           <main className="flex min-h-0 flex-1 flex-col overflow-hidden p-0">{renderPage()}</main>
         ) : (
-          <main className="flex-1 overflow-y-auto p-6">
+          <main className="relative flex-1 overflow-y-auto p-6">
             <div className={`mx-auto ${page === "servers" ? "max-w-7xl" : "max-w-5xl"}`}>{renderPage()}</div>
           </main>
         )}

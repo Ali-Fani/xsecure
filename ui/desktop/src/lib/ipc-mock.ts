@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+import { AUTO_PROFILE_ID } from "./ipc-types";
 import type {
+  AppUsage,
   ApplyResult,
   BugReportResult,
   ConnectionInfo,
@@ -10,6 +12,7 @@ import type {
   ImportResult,
   LogEntry,
   Mode,
+  PathBytes,
   PingEntry,
   ProfileSummary,
   RefreshItem,
@@ -17,6 +20,7 @@ import type {
   RoutingProfile,
   RoutingSet,
   RunningAppInfo,
+  ServerQuality,
   ServiceInstallState,
   Settings,
   Status,
@@ -28,6 +32,7 @@ import type {
   UsageResetScope,
   UsageStats,
 } from "./ipc-types";
+import { bestRule } from "./mock-match";
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
   language: "en",
@@ -40,30 +45,162 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
   sentry_enabled: false,
   auto_check_updates: true,
   update_channel: "stable",
+  update_channel_chosen: false,
 };
 
+const MB = 1024 * 1024;
+
+const noPaths = (): PathBytes => ({ tunnel_up: 0, tunnel_down: 0, direct_up: 0, direct_down: 0 });
+
+function paths(tunnelMb: number, directMb: number): PathBytes {
+  return {
+    tunnel_up: Math.round(tunnelMb * MB * 0.14),
+    tunnel_down: Math.round(tunnelMb * MB * 0.86),
+    direct_up: Math.round(directMb * MB * 0.11),
+    direct_down: Math.round(directMb * MB * 0.89),
+  };
+}
+
+function addPaths(into: PathBytes, add: PathBytes) {
+  into.tunnel_up += add.tunnel_up;
+  into.tunnel_down += add.tunnel_down;
+  into.direct_up += add.direct_up;
+  into.direct_down += add.direct_down;
+}
+
+/** Sparse like the real service: some days are missing, and older ones have no `paths`. */
 function generateMockDaily(): DailyUsage[] {
   const days: DailyUsage[] = [];
-  const now = new Date();
+  const now = Date.now();
   for (let i = 29; i >= 0; i--) {
-    const d = new Date(now);
-    d.setDate(now.getDate() - i);
-    const iso = d.toISOString().slice(0, 10);
+    if (i === 3 || i === 11 || i === 12 || i === 22) continue;
+    const date = new Date(now - i * 86_400_000).toISOString().slice(0, 10);
     const wave = 0.55 + Math.sin(i * 0.7) * 0.35 + ((i * 17) % 10) * 0.04;
+    const up = Math.round(wave * 180 * MB);
+    const down = Math.round(wave * 920 * MB);
+    const share = 0.58 + ((i * 7) % 5) * 0.05;
     days.push({
-      date: iso,
-      up_bytes: Math.round(wave * 180 * 1024 * 1024),
-      down_bytes: Math.round(wave * 920 * 1024 * 1024),
+      date,
+      up_bytes: up,
+      down_bytes: down,
       duration_secs: Math.round(wave * 14400),
+      paths:
+        i > 17
+          ? undefined
+          : {
+              tunnel_up: Math.round(up * share),
+              tunnel_down: Math.round(down * share),
+              direct_up: Math.round(up * (0.96 - share)),
+              direct_down: Math.round(down * (0.96 - share)),
+            },
     });
   }
   return days;
 }
 
+/** [exe, session tunnel/direct MB, all-time tunnel/direct MB] */
+const MOCK_APPS: [string, number, number, number, number][] = [
+  ["chrome.exe", 212, 38, 9200, 2100],
+  ["telegram.exe", 41, 0, 3100, 40],
+  ["steam.exe", 0, 164, 120, 5600],
+  ["discord.exe", 36, 2, 1900, 90],
+  ["code.exe", 18, 9, 820, 430],
+  ["spotify.exe", 27, 0, 1250, 15],
+  ["msedge.exe", 6, 22, 310, 960],
+  ["firefox.exe", 12, 3, 640, 120],
+  ["onedrive.exe", 0, 14, 8, 740],
+  ["svchost.exe", 1, 8, 60, 390],
+  ["whatsapp.exe", 5, 1, 260, 45],
+  ["my-sync_tool.exe", 3, 2, 95, 70],
+  ["", 4, 3, 180, 150],
+  ["*other*", 2, 1, 140, 110],
+];
+
+function generateMockApps(): AppUsage[] {
+  return MOCK_APPS.map(([app, st, sd, at, ad]) => ({
+    app,
+    session: noPaths(),
+    last_7d: paths(st + at * 0.16, sd + ad * 0.16),
+    last_30d: paths(st + at * 0.55, sd + ad * 0.55),
+    all_time: paths(at, ad),
+  }));
+}
+
+/** A connected preview starts with some traffic already, so the session view isn't bare. */
+function seedSession(usage: UsageStats) {
+  const total = noPaths();
+  usage.by_app?.forEach((a) => {
+    const mock = MOCK_APPS.find(([app]) => app === a.app);
+    a.session = mock ? paths(mock[1], mock[2]) : noPaths();
+    addPaths(total, a.session);
+  });
+  if (usage.session_paths) usage.session_paths = total;
+  usage.session_up_bytes = Math.round((total.tunnel_up + total.direct_up) * 1.04);
+  usage.session_down_bytes = Math.round((total.tunnel_down + total.direct_down) * 1.04);
+  usage.session_duration_secs = 1260;
+}
+
+function sumPaths(apps: AppUsage[], range: "session" | "all_time"): PathBytes {
+  const sum = noPaths();
+  apps.forEach((a) => addPaths(sum, a[range]));
+  return sum;
+}
+
+/** A small share of bytes is left unidentified, as with very short real connections. */
+function generateMockUsage(): UsageStats {
+  const by_app = generateMockApps();
+  const all = sumPaths(by_app, "all_time");
+  return {
+    session_up_bytes: 0,
+    session_down_bytes: 0,
+    session_started_unix: null,
+    session_duration_secs: 0,
+    all_time_up_bytes: Math.round((all.tunnel_up + all.direct_up) * 1.04),
+    all_time_down_bytes: Math.round((all.tunnel_down + all.direct_down) * 1.04),
+    all_time_duration_secs: 184_320,
+    total_sessions: 42,
+    daily: generateMockDaily(),
+    by_profile: [
+      {
+        profile_id: "de-fra-01",
+        name: "Frankfurt #1 (VLESS Reality)",
+        up_bytes: 2_100_000_000,
+        down_bytes: 11_200_000_000,
+        duration_secs: 112_000,
+      },
+      {
+        profile_id: "nl-ams-02",
+        name: "Amsterdam #2 (Hysteria2)",
+        up_bytes: 1_010_000_000,
+        down_bytes: 5_400_000_000,
+        duration_secs: 54_200,
+      },
+      {
+        profile_id: "us-nyc-01",
+        name: "New York #1 (Xray)",
+        up_bytes: 210_000_000,
+        down_bytes: 940_000_000,
+        duration_secs: 18_120,
+      },
+    ],
+    session_paths: noPaths(),
+    all_time_paths: all,
+    by_app,
+  };
+}
+
+/** Pretend probe results used by Auto. Lower delay wins. */
+const MOCK_QUALITY: Record<string, ServerQuality> = {
+  "de-fra-01": { delay_ms: 82, jitter_ms: 9, loss_pct: 0 },
+  "nl-ams-02": { delay_ms: 96, jitter_ms: 14, loss_pct: 0 },
+  "us-nyc-01": { delay_ms: 188, jitter_ms: 42, loss_pct: 10 },
+  "tor-obfs4": { delay_ms: 640, jitter_ms: 120, loss_pct: 30 },
+};
+
 export class MockIpcBackend {
   hello: HelloResult = {
     protocol_version: 1,
-    service_version: "0.2.0-dev",
+    service_version: "0.2.2",
     runtime_mode: "privileged_daemon",
     capabilities: {
       tun: true,
@@ -204,44 +341,15 @@ export class MockIpcBackend {
   };
 
   uiSettings: UiSettings = { ...DEFAULT_UI_SETTINGS };
+  appVersion: string = __APP_VERSION__;
   serviceState: ServiceInstallState = "running";
   sentryConfigured = false;
   failNextSwitchFor: string | null = null;
 
-  usage: UsageStats = {
-    session_up_bytes: 0,
-    session_down_bytes: 0,
-    session_started_unix: null,
-    session_duration_secs: 0,
-    all_time_up_bytes: 4_820_000_000,
-    all_time_down_bytes: 26_340_000_000,
-    all_time_duration_secs: 184_320,
-    total_sessions: 42,
-    daily: generateMockDaily(),
-    by_profile: [
-      {
-        profile_id: "de-fra-01",
-        name: "Frankfurt #1 (VLESS Reality)",
-        up_bytes: 2_900_000_000,
-        down_bytes: 16_200_000_000,
-        duration_secs: 112_000,
-      },
-      {
-        profile_id: "nl-ams-02",
-        name: "Amsterdam #2 (Hysteria2)",
-        up_bytes: 1_510_000_000,
-        down_bytes: 8_400_000_000,
-        duration_secs: 54_200,
-      },
-      {
-        profile_id: "us-nyc-01",
-        name: "New York #1 (Xray)",
-        up_bytes: 410_000_000,
-        down_bytes: 1_740_000_000,
-        duration_secs: 18_120,
-      },
-    ],
-  };
+  usage: UsageStats = generateMockUsage();
+  /** How long "Finding the best server…" lasts in the browser preview. */
+  autoProbeMs = import.meta.env.MODE === "test" ? 0 : 1500;
+  private autoAttempt = 0;
 
   logs: LogEntry[] = [
     {
@@ -359,6 +467,7 @@ export class MockIpcBackend {
       this.usage.all_time_up_bytes += up;
       this.usage.all_time_down_bytes += down;
       this.usage.all_time_duration_secs += 1;
+      this.recordApps(up, down);
       this.emitTraffic();
     }, 1000);
   }
@@ -373,8 +482,90 @@ export class MockIpcBackend {
     this.emitTraffic();
   }
 
-  async connect(profileId: string, mode: Mode): Promise<void> {
-    const profile = this.profiles.find((p) => p.id === profileId);
+  /** Spread a second of traffic over two apps: one tunneled, one direct. */
+  private recordApps(up: number, down: number) {
+    const today = new Date().toISOString().slice(0, 10);
+    const tunnel = { tunnel_up: Math.round(up * 0.7), tunnel_down: Math.round(down * 0.7), direct_up: 0, direct_down: 0 };
+    const direct = { tunnel_up: 0, tunnel_down: 0, direct_up: Math.round(up * 0.28), direct_down: Math.round(down * 0.28) };
+    const targets: [string, PathBytes][] = [
+      ["chrome.exe", tunnel],
+      ["steam.exe", direct],
+    ];
+    for (const [name, add] of targets) {
+      const app = this.usage.by_app?.find((a) => a.app === name);
+      if (app) {
+        for (const range of [app.session, app.last_7d, app.last_30d, app.all_time]) addPaths(range, add);
+      }
+      if (this.usage.session_paths) addPaths(this.usage.session_paths, add);
+      if (this.usage.all_time_paths) addPaths(this.usage.all_time_paths, add);
+    }
+    let day = this.usage.daily.find((d) => d.date === today);
+    if (!day) {
+      day = { date: today, up_bytes: 0, down_bytes: 0, duration_secs: 0, paths: noPaths() };
+      this.usage.daily.push(day);
+    }
+    day.up_bytes += up;
+    day.down_bytes += down;
+    day.paths ??= noPaths();
+    addPaths(day.paths, tunnel);
+    addPaths(day.paths, direct);
+  }
+
+  private autoCandidates(group: string | null): ProfileSummary[] {
+    const score = (id: string) => MOCK_QUALITY[id]?.delay_ms ?? 300;
+    return this.profiles
+      .filter((p) => !group || p.group === group)
+      .sort((a, b) => score(a.id) - score(b.id));
+  }
+
+  private autoStatus(profile: ProfileSummary, count: number, group: string | null): Partial<Status> {
+    const quality = MOCK_QUALITY[profile.id] ?? { delay_ms: 120, jitter_ms: 18, loss_pct: 0 };
+    return {
+      active_profile_id: AUTO_PROFILE_ID,
+      resolved_profile_id: profile.id,
+      quality: { ...quality },
+      auto_candidates: count,
+      auto_group: group,
+      engine: profile.engine ?? "sing-box",
+      tcp_only: Boolean(profile.tcp_only),
+      delay_ms: quality.delay_ms,
+    };
+  }
+
+  /** Preview helper: what the service does when it moves to another server by itself. */
+  simulateAutoSwitch(reason: "auto_failover" | "auto_better" = "auto_failover"): void {
+    if (this.status.state !== "running" || this.status.active_profile_id !== AUTO_PROFILE_ID) return;
+    const group = this.status.auto_group ?? null;
+    const candidates = this.autoCandidates(group);
+    const next = candidates.find((p) => p.id !== this.status.resolved_profile_id);
+    if (!next) return;
+    this.status = { ...this.status, ...this.autoStatus(next, candidates.length, group), detail: reason };
+    this.emitStatus();
+  }
+
+  /** Preview helper: any unusual status, e.g. `{ engine: "openvpn" }`. */
+  simulateStatus(patch: Partial<Status>): void {
+    this.status = { ...this.status, ...patch };
+    this.emitStatus();
+  }
+
+  /** Preview helper: usage as an older service reports it (no paths, no apps). */
+  simulateOlderService(): void {
+    delete this.usage.session_paths;
+    delete this.usage.all_time_paths;
+    delete this.usage.by_app;
+    this.usage.daily.forEach((d) => delete d.paths);
+  }
+
+  resetMockUsage(): void {
+    this.usage = generateMockUsage();
+  }
+
+  async connect(profileId: string, mode: Mode, group?: string | null): Promise<void> {
+    const attempt = ++this.autoAttempt;
+    const auto = profileId === AUTO_PROFILE_ID;
+    const candidates = auto ? this.autoCandidates(group ?? null) : [];
+    const profile = auto ? candidates[0] : this.profiles.find((p) => p.id === profileId);
     if (!profile) throw new Error(`Profile not found: ${profileId}`);
     if (mode === "tun" && this.hello.runtime_mode === "user_mode") {
       throw new Error("TUN mode requires background service");
@@ -383,9 +574,18 @@ export class MockIpcBackend {
       ...this.status,
       state: "starting",
       detail: `Connecting to ${profile.name}…`,
+      active_profile_id: auto ? AUTO_PROFILE_ID : this.status.active_profile_id,
+      resolved_profile_id: null,
+      quality: null,
+      auto_group: auto ? group ?? null : null,
       mode,
     };
     this.emitStatus();
+    if (auto && this.autoProbeMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.autoProbeMs));
+      // Cancelled or superseded while probing.
+      if (attempt !== this.autoAttempt) return;
+    }
     const nowUnix = Math.floor(Date.now() / 1000);
     this.status = {
       state: "running",
@@ -398,21 +598,22 @@ export class MockIpcBackend {
       tcp_only: Boolean(profile.tcp_only),
       kill_switch_blocking: false,
       warning: null,
+      ...(auto ? this.autoStatus(profile, candidates.length, group ?? null) : {}),
     };
-    this.settings.last_profile_id = profile.id;
+    this.settings.last_profile_id = profileId;
+    this.settings.last_group = auto ? group ?? null : this.settings.last_group;
     this.settings.last_mode = mode;
     this.traffic.session_started_unix = nowUnix;
     this.usage.session_started_unix = nowUnix;
-    this.usage.session_up_bytes = 0;
-    this.usage.session_down_bytes = 0;
-    this.usage.session_duration_secs = 0;
     this.usage.total_sessions += 1;
+    seedSession(this.usage);
     this.pushLog("INFO", "service", `Connected to ${profile.name} (${mode})`);
     this.emitStatus();
     this.startTick();
   }
 
   async disconnect(): Promise<void> {
+    this.autoAttempt++;
     this.stopTick();
     this.status = {
       state: "stopped",
@@ -433,7 +634,9 @@ export class MockIpcBackend {
   }
 
   async switchServer(profileId: string): Promise<Status> {
-    const profile = this.profiles.find((p) => p.id === profileId);
+    const auto = profileId === AUTO_PROFILE_ID;
+    const candidates = auto ? this.autoCandidates(null) : [];
+    const profile = auto ? candidates[0] : this.profiles.find((p) => p.id === profileId);
     if (!profile) throw new Error(`Profile not found: ${profileId}`);
     const previous = { ...this.status };
     if (this.status.state !== "running") {
@@ -461,8 +664,13 @@ export class MockIpcBackend {
       tcp_only: Boolean(profile.tcp_only),
       delay_ms: 42 + Math.floor(Math.random() * 55),
       detail: `Connected to ${profile.name}`,
+      resolved_profile_id: null,
+      quality: null,
+      auto_candidates: null,
+      auto_group: null,
+      ...(auto ? this.autoStatus(profile, candidates.length, null) : {}),
     };
-    this.settings.last_profile_id = profile.id;
+    this.settings.last_profile_id = profileId;
     this.pushLog("INFO", "service", `Switched live to ${profile.name}`);
     this.emitStatus();
     return { ...this.status };
@@ -583,20 +791,8 @@ export class MockIpcBackend {
     }
     const matchedOut = active.split.mode === "Exclude" ? "direct" : "proxy";
     const defaultOut = active.split.mode === "Exclude" ? "proxy" : "direct";
-    const rg = active.split.rule_groups;
-    const domOut = rg?.domains?.target ? (rg.domains.target === "Proxy" ? "proxy" : "direct") : matchedOut;
-    const domainsOn = rg?.domains?.enabled !== false;
-    for (const d of domainsOn ? active.split.domains : []) {
-      if ("Exact" in d && trimmed === d.Exact.toLowerCase()) {
-        return { outbound: domOut, rule: `exact:${d.Exact}` };
-      }
-      if ("Suffix" in d && (trimmed === d.Suffix.toLowerCase() || trimmed.endsWith(`.${d.Suffix.toLowerCase()}`))) {
-        return { outbound: domOut, rule: `suffix:${d.Suffix}` };
-      }
-      if ("Keyword" in d && trimmed.includes(d.Keyword.toLowerCase())) {
-        return { outbound: domOut, rule: `keyword:${d.Keyword}` };
-      }
-    }
+    const best = bestRule(active.split, trimmed, matchedOut);
+    if (best) return best;
     if (trimmed.endsWith(".ir")) {
       return { outbound: matchedOut, rule: "geosite:ir" };
     }
@@ -607,6 +803,8 @@ export class MockIpcBackend {
   }
 
   async resetUsage(scope: UsageResetScope): Promise<UsageStats> {
+    if (this.usage.session_paths) this.usage.session_paths = noPaths();
+    this.usage.by_app?.forEach((a) => (a.session = noPaths()));
     if (scope === "session") {
       this.usage.session_up_bytes = 0;
       this.usage.session_down_bytes = 0;
@@ -623,12 +821,14 @@ export class MockIpcBackend {
       this.usage.total_sessions = 0;
       this.usage.daily = [];
       this.usage.by_profile = [];
+      if (this.usage.all_time_paths) this.usage.all_time_paths = noPaths();
+      if (this.usage.by_app) this.usage.by_app = [];
       this.traffic.session_up = 0;
       this.traffic.session_down = 0;
       this.traffic.all_time_up = 0;
       this.traffic.all_time_down = 0;
     }
-    return { ...this.usage, daily: [...this.usage.daily], by_profile: [...this.usage.by_profile] };
+    return structuredClone(this.usage);
   }
 
   async addSubscription(name: string, url: string, userAgent?: string): Promise<string> {
@@ -672,7 +872,7 @@ export class MockIpcBackend {
     if (channel === "beta") {
       return {
         available: true,
-        current_version: "0.2.0-alpha.1",
+        current_version: this.appVersion,
         latest_version: "0.2.0-beta.1",
         channel: "beta",
         pub_date: new Date().toISOString(),
@@ -682,8 +882,8 @@ export class MockIpcBackend {
     }
     return {
       available: false,
-      current_version: "0.2.0-alpha.1",
-      latest_version: "0.2.0-alpha.1",
+      current_version: this.appVersion,
+      latest_version: this.appVersion,
       channel: "stable",
       is_portable: false,
     };
@@ -695,3 +895,8 @@ export class MockIpcBackend {
 }
 
 export const mockBackend = new MockIpcBackend();
+
+// Lets the browser preview drive unusual states from the console.
+if (import.meta.env.DEV && typeof window !== "undefined") {
+  (window as unknown as { xsecureMock: MockIpcBackend }).xsecureMock = mockBackend;
+}

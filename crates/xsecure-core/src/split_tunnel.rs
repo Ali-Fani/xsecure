@@ -4,12 +4,20 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-pub use xsecure_ipc::{AppMatch, AppRoute, DomainMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};
+pub use xsecure_ipc::{AppMatch, AppRoute, DomainMatch, NamedGroup, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteMatch {
     pub outbound: String,
     pub rule: Option<String>,
+    /// Name of the named group whose entry decided the route.
+    pub group: Option<String>,
+}
+
+/// Enabled named groups that have entries and apply in this mode.
+pub(crate) fn active_groups(split: &SplitTunnel) -> impl Iterator<Item = &NamedGroup> {
+    let on = split.mode != SplitMode::Off;
+    split.groups.iter().filter(move |g| on && g.enabled && (!g.domains.is_empty() || !g.ips.is_empty()))
 }
 
 fn normalize_host(host: &str) -> (Option<IpAddr>, String) {
@@ -113,7 +121,105 @@ fn is_private_ip(ip: IpAddr) -> bool {
 }
 
 fn private_route() -> RouteMatch {
-    RouteMatch { outbound: "direct".into(), rule: Some("private".into()) }
+    RouteMatch { outbound: "direct".into(), rule: Some("private".into()), group: None }
+}
+
+/// The base lists alone: the first IP entry, else the first domain entry.
+fn match_base(split: &SplitTunnel, ip: Option<IpAddr>, norm: &str, matched_out: &'static str) -> Option<RouteMatch> {
+    let out_for = |g: &RuleGroup| match g.target {
+        Some(RouteTarget::Proxy) => "proxy",
+        Some(RouteTarget::Direct) => "direct",
+        None => matched_out,
+    };
+
+    if let Some(rule) = ip.and_then(|a| first_cidr_rule(split, a)) {
+        return Some(RouteMatch { outbound: out_for(&split.rule_groups.ips).into(), rule: Some(rule), group: None });
+    }
+
+    if split.rule_groups.domains.enabled {
+        let outbound = out_for(&split.rule_groups.domains);
+        for d in &split.domains {
+            if let Some((_, rule)) = domain_hit(d, norm) {
+                return Some(RouteMatch { outbound: outbound.into(), rule: Some(rule), group: None });
+            }
+        }
+    }
+    None
+}
+
+/// How specific `d` is for `norm` (exact > longer suffix > keyword/regex) and its rule label.
+fn domain_hit(d: &DomainMatch, norm: &str) -> Option<((u8, usize), String)> {
+    if norm.is_empty() {
+        return None;
+    }
+    match d {
+        DomainMatch::Exact(v) => {
+            let v_t = v.trim().trim_end_matches('.');
+            (!v_t.is_empty() && norm.eq_ignore_ascii_case(v_t)).then(|| ((3, v_t.len()), format!("exact:{v}")))
+        }
+        DomainMatch::Suffix(v) => {
+            let v_t = v.trim().trim_start_matches('.').trim_end_matches('.');
+            (!v_t.is_empty() && suffix_matches(norm, v_t)).then(|| ((2, v_t.len()), format!("suffix:{v}")))
+        }
+        DomainMatch::Keyword(v) => {
+            let v_t = v.trim();
+            (!v_t.is_empty() && contains_ascii_ci(norm, v_t)).then(|| ((1, 0), format!("keyword:{v}")))
+        }
+        // An invalid pattern cannot match (validation rejects it before any config is built).
+        DomainMatch::Regex(pat) => compile_domain_regex(pat)
+            .is_some_and(|re| re.is_match(norm))
+            .then(|| ((1, 0), format!("regex:{pat}"))),
+    }
+}
+
+/// Rank (class, length, is direct), rule label, target and group name of a matching entry.
+type Candidate<'a> = ((u8, usize, bool), String, RouteTarget, Option<&'a String>);
+
+/// Base lists and named groups together: the most specific entry wins, ties go direct.
+/// Mirrors `carve`. An IP destination is matched by IP entries only, a name by domain entries only.
+fn match_grouped(split: &SplitTunnel, ip: Option<IpAddr>, norm: &str, matched_out: &'static str) -> Option<RouteMatch> {
+    let target_of = |g: &RuleGroup| {
+        g.target.unwrap_or(if matched_out == "proxy" { RouteTarget::Proxy } else { RouteTarget::Direct })
+    };
+    let base_domains = split.domains.iter().filter(|_| split.rule_groups.domains.enabled);
+    let base_ips = split.ips.iter().filter(|_| split.rule_groups.ips.enabled);
+    let domains = base_domains
+        .map(|d| (d, target_of(&split.rule_groups.domains), None))
+        .chain(active_groups(split).flat_map(|g| g.domains.iter().map(move |d| (d, g.target, Some(&g.name)))));
+    let ips = base_ips
+        .map(|c| (c, target_of(&split.rule_groups.ips), None))
+        .chain(active_groups(split).flat_map(|g| g.ips.iter().map(move |c| (c, g.target, Some(&g.name)))));
+
+    let mut best: Option<Candidate> = None;
+    let mut offer = |rank: (u8, usize), label: String, target: RouteTarget, group| {
+        let rank = (rank.0, rank.1, target == RouteTarget::Direct);
+        if best.as_ref().is_none_or(|b| rank > b.0) {
+            best = Some((rank, label, target, group));
+        }
+    };
+    match ip {
+        Some(a) => {
+            for (c, target, group) in ips {
+                if ip_in_cidr(a, c)
+                    && let Some((_, _, len)) = crate::carve::parse_cidr(c)
+                {
+                    offer((0, usize::from(len)), format!("ip:{c}"), target, group);
+                }
+            }
+        }
+        None => {
+            for (d, target, group) in domains {
+                if let Some((rank, label)) = domain_hit(d, norm) {
+                    offer(rank, label, target, group);
+                }
+            }
+        }
+    }
+    best.map(|(_, rule, target, group)| RouteMatch {
+        outbound: if target == RouteTarget::Proxy { "proxy" } else { "direct" }.into(),
+        rule: Some(rule),
+        group: group.cloned(),
+    })
 }
 
 /// Evaluates how `host` (domain or IP literal, optionally with port/trailing dot) would be
@@ -125,7 +231,7 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         // Off has no user rules; the fixed private rule still applies.
         return match ip {
             Some(a) if is_private_ip(a) => private_route(),
-            _ => RouteMatch { outbound: "proxy".into(), rule: None },
+            _ => RouteMatch { outbound: "proxy".into(), rule: None, group: None },
         };
     }
     let (matched_out, default_out) = if split.mode == SplitMode::Exclude {
@@ -134,46 +240,10 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         ("proxy", "direct")
     };
 
-    let out_for = |g: &RuleGroup| match g.target {
-        Some(RouteTarget::Proxy) => "proxy",
-        Some(RouteTarget::Direct) => "direct",
-        None => matched_out,
-    };
-
-    if let Some(rule) = ip.and_then(|a| first_cidr_rule(split, a)) {
-        return RouteMatch { outbound: out_for(&split.rule_groups.ips).into(), rule: Some(rule) };
-    }
-
-    let matched_out = out_for(&split.rule_groups.domains);
-    if !norm.is_empty() && split.rule_groups.domains.enabled {
-        for d in &split.domains {
-            match d {
-                DomainMatch::Exact(v) => {
-                    let v_t = v.trim().trim_end_matches('.');
-                    if !v_t.is_empty() && norm.eq_ignore_ascii_case(v_t) {
-                        return RouteMatch { outbound: matched_out.into(), rule: Some(format!("exact:{v}")) };
-                    }
-                }
-                DomainMatch::Suffix(v) => {
-                    let v_t = v.trim().trim_start_matches('.').trim_end_matches('.');
-                    if !v_t.is_empty() && suffix_matches(&norm, v_t) {
-                        return RouteMatch { outbound: matched_out.into(), rule: Some(format!("suffix:{v}")) };
-                    }
-                }
-                DomainMatch::Keyword(v) => {
-                    let v_t = v.trim();
-                    if !v_t.is_empty() && contains_ascii_ci(&norm, v_t) {
-                        return RouteMatch { outbound: matched_out.into(), rule: Some(format!("keyword:{v}")) };
-                    }
-                }
-                DomainMatch::Regex(pat) => {
-                    // An invalid pattern cannot match (validation rejects it before any config is built).
-                    if compile_domain_regex(pat).is_some_and(|re| re.is_match(&norm)) {
-                        return RouteMatch { outbound: matched_out.into(), rule: Some(format!("regex:{pat}")) };
-                    }
-                }
-            }
-        }
+    let grouped = active_groups(split).next().is_some();
+    let user = if grouped { match_grouped(split, ip, &norm, matched_out) } else { match_base(split, ip, &norm, matched_out) };
+    if let Some(found) = user {
+        return found;
     }
 
     // `private` is dropped at validation/build (the fixed ip_is_private rule covers it), so it is not a geo list.
@@ -186,13 +256,13 @@ pub fn match_host(split: &SplitTunnel, host: &str) -> RouteMatch {
         .chain(split.geosite.iter().filter(|_| split.rule_groups.geo.enabled).map(|g| format!("geosite:{g}")))
         .collect();
     if !parts.is_empty() {
-        return RouteMatch { outbound: "unknown".into(), rule: Some(parts.join(",")) };
+        return RouteMatch { outbound: "unknown".into(), rule: Some(parts.join(",")), group: None };
     }
 
     if ip.is_some_and(is_private_ip) {
         return private_route();
     }
-    RouteMatch { outbound: default_out.into(), rule: None }
+    RouteMatch { outbound: default_out.into(), rule: None, group: None }
 }
 
 #[cfg(test)]
@@ -218,6 +288,7 @@ mod tests {
             geosite: vec!["category-ads-all".to_string()],
             app_routes: vec![],
             rule_groups: Default::default(),
+            groups: vec![],
         };
 
         let json = serde_json::to_string(&tunnel).expect("serialize");

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+pub mod auto_select;
+pub mod clash;
 pub mod log;
 pub mod platform;
 pub mod usage;
 #[cfg(windows)]
 pub mod ipc_server;
+#[cfg(windows)]
+pub mod quality;
 pub mod store;
 #[cfg(windows)]
 pub mod routes;

@@ -238,12 +238,19 @@ fn e2e_or_skip() -> bool {
     false
 }
 
-/// A hung test must fail, not block CI forever.
+/// A hung test must fail, not block CI forever. Disarmed when the test's thread ends, so a short
+/// limit cannot kill a longer test that is still running.
 fn watchdog(secs: u64) {
+    thread_local! {
+        static ALIVE: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    }
+    let (alive, ended) = std::sync::mpsc::channel::<()>();
+    ALIVE.set(Some(alive));
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(secs));
-        eprintln!("watchdog: test exceeded {secs}s");
-        std::process::exit(3);
+        if ended.recv_timeout(std::time::Duration::from_secs(secs)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("watchdog: test exceeded {secs}s");
+            std::process::exit(3);
+        }
     });
 }
 
@@ -494,6 +501,7 @@ fn killswitch_wiring() {
         geosite: vec![],
         app_routes: vec![],
         rule_groups: Default::default(),
+        groups: vec![],
     })
     .unwrap();
     c.call("routing.set", json!({ "routing": [{ "id": "all-direct", "name": "d", "split": split }], "active": "all-direct" })).unwrap();
@@ -834,6 +842,72 @@ fn profiles_urltest_e2e() {
 }
 
 #[test]
+fn quality_check_e2e() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(400);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("state");
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    // Set XSECURE_QUALITY_LINK to a share link of a working server to see real reports.
+    let real = std::env::var("XSECURE_QUALITY_LINK").ok();
+    let link = real.clone().unwrap_or_else(|| "trojan://pw@127.0.0.1:9?sni=example.com#t".into());
+    let id = c.call("profiles.import", json!({ "text": link })).unwrap()["added"][0].as_str().unwrap().to_string();
+
+    assert!(c.call("quality.start", json!({ "ids": ["a/b"] })).is_err());
+    c.call("quality.start", json!({ "ids": ["unknownid", id] })).unwrap();
+    assert!(c.call("quality.start", json!({ "ids": [id] })).is_err(), "one check at a time");
+    let res = loop {
+        let s = c.call("quality.status", json!({})).unwrap();
+        if s["running"] == false {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    assert_eq!((&res["done"], &res["total"]), (&json!(2), &json!(2)), "{res}");
+    assert_eq!(res["results"][0]["error"], "unknown profile");
+    let entry = &res["results"][1];
+    assert_eq!(entry["id"], id);
+    if real.is_some() {
+        assert!(entry["error"].is_null(), "{entry}");
+        for (name, r) in entry["reports"].as_object().unwrap() {
+            let raw = &r["raw_metrics"];
+            eprintln!(
+                "{name}: {} {} median={} games={} warnings={}",
+                r["tier"], r["final_score"], raw["network"]["median_ms"],
+                raw["network"]["games"].as_array().map_or(0, Vec::len), r["warnings"]
+            );
+        }
+    } else {
+        assert_eq!(entry["error"], "server did not respond", "{entry}");
+    }
+
+    // A stopped check leaves nothing running.
+    c.call("quality.start", json!({ "ids": [id] })).unwrap();
+    c.call("quality.cancel", json!({})).unwrap();
+    while c.call("quality.status", json!({})).unwrap()["running"] == true {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(state.join("run"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with("quality-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover quality dirs: {leftovers:?}");
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
 fn live_apply_domain_edits_and_route_match() {
     if !e2e_or_skip() {
         return;
@@ -940,6 +1014,39 @@ fn live_apply_domain_edits_and_route_match() {
     c.events.clear();
     let user_proxy = std::fs::read_to_string(state.join("run").join("user-proxy.json")).unwrap();
     assert!(user_proxy.contains("\"ir\""), "{user_proxy}");
+
+    // Adding, retargeting and disabling a named group apply live.
+    let grouped = |enabled: bool, target: &str| {
+        json!({
+            "id": "r1",
+            "name": "Include",
+            "split": {
+                "mode": "Include", "apps": [], "ips": [], "domains": [{"Suffix": "ir"}], "geoip": [], "geosite": [],
+                "groups": [{
+                    "id": "g1", "name": "Work", "enabled": enabled, "target": target,
+                    "domains": [{"Suffix": "work.ir"}]
+                }]
+            }
+        })
+    };
+    let run_file = |name: &str| std::fs::read_to_string(state.join("run").join(name)).unwrap();
+    assert_eq!(c.call("routing.upsert", grouped(true, "Direct")).unwrap()["applied"], "live");
+    assert!(run_file("user-direct.json").contains("work.ir"));
+    let m3 = c.call("routing.match", json!({ "host": "a.work.ir" })).unwrap();
+    assert_eq!((m3["outbound"].as_str(), m3["group"].as_str()), (Some("direct"), Some("Work")), "{m3}");
+    assert_eq!(c.call("routing.upsert", grouped(true, "Proxy")).unwrap()["applied"], "live");
+    assert!(run_file("user-proxy.json").contains("work.ir"));
+    assert!(!run_file("user-direct.json").contains("work.ir"));
+    assert_eq!(c.call("routing.upsert", grouped(false, "Proxy")).unwrap()["applied"], "live");
+    assert!(!run_file("user-proxy.json").contains("work.ir"));
+    let m4 = c.call("routing.match", json!({ "host": "a.work.ir" })).unwrap();
+    assert!(m4.get("group").is_none(), "{m4}");
+    // Editing base domains keeps the groups.
+    c.call("routing.add_domains", json!({ "domains": [{"Suffix": "example.net"}] })).unwrap();
+    assert_eq!(c.call("routing.list", json!({})).unwrap()["routing"][0]["split"]["groups"][0]["name"], "Work");
+    let mut bad = grouped(true, "Proxy");
+    bad["split"]["groups"][0]["name"] = json!("   ");
+    assert!(c.call("routing.upsert", bad).is_err());
 
     // Engine settings change (remote_dns) -> restarting -> running.
     let dns_chg = c
@@ -1122,4 +1229,337 @@ fn m3a_amneziawg_and_openconnect_profiles() {
 
     handle.stop();
     t.join().unwrap();
+}
+
+// ---- automatic server selection ---------------------------------------------------------------
+
+/// A second sing-box acting as a local shadowsocks server; only this child is ever killed.
+struct LocalServer {
+    child: std::process::Child,
+    /// Kill-on-close, so the server dies with the test process even without `Drop`.
+    _job: std::os::windows::io::OwnedHandle,
+    port: u16,
+    dir: PathBuf,
+}
+
+impl LocalServer {
+    fn start() -> Self {
+        let port = free_port();
+        let dir = tmp("server");
+        let cfg = json!({
+            "log": { "disabled": true },
+            "inbounds": [{ "type": "shadowsocks", "listen": "127.0.0.1", "listen_port": port,
+                "method": "aes-128-gcm", "password": "xsecure-test" }],
+            "outbounds": [{ "type": "direct" }]
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let child = std::process::Command::new(engine_dir().join("sing-box.exe"))
+            .args(["run", "-c"])
+            .arg(dir.join("config.json"))
+            .arg("-D")
+            .arg(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = kill_on_close_job(&child);
+        for _ in 0..100 {
+            if reach(&format!("127.0.0.1:{port}")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Self { child, _job: job, port, dir }
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for LocalServer {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn kill_on_close_job(child: &std::process::Child) -> std::os::windows::io::OwnedHandle {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: plain Win32 calls; the returned job handle is owned exactly once.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        assert!(!job.is_null());
+        let job = OwnedHandle::from_raw_handle(job);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = size_of_val(&info) as u32;
+        let class = JobObjectExtendedLimitInformation;
+        assert_ne!(SetInformationJobObject(job.as_raw_handle(), class, &info as *const _ as *const _, size), 0);
+        assert_ne!(AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()), 0);
+        job
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Latency check target on this machine, so the tests need no internet.
+fn http_204() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}/generate_204")
+}
+
+/// A server that accepts connections and never answers, so its probe runs into the timeout.
+fn silent_server() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let _held: Vec<_> = listener.incoming().flatten().collect();
+    });
+    port
+}
+
+fn add_server(c: &mut Conn, port: u16) -> String {
+    // userinfo = base64("aes-128-gcm:xsecure-test")
+    let link = format!("ss://YWVzLTEyOC1nY206eHNlY3VyZS10ZXN0@127.0.0.1:{port}#local-{port}");
+    c.call("profiles.import", json!({ "text": link })).unwrap()["added"][0].as_str().unwrap().to_string()
+}
+
+/// The member the engine itself says the selector is on.
+fn engine_now(state: &std::path::Path) -> String {
+    let cfg: Value = serde_json::from_slice(&std::fs::read(state.join("run").join("config.json")).unwrap()).unwrap();
+    let api = &cfg["experimental"]["clash_api"];
+    let mut s = std::net::TcpStream::connect(api["external_controller"].as_str().unwrap()).unwrap();
+    let req = format!("GET /proxies/proxy HTTP/1.0\r\nAuthorization: Bearer {}\r\n\r\n", api["secret"].as_str().unwrap());
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    std::io::Read::read_to_string(&mut s, &mut resp).unwrap();
+    let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    body["now"].as_str().unwrap().trim_start_matches("p-").to_string()
+}
+
+struct AutoRig {
+    c: Conn,
+    pipe: String,
+    state: PathBuf,
+    handle: xsecure_service::ipc_server::ServerHandle,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl AutoRig {
+    fn new() -> Self {
+        let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+        let state = tmp("state");
+        let config = Config::privileged(pipe.clone(), true, engine_dir()).with_probe_url(&http_204());
+        let server = Server::new(Store::open(state.clone()).unwrap(), config).unwrap();
+        let handle = server.handle();
+        let thread = std::thread::spawn(move || server.run().unwrap());
+        let mut c = Conn::open(&pipe);
+        c.hello();
+        Self { c, pipe, state, handle, thread }
+    }
+
+    fn connect(&mut self, id: &str) -> Value {
+        self.c.call("connect", json!({ "profile_id": id, "mode": "system_proxy" })).unwrap();
+        self.c.call("status", json!({})).unwrap()
+    }
+
+    fn switch(&mut self, id: &str) -> Value {
+        self.c.call("server.switch", json!({ "profile_id": id, "flush_connections": true })).unwrap()
+    }
+
+    fn finish(mut self) {
+        self.c.call("disconnect", json!({})).unwrap();
+        self.handle.stop();
+        self.thread.join().unwrap();
+    }
+}
+
+fn assert_manual(st: &Value, id: &str) {
+    assert_eq!(st["active_profile_id"], id, "{st}");
+    for k in ["resolved_profile_id", "quality", "auto_candidates", "auto_group"] {
+        assert!(st.get(k).is_none(), "{k} in manual mode: {st}");
+    }
+}
+
+#[test]
+fn auto_picks_a_working_server_and_fails_over() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(150);
+    let mut a = LocalServer::start();
+    let mut b = LocalServer::start();
+    let mut rig = AutoRig::new();
+    add_server(&mut rig.c, free_port());
+
+    // Nothing answers: still running, on the starting server, with a warning.
+    let st = rig.connect("__auto__");
+    assert_eq!(st["state"], "running", "{st}");
+    assert!(st["warning"].as_str().is_some_and(|w| w.contains("no server answered")), "{st}");
+    assert!(st["resolved_profile_id"].is_string() && st.get("quality").is_none(), "{st}");
+    rig.c.call("disconnect", json!({})).unwrap();
+    let sessions = rig.c.call("usage.get", json!({})).unwrap()["total_sessions"].as_u64().unwrap();
+
+    add_server(&mut rig.c, free_port());
+    let id_a = add_server(&mut rig.c, a.port);
+    let from = rig.c.events.len();
+    let st = rig.connect("__auto__");
+    assert_eq!(st["state"], "running", "{st}");
+    assert_eq!(st["active_profile_id"], "__auto__");
+    assert_eq!(st["resolved_profile_id"], id_a.as_str(), "{st}");
+    assert_eq!(st["auto_candidates"], 3);
+    assert_eq!(st["quality"]["loss_pct"], 0, "{st}");
+    assert!(st.get("warning").is_none(), "{st}");
+    assert_eq!(engine_now(&rig.state), id_a);
+    for e in &rig.c.events[from..] {
+        if e["event"] == "state" && e["data"]["state"] == "starting" {
+            assert!(e["data"].get("resolved_profile_id").is_none(), "{e}");
+            assert_eq!(e["data"]["auto_candidates"], 3, "{e}");
+        }
+    }
+    // Probing is part of the one session, and nothing is filed under the Auto placeholder.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let usage = rig.c.call("usage.get", json!({})).unwrap();
+    assert_eq!(usage["total_sessions"], sessions + 1, "{usage}");
+    assert!(!usage["by_profile"].to_string().contains("__auto__"), "{usage}");
+    rig.c.call("disconnect", json!({})).unwrap();
+
+    let id_b = add_server(&mut rig.c, b.port);
+    let st = rig.connect("__auto__");
+    let first = st["resolved_profile_id"].as_str().unwrap().to_string();
+    let other = if first == id_a {
+        a.kill();
+        id_b
+    } else {
+        assert_eq!(first, id_b, "{st}");
+        b.kill();
+        id_a
+    };
+    let from = rig.c.events.len();
+    let ev = rig.c.wait_event(from, |e| e["event"] == "state" && e["data"]["detail"] == "auto_failover");
+    assert_eq!(ev["data"]["resolved_profile_id"], other.as_str(), "{ev}");
+    assert_eq!(ev["data"]["state"], "running");
+    let st = rig.c.call("status", json!({})).unwrap();
+    assert_eq!(st["resolved_profile_id"], other.as_str(), "{st}");
+    assert_eq!(st["detail"], "", "the reason must not be stored: {st}");
+    assert_eq!(engine_now(&rig.state), other);
+    rig.finish();
+}
+
+#[test]
+fn manual_switch_leaves_auto_and_auto_can_be_entered_again() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(90);
+    let (a, b, c_srv) = (LocalServer::start(), LocalServer::start(), LocalServer::start());
+    let mut rig = AutoRig::new();
+    let id_a = add_server(&mut rig.c, a.port);
+    let id_b = add_server(&mut rig.c, b.port);
+    let st = rig.connect("__auto__");
+    let resolved = st["resolved_profile_id"].as_str().unwrap().to_string();
+    let manual = if resolved == id_a { id_b.clone() } else { id_a.clone() };
+
+    let st = rig.switch(&manual);
+    assert_manual(&st, &manual);
+    assert_eq!(engine_now(&rig.state), manual);
+    assert_manual(&rig.c.call("status", json!({})).unwrap(), &manual);
+    assert!(rig.c.call("settings.get", json!({})).unwrap().get("last_group").is_none());
+
+    // Live: the running selector already holds every server.
+    let from = rig.c.events.len();
+    let st = rig.switch("__auto__");
+    assert_eq!((st["active_profile_id"].as_str(), st["state"].as_str()), (Some("__auto__"), Some("running")), "{st}");
+    assert_eq!(st["auto_candidates"], 2, "{st}");
+    assert!(rig.c.events[from..].iter().all(|e| e["data"]["state"] != "switching"), "not live");
+    assert_eq!(rig.switch("__auto__")["active_profile_id"], "__auto__");
+    assert_manual(&rig.switch(&id_a), &id_a);
+
+    // A server the selector does not have: rebuilt through the slow path.
+    add_server(&mut rig.c, c_srv.port);
+    let from = rig.c.events.len();
+    let st = rig.switch("__auto__");
+    assert_eq!((st["state"].as_str(), st["auto_candidates"].as_u64()), (Some("running"), Some(3)), "{st}");
+    assert!(st["quality"].is_object(), "{st}");
+    assert!(rig.c.events[from..].iter().any(|e| e["data"]["state"] == "switching"));
+    assert_eq!(Some(engine_now(&rig.state).as_str()), st["resolved_profile_id"].as_str());
+    assert_eq!(rig.c.call("usage.get", json!({})).unwrap()["total_sessions"], 1);
+    rig.finish();
+}
+
+/// sing-box restores the last selector choice from `cache.db` and ignores the configured default.
+#[test]
+fn reconnecting_uses_the_requested_server_not_the_cached_one() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(60);
+    let mut rig = AutoRig::new();
+    let id_a = add_server(&mut rig.c, free_port());
+    let id_b = add_server(&mut rig.c, free_port());
+    rig.connect(&id_a);
+    rig.switch(&id_b);
+    assert_eq!(engine_now(&rig.state), id_b);
+    rig.c.call("disconnect", json!({})).unwrap();
+    rig.connect(&id_a);
+    assert_eq!(engine_now(&rig.state), id_a);
+    rig.finish();
+}
+
+#[test]
+fn auto_probing_can_be_cancelled_quickly() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(60);
+    let mut rig = AutoRig::new();
+    add_server(&mut rig.c, silent_server());
+    add_server(&mut rig.c, silent_server());
+
+    let pipe = rig.pipe.clone();
+    let bg = std::thread::spawn(move || {
+        let mut c = Conn::open(&pipe);
+        c.hello();
+        c.call("connect", json!({ "profile_id": "__auto__", "mode": "system_proxy" }))
+    });
+    // Wait for the engine itself, which can take seconds to spawn on a busy machine; probing the
+    // silent servers then goes on for the whole settle budget.
+    let engine_up = || {
+        let cfg = std::fs::read(rig.state.join("run").join("config.json")).ok()?;
+        let cfg: Value = serde_json::from_slice(&cfg).ok()?;
+        cfg["experimental"]["clash_api"]["external_controller"].as_str().map(reach)
+    };
+    while engine_up() != Some(true) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let st = rig.c.call("status", json!({})).unwrap();
+    assert_eq!(st["state"], "starting", "still probing: {st}");
+    assert!(st.get("resolved_profile_id").is_none(), "{st}");
+    let t0 = std::time::Instant::now();
+    rig.c.call("disconnect", json!({})).unwrap();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2), "disconnect took {:?}", t0.elapsed());
+    assert!(bg.join().unwrap().is_err());
+    let st = rig.c.call("status", json!({})).unwrap();
+    assert_eq!(st["state"], "stopped", "{st}");
+    assert_eq!(rig.c.call("usage.get", json!({})).unwrap()["session_duration_secs"], 0);
+    rig.finish();
 }
