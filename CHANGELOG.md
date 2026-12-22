@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- The update dialog now shows what changed in the new version instead of only its number.
+
 ## [0.2.0-alpha.4] - 2026-12-22
 
 Component versions: `service 0.2.3`, `ui 0.2.3`, `extension 0.2.0`.

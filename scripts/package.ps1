@@ -383,7 +383,11 @@ if (-not $PortableOnly) {
                 throw "Ed25519 signature file is empty: $sigPath"
             }
 
-            $notesText = if ($ReleaseNotes.Trim() -ne '') { $ReleaseNotes } else { "XSecure v$releaseVer" }
+            $notesText = $ReleaseNotes.Trim()
+            if ($notesText -eq '') {
+                $notesText = [string](& (Join-Path $PSScriptRoot 'changelog-notes.ps1') -Version $releaseVer)
+            }
+            if ($notesText -eq '') { $notesText = "XSecure v$releaseVer" }
             $pubDate   = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
             $msiName   = [System.IO.Path]::GetFileName($msiOut)
             $msiUrl    = "https://github.com/Ali-Fani/xsecure/releases/download/v$releaseVer/$msiName"
