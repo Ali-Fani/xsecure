@@ -382,6 +382,21 @@ async fn ipc_profiles_urltest(
 }
 
 #[tauri::command]
+async fn ipc_quality_start(bridge: State<'_, Arc<IpcBridge>>, ids: Vec<String>) -> Result<Value, String> {
+    call_bridge(&bridge, "quality.start", json!({ "ids": ids })).await
+}
+
+#[tauri::command]
+async fn ipc_quality_status(bridge: State<'_, Arc<IpcBridge>>) -> Result<Value, String> {
+    call_bridge(&bridge, "quality.status", json!({})).await
+}
+
+#[tauri::command]
+async fn ipc_quality_cancel(bridge: State<'_, Arc<IpcBridge>>) -> Result<Value, String> {
+    call_bridge(&bridge, "quality.cancel", json!({})).await
+}
+
+#[tauri::command]
 async fn ipc_connections_list(bridge: State<'_, Arc<IpcBridge>>) -> Result<Value, String> {
     call_bridge(&bridge, "connections.list", json!({})).await
 }
@@ -827,6 +842,9 @@ fn main() {
             ipc_profiles_export,
             ipc_profiles_ping,
             ipc_profiles_urltest,
+            ipc_quality_start,
+            ipc_quality_status,
+            ipc_quality_cancel,
             ipc_connections_list,
             ipc_routing_list,
             ipc_routing_upsert,

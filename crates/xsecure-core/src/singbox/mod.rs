@@ -896,3 +896,51 @@ pub fn build_urltest_config(
     }
     Ok(cfg)
 }
+
+/// One profile to probe and the loopback port that reaches it.
+pub struct ProbeInbound<'a> {
+    pub id: &'a str,
+    pub profile: &'a Profile,
+    pub port: u16,
+}
+
+/// Temporary instance for quality checks: one authenticated loopback `mixed` inbound per profile,
+/// each routed only to that profile. Split-tunnel rules do not apply, and probe targets are
+/// resolved through the profile's own outbound.
+pub fn build_probe_config(
+    targets: &[ProbeInbound<'_>],
+    user: &str,
+    password: &str,
+    remote_dns: &str,
+    clash_api_port: u16,
+    clash_api_secret: &str,
+    log_path: &str,
+) -> Result<Value, BuildError> {
+    non_empty(user, "probe user")?;
+    non_empty(password, "probe password")?;
+    let refs: Vec<(&str, &Profile)> = targets.iter().map(|t| (t.id, t.profile)).collect();
+    let mut cfg = build_urltest_config(&refs, clash_api_port, clash_api_secret, log_path)?;
+
+    let mut inbounds = Vec::with_capacity(targets.len());
+    let mut rules = Vec::with_capacity(targets.len());
+    let mut servers = vec![json!({"type": "local", "tag": "local"})];
+    let mut dns_rules = Vec::new();
+    for t in targets {
+        let (inbound, out, dns) = (format!("in-{}", t.id), format!("p-{}", t.id), format!("dns-{}", t.id));
+        inbounds.push(json!({
+            "type": "mixed", "tag": inbound, "listen": "127.0.0.1", "listen_port": t.port,
+            "users": [{"username": user, "password": password}],
+        }));
+        servers.push(dns_server(remote_dns, &dns, Some(&out))?);
+        dns_rules.push(json!({"inbound": [inbound], "action": "route", "server": dns}));
+        // A WireGuard endpoint carries IP packets, so names are resolved here, through its own tunnel.
+        if matches!(outbound::build_tagged(t.profile, &out)?, Proxy::Endpoint(_)) {
+            rules.push(json!({"inbound": [inbound], "action": "resolve", "server": dns}));
+        }
+        rules.push(json!({"inbound": [inbound], "action": "route", "outbound": out}));
+    }
+    cfg["inbounds"] = json!(inbounds);
+    cfg["route"]["rules"] = json!(rules);
+    cfg["dns"] = json!({"servers": servers, "rules": dns_rules, "final": "local"});
+    Ok(cfg)
+}

@@ -41,6 +41,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { QrCodeModal } from "@/components/QrCodeModal";
+import { QualityBadge } from "@/components/servers/QualityBadge";
+import { QualityBar } from "@/components/servers/QualityBar";
+import { QualityDrawer } from "@/components/servers/QualityDrawer";
+import type { QualityProfile } from "@/lib/quality";
+import { useQuality } from "@/lib/useQuality";
 import { useApp } from "@/state/app-state";
 import { useI18n } from "@/i18n";
 import { ipc, type PingEntry, type ProfileSummary } from "@/lib/ipc";
@@ -49,7 +54,7 @@ import { engineDisplayName, formatTemplate } from "@/lib/format";
 export const GROUP_ALL = "__all__";
 export const GROUP_MANUAL = "__manual__";
 
-type SortKey = "default" | "ping" | "name" | "protocol";
+type SortKey = "default" | "quality" | "ping" | "name" | "protocol";
 
 export function latencyClass(ms: number): string {
   if (ms < 150) return "text-vpn";
@@ -100,6 +105,29 @@ export function ServersListTab({
   const [testing, setTesting] = useState(false);
   const [qrState, setQrState] = useState({ open: false, title: "", link: "" });
   const [removeTarget, setRemoveTarget] = useState<ProfileSummary | null>(null);
+  const [useCase, setUseCase] = useState<QualityProfile>("Balanced");
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const { state: quality, byId, error: qualityError, start, cancel } = useQuality();
+  const qualityOf = (id: string) => byId.get(id)?.reports[useCase];
+  const hasScores = quality.results.some((r) => !r.error);
+
+  const best = profiles
+    .flatMap((p) => {
+      const report = qualityOf(p.id);
+      return report ? [{ id: p.id, name: p.name, report }] : [];
+    })
+    .sort((a, b) => b.report.final_score - a.report.final_score)[0] ?? null;
+
+  const handleScore = async () => {
+    await start(profiles.map((p) => p.id));
+    setSort("quality");
+  };
+
+  const choose = (id: string) => {
+    if (status.state === "running") void switchServer(id);
+    else setSelectedProfileId(id);
+  };
+  const detailProfile = profiles.find((p) => p.id === detailId);
 
   const groupNames = useMemo(() => {
     const set = new Set<string>();
@@ -130,7 +158,11 @@ export function ServersListTab({
     const sorted = [...list];
     if (sort === "name") sorted.sort((a, b) => a.name.localeCompare(b.name));
     else if (sort === "protocol") sorted.sort((a, b) => a.protocol.localeCompare(b.protocol));
-    else if (sort === "ping") {
+    else if (sort === "quality") {
+      const key = (p: ProfileSummary) =>
+        quality.results.find((r) => r.id === p.id)?.reports[useCase]?.final_score ?? -1;
+      sorted.sort((a, b) => key(b) - key(a));
+    } else if (sort === "ping") {
       const key = (p: ProfileSummary) => {
         const e = pings[p.id];
         return e && !e.error && e.ms != null ? e.ms : Number.POSITIVE_INFINITY;
@@ -138,7 +170,7 @@ export function ServersListTab({
       sorted.sort((a, b) => key(a) - key(b));
     }
     return sorted;
-  }, [groupFilter, profiles, query, sort, pings, t]);
+  }, [groupFilter, profiles, query, sort, pings, quality, useCase, t]);
 
   const handleTest = async (urlTest: boolean) => {
     if (profiles.length === 0) return;
@@ -236,6 +268,18 @@ export function ServersListTab({
 
   return (
     <div className="space-y-4">
+      <QualityBar
+        profile={useCase}
+        onProfileChange={setUseCase}
+        onEvaluate={() => void handleScore()}
+        onCancel={cancel}
+        state={quality}
+        error={qualityError}
+        chained={status.state === "running" && status.mode === "tun"}
+        best={best}
+        onUseBest={choose}
+        onDetails={setDetailId}
+      />
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px]">
@@ -253,6 +297,7 @@ export function ServersListTab({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="default">{t("sort_default")}</SelectItem>
+              {hasScores && <SelectItem value="quality">{t("sort_quality")}</SelectItem>}
               <SelectItem value="ping">{t("sort_ping")}</SelectItem>
               <SelectItem value="name">{t("sort_name")}</SelectItem>
               <SelectItem value="protocol">{t("sort_protocol")}</SelectItem>
@@ -314,6 +359,8 @@ export function ServersListTab({
             const ping = pings[p.id];
             const engineLabel = engineDisplayName(p.engine, t);
             const failed = ping && (ping.error || ping.ms == null);
+            const report = qualityOf(p.id);
+            const uncheckedReason = byId.get(p.id)?.error;
 
             return (
               <Card
@@ -326,13 +373,35 @@ export function ServersListTab({
                     ? "border-primary/60"
                     : ""
                 } ${highlightId === p.id ? "ring-2 ring-primary" : ""}`}
-                onClick={() => {
-                  if (status.state === "running") void switchServer(p.id);
-                  else setSelectedProfileId(p.id);
-                }}
+                onClick={() => choose(p.id)}
               >
                 <CardContent className={`flex items-center justify-between gap-3 ${compact ? "p-2.5" : "p-4"}`}>
-                  <div className="min-w-0 space-y-1">
+                  {uncheckedReason && (
+                    <span
+                      role="img"
+                      aria-label={formatTemplate(t("quality_unchecked"), uncheckedReason)}
+                      title={formatTemplate(t("quality_unchecked"), uncheckedReason)}
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border text-muted-foreground"
+                    >
+                      –
+                    </span>
+                  )}
+                  {report && (
+                    <button
+                      type="button"
+                      data-testid={`quality-badge-${p.id}`}
+                      aria-label={formatTemplate(t("quality_details_named"), p.name)}
+                      title={t("quality_why")}
+                      className="cursor-pointer rounded-lg focus:outline-none focus:ring-2 focus:ring-ring"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDetailId(p.id);
+                      }}
+                    >
+                      <QualityBadge report={report} />
+                    </button>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-2">
                       <span
                         className={`h-2 w-2 rounded-full shrink-0 ${isActive ? "bg-vpn" : "bg-muted-foreground/40"}`}
@@ -410,6 +479,14 @@ export function ServersListTab({
           })}
         </div>
       )}
+
+      <QualityDrawer
+        target={detailProfile ? { id: detailProfile.id, name: detailProfile.name } : null}
+        reports={detailId ? byId.get(detailId)?.reports : undefined}
+        profile={useCase}
+        onProfileChange={setUseCase}
+        onClose={() => setDetailId(null)}
+      />
 
       <QrCodeModal
         open={qrState.open}

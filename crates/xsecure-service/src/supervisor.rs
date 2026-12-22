@@ -145,6 +145,88 @@ struct StateCell {
     cv: Condvar,
 }
 
+/// A short-lived `sing-box` in its own run directory. Dropping it kills the process and removes
+/// the directory, which holds server credentials.
+pub(crate) struct TempEngine {
+    pub clash_port: u16,
+    pub secret: String,
+    // Field order is drop order.
+    _child: KillOnDrop,
+    _job: Job,
+    _exe_lock: File,
+    _dir: RemoveDirOnDrop,
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempEngine {
+    /// `config` gets the clash port, its secret and the log path. Returns once the engine answers.
+    pub(crate) fn spawn(
+        prefix: &str,
+        engine_dir: &Path,
+        run_dir: &Path,
+        config: impl FnOnce(u16, &str, &str) -> Result<serde_json::Value, String>,
+    ) -> Result<Self, String> {
+        let tmp_dir = run_dir.join(format!("{prefix}-{}", random_hex::<8>()?));
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create {prefix} dir: {e}"))?;
+        let dir = RemoveDirOnDrop(tmp_dir.clone());
+
+        let pins = EnginePins::embedded();
+        let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
+        let exe = engine_dir.join("sing-box.exe");
+        let exe_lock = open_verified_exe(&exe, want)?;
+
+        let clash_port = free_port()?;
+        let secret = random_hex::<16>()?;
+        let log_path = tmp_dir.join("sing-box.log").to_string_lossy().into_owned();
+        let cfg = config(clash_port, &secret, &log_path)?;
+        std::fs::write(tmp_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write config: {e}"))?;
+
+        let job = new_job()?;
+        let lines = Arc::new(Mutex::new(VecDeque::new()));
+        let mut child = KillOnDrop(spawn_engine(&exe, &tmp_dir, &job, &lines)?);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
+                let detail = engine_output(&lines, &tmp_dir);
+                return Err(format!("sing-box exited early ({status}): {detail}"));
+            }
+            if health_ok(clash_port, &secret) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let detail = engine_output(&lines, &tmp_dir);
+                return Err(format!("sing-box {prefix} health check timed out: {detail}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(Self { clash_port, secret, _child: child, _job: job, _exe_lock: exe_lock, _dir: dir })
+    }
+}
+
+pub(crate) fn random_hex<const N: usize>() -> Result<String, String> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(hex(&b))
+}
+
 pub struct Supervisor {
     child: Shared<Child>,
     sidecar: Option<Arc<RunningSidecar>>,
@@ -914,78 +996,14 @@ impl Supervisor {
         engine_dir: &Path,
         run_dir: &Path,
     ) -> Result<Vec<(String, Result<u32, String>)>, String> {
-        struct TempDirGuard(PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        struct ChildGuard(Option<Child>);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                if let Some(mut c) = self.0.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-        }
-
         if profiles.is_empty() {
             return Ok(Vec::new());
         }
-
-        let nonce = {
-            let mut b = [0u8; 8];
-            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
-            hex(&b)
-        };
-        let tmp_dir = run_dir.join(format!("urltest-{nonce}"));
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create urltest dir: {e}"))?;
-        let dir_guard = TempDirGuard(tmp_dir.clone());
-
-        let pins = EnginePins::embedded();
-        let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
-        let exe = engine_dir.join("sing-box.exe");
-        let exe_lock = open_verified_exe(&exe, want)?;
-
-        let clash_port = free_port()?;
-        let secret = {
-            let mut b = [0u8; 16];
-            getrandom::fill(&mut b).map_err(|e| e.to_string())?;
-            hex(&b)
-        };
-
-        let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
-        let log_path = tmp_dir.join("sing-box.log").to_string_lossy().into_owned();
-        let cfg = build_urltest_config(&refs, clash_port, &secret, &log_path).map_err(|e| e.to_string())?;
-        std::fs::write(tmp_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("write config: {e}"))?;
-
-        let job = new_job()?;
-        let lines = Arc::new(Mutex::new(VecDeque::new()));
-        let mut child_guard = ChildGuard(Some(spawn_engine(&exe, &tmp_dir, &job, &lines)?));
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = child_guard
-                .0
-                .as_mut()
-                .expect("child present")
-                .try_wait()
-                .map_err(|e| e.to_string())?
-            {
-                let detail = engine_output(&lines, &tmp_dir);
-                return Err(format!("sing-box exited early ({status}): {detail}"));
-            }
-            if health_ok(clash_port, &secret) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let detail = engine_output(&lines, &tmp_dir);
-                return Err(format!("sing-box urltest health check timed out: {detail}"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let engine = TempEngine::spawn("urltest", engine_dir, run_dir, |clash_port, secret, log_path| {
+            let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
+            build_urltest_config(&refs, clash_port, secret, log_path).map_err(|e| e.to_string())
+        })?;
+        let (clash_port, secret) = (engine.clash_port, engine.secret.clone());
 
         let clash = Clash { port: clash_port, secret };
         let next = AtomicUsize::new(0);
@@ -1024,10 +1042,7 @@ impl Supervisor {
             .map(|((id, _), slot)| (id.clone(), slot.into_inner().unwrap_or_else(PoisonError::into_inner).expect("probed")))
             .collect();
 
-        drop(child_guard);
-        drop(job);
-        drop(exe_lock);
-        drop(dir_guard);
+        drop(engine);
         Ok(out)
     }
 

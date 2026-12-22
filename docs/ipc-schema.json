@@ -787,6 +787,110 @@
         "type": "array"
       }
     },
+    "quality.cancel": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "quality.start": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `profiles.ping`: at most 200 ids.",
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "title": "PingParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "quality.status": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "QualityEntry": {
+            "description": "One server's result of a quality check.",
+            "properties": {
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "reports": {
+                "additionalProperties": true,
+                "description": "Scoring report per use-case profile name; empty when `error` is set.",
+                "type": "object"
+              }
+            },
+            "required": [
+              "id",
+              "reports"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Progress and results of the latest quality check.",
+        "properties": {
+          "done": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/$defs/QualityEntry"
+            },
+            "type": "array"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "total": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "running",
+          "done",
+          "total",
+          "results"
+        ],
+        "title": "QualityState",
+        "type": "object"
+      }
+    },
     "routing.activate": {
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -29,6 +29,7 @@ import type {
   UsageStats,
 } from "./ipc-types";
 import { mockBackend } from "./ipc-mock";
+import { sampleQualityState, type QualityState } from "./quality-sample";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -49,6 +50,8 @@ async function tauriListen<T>(
   const { listen } = await import("@tauri-apps/api/event");
   return listen<T>(event, (ev) => handler(ev.payload));
 }
+
+let previewQuality: QualityState = { running: false, done: 0, total: 0, results: [] };
 
 export const ipc = {
   /**
@@ -133,6 +136,21 @@ export const ipc = {
   async pingProfiles(ids: string[]): Promise<PingEntry[]> {
     if (isTauriRuntime()) return tauriInvoke<PingEntry[]>("ipc_profiles_ping", { ids });
     return mockBackend.pingProfiles(ids);
+  },
+
+  /** Starts a background check; read progress and results with `qualityStatus`. */
+  async qualityStart(ids: string[]): Promise<void> {
+    if (isTauriRuntime()) await tauriInvoke("ipc_quality_start", { ids });
+    else previewQuality = sampleQualityState(ids);
+  },
+
+  async qualityStatus(): Promise<QualityState> {
+    if (isTauriRuntime()) return tauriInvoke<QualityState>("ipc_quality_status");
+    return previewQuality;
+  },
+
+  async qualityCancel(): Promise<void> {
+    if (isTauriRuntime()) await tauriInvoke("ipc_quality_cancel");
   },
 
   async urlTestProfiles(ids: string[]): Promise<PingEntry[]> {

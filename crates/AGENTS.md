@@ -29,6 +29,15 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 - `src/ipc_server.rs`: Named-pipe accept loop + dispatcher.
 - `tests/`: `ipc_e2e.rs`, `killswitch.rs`, `store.rs`, `subscriptions.rs`, `supervisor_e2e.rs`, `tun_e2e.rs`.
 
+### `crates/xsecure-ipquality` (server IP quality scoring; not yet wired into the service or IPC)
+- `src/{types,profiles,scorer,cache,evaluator}.rs`: serde report types, four presets, pure scoring, TTL caches, `Evaluator`.
+- `src/net/`: SOCKS5h/HTTP CONNECT + SChannel + HTTP/1.1 (reqwest and rustls are excluded by ADR 0008). Probe names are never resolved locally.
+- `src/probes/`, `src/offline_db.rs`: probe traits and live probes; optional `.mmdb` and CIDR datasets (DB-IP Lite needs CC-BY attribution in any UI).
+- `src/probes/games.rs`: `GAME_TARGETS` (AWS UDP beacons, publisher web/account endpoints, Minecraft status). Only targets that send a reply; ICMP-only hosts (Valve relays, Epic ping) cannot be probed through SOCKS.
+- Used by the service: `xsecure-service/src/quality.rs` runs checks in the background (`quality.start` / `quality.status` / `quality.cancel`) through temporary authenticated loopback inbounds from `build_probe_config`; datasets live in `<state>/ipdb`.
+- Opt-in re-export: `xsecure-core` feature `ip-quality`. Live check: `tests/live.rs` (ignored by default).
+- Wiring caveat: probes follow the engine's routing rules, so the service must give them an inbound that always uses the server under test.
+
 ### `crates/xsecure-native-host`
 - `src/lib.rs`, `src/main.rs`: Chrome/Edge/Firefox native-messaging host bridging stdio (4-byte LE framing, 64 KiB inbound / 1 MiB outbound caps) to `\\.\pipe\xsecure` via `PeekNamedPipe` with strict caller origin + method allowlist and `connections.list` / event scrubbing.
 - `tests/allowlist.rs`: Framing, allowlist, caller validation, scrubbing, and throttling tests.

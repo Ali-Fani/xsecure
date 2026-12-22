@@ -5,6 +5,8 @@ pub mod platform;
 pub mod usage;
 #[cfg(windows)]
 pub mod ipc_server;
+#[cfg(windows)]
+pub mod quality;
 pub mod store;
 #[cfg(windows)]
 pub mod routes;

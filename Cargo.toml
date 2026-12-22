@@ -5,6 +5,7 @@ members = [
     "crates/xsecure-cli",
     "crates/xsecure-client",
     "crates/xsecure-ipc",
+    "crates/xsecure-ipquality",
     "crates/xsecure-native-host",
     "crates/xsecure-service",
 ]

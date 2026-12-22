@@ -834,6 +834,72 @@ fn profiles_urltest_e2e() {
 }
 
 #[test]
+fn quality_check_e2e() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(400);
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("state");
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    // Set XSECURE_QUALITY_LINK to a share link of a working server to see real reports.
+    let real = std::env::var("XSECURE_QUALITY_LINK").ok();
+    let link = real.clone().unwrap_or_else(|| "trojan://pw@127.0.0.1:9?sni=example.com#t".into());
+    let id = c.call("profiles.import", json!({ "text": link })).unwrap()["added"][0].as_str().unwrap().to_string();
+
+    assert!(c.call("quality.start", json!({ "ids": ["a/b"] })).is_err());
+    c.call("quality.start", json!({ "ids": ["unknownid", id] })).unwrap();
+    assert!(c.call("quality.start", json!({ "ids": [id] })).is_err(), "one check at a time");
+    let res = loop {
+        let s = c.call("quality.status", json!({})).unwrap();
+        if s["running"] == false {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    assert_eq!((&res["done"], &res["total"]), (&json!(2), &json!(2)), "{res}");
+    assert_eq!(res["results"][0]["error"], "unknown profile");
+    let entry = &res["results"][1];
+    assert_eq!(entry["id"], id);
+    if real.is_some() {
+        assert!(entry["error"].is_null(), "{entry}");
+        for (name, r) in entry["reports"].as_object().unwrap() {
+            let raw = &r["raw_metrics"];
+            eprintln!(
+                "{name}: {} {} median={} games={} warnings={}",
+                r["tier"], r["final_score"], raw["network"]["median_ms"],
+                raw["network"]["games"].as_array().map_or(0, Vec::len), r["warnings"]
+            );
+        }
+    } else {
+        assert_eq!(entry["error"], "server did not respond", "{entry}");
+    }
+
+    // A stopped check leaves nothing running.
+    c.call("quality.start", json!({ "ids": [id] })).unwrap();
+    c.call("quality.cancel", json!({})).unwrap();
+    while c.call("quality.status", json!({})).unwrap()["running"] == true {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(state.join("run"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with("quality-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover quality dirs: {leftovers:?}");
+
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
 fn live_apply_domain_edits_and_route_match() {
     if !e2e_or_skip() {
         return;

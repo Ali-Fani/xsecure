@@ -10,11 +10,13 @@ rust-version.workspace = true
 [dependencies]
 xsecure-core = { path = "../xsecure-core" }
 xsecure-ipc = { path = "../xsecure-ipc" }
+xsecure-ipquality = { path = "../xsecure-ipquality" }
 serde.workspace = true
 serde_json.workspace = true
 getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros"] }
 sha2.workspace = true
 windows-service.workspace = true
 windows-sys = { workspace = true, features = [

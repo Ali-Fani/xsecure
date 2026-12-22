@@ -32,6 +32,7 @@ use xsecure_core::{
 use xsecure_ipc as ipc;
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
+use crate::quality::Quality;
 use crate::killswitch::Allow;
 use crate::log;
 use crate::netif;
@@ -119,6 +120,7 @@ struct Shared {
     ks_active: AtomicBool,
     /// Held for a whole subscription refresh so refreshes never overlap.
     refresh_lock: Mutex<()>,
+    quality: Arc<Quality>,
 }
 
 pub struct Server {
@@ -137,6 +139,7 @@ impl ServerHandle {
     /// Ask `run` to return: sets the flag and connects once to wake the blocked accept.
     pub fn stop(&self) {
         self.0.stop.store(true, Ordering::SeqCst);
+        self.0.quality.cancel();
         let _ = File::open(&self.0.pipe_name);
     }
 }
@@ -167,6 +170,7 @@ impl Server {
         let pending = transport::create_pipe_instance(&cfg.pipe_name, true, &sd)?;
         log_info!("pipe accepted at {} (mode={:?})", cfg.pipe_name, cfg.runtime_mode);
         let run_dir = store.dir().join("run");
+        let quality = Arc::new(Quality::new(store.dir().join("ipdb"), cfg.engine_dir.clone(), run_dir.clone()));
         let usage = Arc::new(UsageTracker::open(store.dir()));
         log_info!("pipe {} starting", cfg.pipe_name);
         log_info!("engine dir: {}", cfg.engine_dir.display());
@@ -210,6 +214,7 @@ impl Server {
             pipe_name: cfg.pipe_name,
             engine_dir: cfg.engine_dir,
             run_dir,
+            quality,
             runtime_mode: cfg.runtime_mode,
             usage,
             stop: AtomicBool::new(false),
@@ -838,6 +843,34 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     Ok(entries.into_iter().flatten().collect())
 }
 
+/// Starts a background quality check; results are read with `quality.status`.
+fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
+    if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
+        return Err("invalid ids".into());
+    }
+    let mut targets = Vec::new();
+    let mut rejected = Vec::new();
+    let remote_dns = {
+        let inner = lock_or_recover(&sh.inner);
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match inner.store.get(&id) {
+                None => rejected.push((id, "unknown profile")),
+                Some(s) if is_info_banner_profile(&s.profile) => rejected.push((id, "info banner (not a server)")),
+                Some(s) if !is_buildable_singbox(&id, &s.profile) => {
+                    rejected.push((id, "unsupported protocol for quality check"))
+                }
+                Some(s) => targets.push((id, s.profile.clone())),
+            }
+        }
+        inner.store.settings().remote_dns.clone()
+    };
+    Quality::start(&sh.quality, targets, rejected, remote_dns)
+}
+
 static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
@@ -1222,6 +1255,15 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         "profiles.urltest" => {
             let p: ipc::PingParams = params(p)?;
             json(urltest(sh, p.ids)?)
+        }
+        "quality.start" => {
+            let p: ipc::PingParams = params(p)?;
+            json(quality_start(sh, p.ids)?)
+        }
+        "quality.status" => json(sh.quality.state()),
+        "quality.cancel" => {
+            sh.quality.cancel();
+            json(())
         }
         "subscriptions.add" => {
             let p: ipc::SubscriptionAddParams = params(p)?;

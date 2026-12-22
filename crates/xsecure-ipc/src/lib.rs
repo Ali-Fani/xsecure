@@ -401,6 +401,26 @@ pub struct PingEntry {
     pub error: Option<String>,
 }
 
+/// One server's result of a quality check.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityEntry {
+    pub id: String,
+    /// Scoring report per use-case profile name; empty when `error` is set.
+    pub reports: std::collections::BTreeMap<String, serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// Progress and results of the latest quality check.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct QualityState {
+    pub running: bool,
+    pub done: u32,
+    pub total: u32,
+    pub results: Vec<QualityEntry>,
+}
+
 /// Data of the `traffic` event, pushed about once a second while running.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -532,6 +552,9 @@ pub fn schema() -> Value {
             "profiles.remove": m(s::<IdParams>(), s::<()>()),
             "profiles.ping": m(s::<PingParams>(), s::<Vec<PingEntry>>()),
             "profiles.urltest": m(s::<PingParams>(), s::<Vec<PingEntry>>()),
+            "quality.start": m(s::<PingParams>(), s::<()>()),
+            "quality.status": m(s::<Empty>(), s::<QualityState>()),
+            "quality.cancel": m(s::<Empty>(), s::<()>()),
             "profiles.export": m(s::<IdParams>(), s::<ExportResult>()),
             "routing.list": m(s::<Empty>(), s::<RoutingSet>()),
             "routing.set": m(s::<RoutingSet>(), s::<ApplyResult>()),
