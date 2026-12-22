@@ -94,6 +94,36 @@
           ],
           "type": "string"
         },
+        "ServerQuality": {
+          "description": "Measured quality of the server currently chosen by automatic selection.",
+          "properties": {
+            "delay_ms": {
+              "description": "Median delay over recent successful probes.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "jitter_ms": {
+              "description": "Mean absolute difference between consecutive successful probes.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "loss_pct": {
+              "description": "Share of recent probes that failed, 0..=100.",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "delay_ms",
+            "jitter_ms",
+            "loss_pct"
+          ],
+          "type": "object"
+        },
         "State": {
           "oneOf": [
             {
@@ -122,6 +152,22 @@
       "description": "Result of `status`, `server.switch`, and data of the `state` event.",
       "properties": {
         "active_profile_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "auto_candidates": {
+          "description": "Number of servers automatic selection is choosing from.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "auto_group": {
+          "description": "Group (subscription) automatic selection is limited to; absent means all servers.",
           "type": [
             "string",
             "null"
@@ -166,6 +212,24 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerQuality"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Quality of `resolved_profile_id`; only present in automatic mode once measured."
+        },
+        "resolved_profile_id": {
+          "description": "Real server in use while `active_profile_id` is `__auto__`; absent otherwise.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -1141,6 +1205,44 @@
               }
             ]
           },
+          "NamedGroup": {
+            "description": "A named set of websites and IPs with its own target, on top of the base `domains` / `ips`.\nWhere entries with different targets overlap, the most specific one wins; ties go `Direct`.",
+            "properties": {
+              "domains": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/DomainMatch"
+                },
+                "type": "array"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "ips": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/$defs/RouteTarget"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "target"
+            ],
+            "type": "object"
+          },
           "RouteTarget": {
             "description": "Explicit per-app routing target for the visual split-tunneling canvas.",
             "enum": [
@@ -1245,6 +1347,13 @@
                 },
                 "type": "array"
               },
+              "groups": {
+                "description": "Named groups; they apply only in `Include` and `Exclude` mode.",
+                "items": {
+                  "$ref": "#/$defs/NamedGroup"
+                },
+                "type": "array"
+              },
               "ips": {
                 "items": {
                   "type": "string"
@@ -1310,6 +1419,13 @@
       "result": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "properties": {
+          "group": {
+            "description": "Name of the named group whose entry decided the route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "outbound": {
             "type": "string"
           },
@@ -1570,6 +1686,44 @@
               }
             ]
           },
+          "NamedGroup": {
+            "description": "A named set of websites and IPs with its own target, on top of the base `domains` / `ips`.\nWhere entries with different targets overlap, the most specific one wins; ties go `Direct`.",
+            "properties": {
+              "domains": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/DomainMatch"
+                },
+                "type": "array"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "ips": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/$defs/RouteTarget"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "target"
+            ],
+            "type": "object"
+          },
           "RouteTarget": {
             "description": "Explicit per-app routing target for the visual split-tunneling canvas.",
             "enum": [
@@ -1671,6 +1825,13 @@
               "geosite": {
                 "items": {
                   "type": "string"
+                },
+                "type": "array"
+              },
+              "groups": {
+                "description": "Named groups; they apply only in `Include` and `Exclude` mode.",
+                "items": {
+                  "$ref": "#/$defs/NamedGroup"
                 },
                 "type": "array"
               },
@@ -1848,6 +2009,44 @@
               }
             ]
           },
+          "NamedGroup": {
+            "description": "A named set of websites and IPs with its own target, on top of the base `domains` / `ips`.\nWhere entries with different targets overlap, the most specific one wins; ties go `Direct`.",
+            "properties": {
+              "domains": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/DomainMatch"
+                },
+                "type": "array"
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "ips": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/$defs/RouteTarget"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "target"
+            ],
+            "type": "object"
+          },
           "RouteTarget": {
             "description": "Explicit per-app routing target for the visual split-tunneling canvas.",
             "enum": [
@@ -1930,6 +2129,13 @@
               "geosite": {
                 "items": {
                   "type": "string"
+                },
+                "type": "array"
+              },
+              "groups": {
+                "description": "Named groups; they apply only in `Include` and `Exclude` mode.",
+                "items": {
+                  "$ref": "#/$defs/NamedGroup"
                 },
                 "type": "array"
               },
@@ -2030,6 +2236,36 @@
             ],
             "type": "string"
           },
+          "ServerQuality": {
+            "description": "Measured quality of the server currently chosen by automatic selection.",
+            "properties": {
+              "delay_ms": {
+                "description": "Median delay over recent successful probes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "jitter_ms": {
+                "description": "Mean absolute difference between consecutive successful probes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "loss_pct": {
+                "description": "Share of recent probes that failed, 0..=100.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "delay_ms",
+              "jitter_ms",
+              "loss_pct"
+            ],
+            "type": "object"
+          },
           "State": {
             "oneOf": [
               {
@@ -2058,6 +2294,22 @@
         "description": "Result of `status`, `server.switch`, and data of the `state` event.",
         "properties": {
           "active_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_candidates": {
+            "description": "Number of servers automatic selection is choosing from.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_group": {
+            "description": "Group (subscription) automatic selection is limited to; absent means all servers.",
             "type": [
               "string",
               "null"
@@ -2102,6 +2354,24 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "quality": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ServerQuality"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Quality of `resolved_profile_id`; only present in automatic mode once measured."
+          },
+          "resolved_profile_id": {
+            "description": "Real server in use while `active_profile_id` is `__auto__`; absent otherwise.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -2169,6 +2439,13 @@
           },
           "kill_switch": {
             "type": "boolean"
+          },
+          "last_group": {
+            "description": "Group used by the last automatic connection (`last_profile_id` = `__auto__`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "last_mode": {
             "anyOf": [
@@ -2257,6 +2534,13 @@
           },
           "kill_switch": {
             "type": "boolean"
+          },
+          "last_group": {
+            "description": "Group used by the last automatic connection (`last_profile_id` = `__auto__`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "last_mode": {
             "anyOf": [
@@ -2348,6 +2632,36 @@
             ],
             "type": "string"
           },
+          "ServerQuality": {
+            "description": "Measured quality of the server currently chosen by automatic selection.",
+            "properties": {
+              "delay_ms": {
+                "description": "Median delay over recent successful probes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "jitter_ms": {
+                "description": "Mean absolute difference between consecutive successful probes.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "loss_pct": {
+                "description": "Share of recent probes that failed, 0..=100.",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "delay_ms",
+              "jitter_ms",
+              "loss_pct"
+            ],
+            "type": "object"
+          },
           "State": {
             "oneOf": [
               {
@@ -2376,6 +2690,22 @@
         "description": "Result of `status`, `server.switch`, and data of the `state` event.",
         "properties": {
           "active_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auto_candidates": {
+            "description": "Number of servers automatic selection is choosing from.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_group": {
+            "description": "Group (subscription) automatic selection is limited to; absent means all servers.",
             "type": [
               "string",
               "null"
@@ -2420,6 +2750,24 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "quality": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ServerQuality"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Quality of `resolved_profile_id`; only present in automatic mode once measured."
+          },
+          "resolved_profile_id": {
+            "description": "Real server in use while `active_profile_id` is `__auto__`; absent otherwise.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -2628,6 +2976,55 @@
       },
       "result": {
         "$defs": {
+          "AppUsage": {
+            "description": "Traffic of one application. Only the executable file name is ever stored.",
+            "properties": {
+              "all_time": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              },
+              "app": {
+                "description": "Lowercase executable file name; `\"\"` = unknown process, `\"*other*\"` = apps over the cap.",
+                "type": "string"
+              },
+              "last_30d": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              },
+              "last_7d": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              },
+              "session": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              }
+            },
+            "required": [
+              "app"
+            ],
+            "type": "object"
+          },
           "DailyUsage": {
             "description": "One UTC calendar day of aggregated traffic and connected duration.",
             "properties": {
@@ -2645,6 +3042,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "paths": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                },
+                "description": "Known tunnel/direct split; the rest of `up_bytes`/`down_bytes` is unidentified."
+              },
               "up_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -2657,6 +3064,36 @@
               "down_bytes",
               "duration_secs"
             ],
+            "type": "object"
+          },
+          "PathBytes": {
+            "description": "Bytes split by the path they took. Bytes whose path could not be observed are in neither.",
+            "properties": {
+              "direct_down": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "direct_up": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tunnel_down": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tunnel_up": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
             "type": "object"
           },
           "ProfileUsage": {
@@ -2707,10 +3144,27 @@
             "minimum": 0,
             "type": "integer"
           },
+          "all_time_paths": {
+            "$ref": "#/$defs/PathBytes",
+            "default": {
+              "direct_down": 0,
+              "direct_up": 0,
+              "tunnel_down": 0,
+              "tunnel_up": 0
+            }
+          },
           "all_time_up_bytes": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "by_app": {
+            "default": [],
+            "description": "Per-application traffic, largest all-time total first.",
+            "items": {
+              "$ref": "#/$defs/AppUsage"
+            },
+            "type": "array"
           },
           "by_profile": {
             "default": [],
@@ -2735,6 +3189,15 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "session_paths": {
+            "$ref": "#/$defs/PathBytes",
+            "default": {
+              "direct_down": 0,
+              "direct_up": 0,
+              "tunnel_down": 0,
+              "tunnel_up": 0
+            }
           },
           "session_started_unix": {
             "format": "uint64",
@@ -2795,6 +3258,55 @@
       },
       "result": {
         "$defs": {
+          "AppUsage": {
+            "description": "Traffic of one application. Only the executable file name is ever stored.",
+            "properties": {
+              "all_time": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              },
+              "app": {
+                "description": "Lowercase executable file name; `\"\"` = unknown process, `\"*other*\"` = apps over the cap.",
+                "type": "string"
+              },
+              "last_30d": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              },
+              "last_7d": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              },
+              "session": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                }
+              }
+            },
+            "required": [
+              "app"
+            ],
+            "type": "object"
+          },
           "DailyUsage": {
             "description": "One UTC calendar day of aggregated traffic and connected duration.",
             "properties": {
@@ -2812,6 +3324,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "paths": {
+                "$ref": "#/$defs/PathBytes",
+                "default": {
+                  "direct_down": 0,
+                  "direct_up": 0,
+                  "tunnel_down": 0,
+                  "tunnel_up": 0
+                },
+                "description": "Known tunnel/direct split; the rest of `up_bytes`/`down_bytes` is unidentified."
+              },
               "up_bytes": {
                 "format": "uint64",
                 "minimum": 0,
@@ -2824,6 +3346,36 @@
               "down_bytes",
               "duration_secs"
             ],
+            "type": "object"
+          },
+          "PathBytes": {
+            "description": "Bytes split by the path they took. Bytes whose path could not be observed are in neither.",
+            "properties": {
+              "direct_down": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "direct_up": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tunnel_down": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tunnel_up": {
+                "default": 0,
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
             "type": "object"
           },
           "ProfileUsage": {
@@ -2874,10 +3426,27 @@
             "minimum": 0,
             "type": "integer"
           },
+          "all_time_paths": {
+            "$ref": "#/$defs/PathBytes",
+            "default": {
+              "direct_down": 0,
+              "direct_up": 0,
+              "tunnel_down": 0,
+              "tunnel_up": 0
+            }
+          },
           "all_time_up_bytes": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "by_app": {
+            "default": [],
+            "description": "Per-application traffic, largest all-time total first.",
+            "items": {
+              "$ref": "#/$defs/AppUsage"
+            },
+            "type": "array"
           },
           "by_profile": {
             "default": [],
@@ -2902,6 +3471,15 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "session_paths": {
+            "$ref": "#/$defs/PathBytes",
+            "default": {
+              "direct_down": 0,
+              "direct_up": 0,
+              "tunnel_down": 0,
+              "tunnel_up": 0
+            }
           },
           "session_started_unix": {
             "format": "uint64",

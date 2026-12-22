@@ -29,17 +29,19 @@ import type {
   SplitMode,
   SplitTunnel,
 } from "@/lib/ipc";
+import type { NamedGroup } from "@/lib/ipc-types";
+import { groupRuleCount, groupsOf } from "@/lib/groups";
 import {
   effectiveGroupTarget,
   extractBaseName,
-  formatDomainMatch,
+  formatDomainPreview,
   groupConfig,
   isExactPathMatcher,
   matcherKey,
   matcherValue,
   type GroupKey,
 } from "@/lib/split-helpers";
-import { SplitCtx, type InspectorSection, type SplitCanvasCtx } from "./context";
+import { SplitCtx, type AddSection, type InspectorSection, type SplitCanvasCtx } from "./context";
 import {
   RULE_DOMAINS,
   RULE_GEO,
@@ -51,6 +53,7 @@ import {
   clearLayout,
   computeAutoLayout,
   countConnectionsByProcess,
+  groupNodeId,
   loadLayout,
   matchedNodeId,
   mirrorXY,
@@ -64,15 +67,20 @@ import { SystemNode } from "./nodes/SystemNode";
 import { AppRuleNode, type AppNodeData } from "./nodes/AppRuleNode";
 import { RuleGroupNode, type RuleGroupData } from "./nodes/RuleGroupNode";
 import { TargetSinkNode, type SinkData } from "./nodes/TargetSinkNode";
+import { NamedGroupNode, type NamedGroupData } from "./nodes/NamedGroupNode";
 import { TrafficEdge, type TrafficEdgeData } from "./edges/TrafficEdge";
 
 const nodeTypes = {
   system: SystemNode,
   appRule: AppRuleNode,
   ruleGroup: RuleGroupNode,
+  namedGroup: NamedGroupNode,
   sink: TargetSinkNode,
 };
 const edgeTypes = { traffic: TrafficEdge };
+
+/** Rule boxes and named groups: their wires are rewired, never deleted. */
+const isBoxKey = (id: string | null | undefined) => !!id && (id.startsWith("rules:") || id.startsWith("group:"));
 
 export interface SplitFlowCanvasProps {
   profileId: string;
@@ -102,6 +110,8 @@ export interface SplitFlowCanvasProps {
   onRemoveApps: (keys: string[]) => void;
   onToggleExact: (key: string) => void;
   onOpenInspector: (s: InspectorSection) => void;
+  onAddRule: (s: AddSection) => void;
+  onUpdateNamedGroup: (id: string, patch: Partial<NamedGroup>) => void;
 }
 
 function Inner(p: SplitFlowCanvasProps) {
@@ -122,7 +132,17 @@ function Inner(p: SplitFlowCanvasProps) {
     return m;
   }, [p.knownApps]);
 
-  const highlightId = p.testResult ? matchedNodeId(p.testResult.rule, appKeys) : null;
+  const namedGroups = groupsOf(p.split);
+  const testedGroup = p.testResult?.group
+    ? namedGroups
+        .filter((g) => g.name === p.testResult!.group)
+        .sort((a, b) => Number(b.enabled !== false) - Number(a.enabled !== false))[0]
+    : undefined;
+  const highlightId = testedGroup
+    ? groupNodeId(testedGroup.id)
+    : p.testResult
+      ? matchedNodeId(p.testResult.rule, appKeys)
+      : null;
   const highlightTarget: RouteTarget | null = p.testResult
     ? p.testResult.outbound === "proxy"
       ? "Proxy"
@@ -145,13 +165,27 @@ function Inner(p: SplitFlowCanvasProps) {
   const posRef = useRef<Positions>({});
   const lastProfile = useRef<string | null>(null);
 
+  const lastGroupIds = useRef<string[]>([]);
+  const fitTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(fitTimer.current), []);
+
   useEffect(() => {
+    const groupIds = groupsOf(p.split).map((g) => g.id);
     if (lastProfile.current !== p.profileId) {
       lastProfile.current = p.profileId;
       posRef.current = loadLayout(p.profileId);
+    } else if (groupIds.join() !== lastGroupIds.current.join()) {
+      // With no arrangement of the user's own, reflow so groups sit above the apps.
+      if (!Object.keys(loadLayout(p.profileId)).length) posRef.current = {};
+      // A new box may be out of view. This moves the viewport only.
+      if (groupIds.some((id) => !lastGroupIds.current.includes(id))) {
+        window.clearTimeout(fitTimer.current);
+        fitTimer.current = window.setTimeout(() => void rf.fitView({ padding: 0.2, duration: 200 }), 60);
+      }
     }
+    lastGroupIds.current = groupIds;
 
-    const preview = (arr: string[]) => arr.slice(0, 3);
+    const preview = <T,>(arr: T[]) => arr.slice(0, 2);
     const defs: Array<{ id: string; type: string; data: Record<string, unknown>; extra?: Partial<Node> }> = [
       { id: SYSTEM_ID, type: "system", data: {}, extra: { deletable: false } },
       {
@@ -164,7 +198,10 @@ function Inner(p: SplitFlowCanvasProps) {
           target: groupInfo("domains").effective,
           following: groupInfo("domains").following,
           count: p.split.domains.length,
-          preview: preview(p.split.domains.map(formatDomainMatch)),
+          preview: preview(p.split.domains).map((d) => ({
+            text: formatDomainPreview(d, t),
+            ltr: "Exact" in d || "Suffix" in d,
+          })),
         } satisfies RuleGroupData,
         extra: { deletable: false },
       },
@@ -178,7 +215,7 @@ function Inner(p: SplitFlowCanvasProps) {
           target: groupInfo("ips").effective,
           following: groupInfo("ips").following,
           count: p.split.ips.length,
-          preview: preview(p.split.ips),
+          preview: preview(p.split.ips).map((text) => ({ text, ltr: true })),
         } satisfies RuleGroupData,
         extra: { deletable: false },
       },
@@ -195,10 +232,26 @@ function Inner(p: SplitFlowCanvasProps) {
           preview: preview([
             ...p.split.geoip.map((g) => `geoip:${g}`),
             ...p.split.geosite.map((g) => `geosite:${g}`),
-          ]),
+          ]).map((text) => ({ text, ltr: true })),
         } satisfies RuleGroupData,
         extra: { deletable: false },
       },
+      ...groupsOf(p.split).map((g) => ({
+        id: groupNodeId(g.id),
+        type: "namedGroup",
+        data: {
+          groupId: g.id,
+          name: g.name,
+          enabled: g.enabled !== false,
+          target: g.target,
+          count: groupRuleCount(g),
+          preview: preview([
+            ...g.domains.map((d) => ({ text: formatDomainPreview(d, t), ltr: "Exact" in d || "Suffix" in d })),
+            ...g.ips.map((text) => ({ text, ltr: true })),
+          ]),
+        } satisfies NamedGroupData,
+        extra: { deletable: false },
+      })),
       ...p.appRoutes.map((r) => {
         const key = matcherKey(r.matcher);
         return {
@@ -232,7 +285,12 @@ function Inner(p: SplitFlowCanvasProps) {
         type: "sink",
         data: {
           kind: "direct",
-          ruleCount: p.split.domains.length + p.split.ips.length + p.split.geoip.length + p.split.geosite.length,
+          ruleCount:
+            p.split.domains.length +
+            p.split.ips.length +
+            p.split.geoip.length +
+            p.split.geosite.length +
+            groupsOf(p.split).reduce((n, g) => n + groupRuleCount(g), 0),
           rate: sinkRates.Direct,
         } satisfies SinkData,
         extra: { deletable: false },
@@ -252,7 +310,7 @@ function Inner(p: SplitFlowCanvasProps) {
         ...d.extra,
       }));
     });
-  }, [p.profileId, p.split, p.mode, p.appRoutes, p.serverName, p.engine, p.running, p.delayMs, isRtl, appKeys, iconByKey, sinkRates]);
+  }, [p.profileId, p.split, p.mode, p.appRoutes, p.serverName, p.engine, p.running, p.delayMs, isRtl, appKeys, iconByKey, sinkRates, t]);
 
   const onNodesChange = useCallback((changes: NodeChange[]) => {
     setNodes((prev) => applyNodeChanges(changes, prev));
@@ -274,12 +332,12 @@ function Inner(p: SplitFlowCanvasProps) {
     if (lastNonce.current === p.layoutNonce) return;
     lastNonce.current = p.layoutNonce;
     clearLayout(p.profileId);
-    const auto = computeAutoLayout(appKeys, false);
+    const auto = computeAutoLayout(appKeys, false, groupsOf(p.split).map((g) => g.id));
     posRef.current = auto;
     setNodes((prev) => prev.map((n) => ({ ...n, position: auto[n.id] ? toDisplay(auto[n.id]) : n.position })));
     saveLayout(p.profileId, auto);
     window.setTimeout(() => void rf.fitView({ padding: 0.2, duration: 200 }), 30);
-  }, [p.layoutNonce, p.profileId, appKeys, toDisplay, rf]);
+  }, [p.layoutNonce, p.profileId, p.split, appKeys, toDisplay, rf]);
 
   // ---- Edges -------------------------------------------------------------
   const [selectedEdges, setSelectedEdges] = useState<Set<string>>(new Set());
@@ -301,7 +359,7 @@ function Inner(p: SplitFlowCanvasProps) {
       targetHandle: "in",
       type: "traffic",
       selected: selectedEdges.has(id),
-      deletable: editable && sourceKey !== SYSTEM_ID && !sourceKey?.startsWith("rules:"),
+      deletable: editable && sourceKey !== SYSTEM_ID && !isBoxKey(sourceKey),
       reconnectable: editable,
       data: { target, sourceKey, active, linked, disabled } satisfies TrafficEdgeData,
     });
@@ -311,6 +369,10 @@ function Inner(p: SplitFlowCanvasProps) {
         const id = k === "domains" ? RULE_DOMAINS : k === "ips" ? RULE_IPS : RULE_GEO;
         const g = groupInfo(k);
         return mk(`e:${id}`, id, g.effective, id, true, false, g.following, !g.enabled || rulesInactive);
+      }),
+      ...groupsOf(p.split).map((g) => {
+        const id = groupNodeId(g.id);
+        return mk(`e:${id}`, id, g.target, id, true, false, false, g.enabled === false || rulesInactive);
       }),
       ...p.appRoutes.map((r) => {
         const key = matcherKey(r.matcher);
@@ -346,6 +408,7 @@ function Inner(p: SplitFlowCanvasProps) {
       const target: RouteTarget = sinkId === SINK_PROXY ? "Proxy" : "Direct";
       if (sourceId === SYSTEM_ID) p.onSetSystemTarget(target);
       else if (sourceId.startsWith("rules:")) p.onSetGroupTarget(sourceId.slice(6) as GroupKey, target);
+      else if (sourceId.startsWith("group:")) p.onUpdateNamedGroup(sourceId.slice(6), { target });
       else if (sourceId.startsWith("app:")) p.onSetRouteTarget([sourceId.slice(4)], target);
     },
     [p]
@@ -361,7 +424,7 @@ function Inner(p: SplitFlowCanvasProps) {
   );
   const isValidConnection = useCallback(
     (c: Connection | Edge) =>
-      (c.source === SYSTEM_ID || c.source.startsWith("app:") || c.source.startsWith("rules:")) &&
+      (c.source === SYSTEM_ID || c.source.startsWith("app:") || isBoxKey(c.source)) &&
       (c.target === SINK_PROXY || c.target === SINK_DIRECT),
     []
   );
@@ -377,7 +440,7 @@ function Inner(p: SplitFlowCanvasProps) {
     (deleted: Edge[]) => {
       const keys = deleted
         .map((e) => (e.data as TrafficEdgeData | undefined)?.sourceKey)
-        .filter((k): k is string => !!k && k !== SYSTEM_ID && !k.startsWith("rules:"));
+        .filter((k): k is string => !!k && k !== SYSTEM_ID && !isBoxKey(k));
       if (keys.length) p.onRemoveApps(keys);
     },
     [p]
@@ -406,6 +469,8 @@ function Inner(p: SplitFlowCanvasProps) {
     removeApps: p.onRemoveApps,
     toggleExact: p.onToggleExact,
     openInspector: p.onOpenInspector,
+    addRule: p.onAddRule,
+    updateNamedGroup: p.onUpdateNamedGroup,
     t,
   };
 
@@ -414,7 +479,7 @@ function Inner(p: SplitFlowCanvasProps) {
       <div
         dir="ltr"
         data-testid="split-canvas"
-        className="h-full w-full"
+        className="@container h-full w-full"
         onKeyDown={(e) => {
           const el = e.target as HTMLElement;
           if (el.closest("input, textarea, select, [contenteditable]") || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -463,7 +528,7 @@ function Inner(p: SplitFlowCanvasProps) {
             <div
               dir={isRtl ? "rtl" : "ltr"}
               data-testid="split-legend"
-              className="rounded-lg border bg-card/90 px-2.5 py-1.5 text-[10px] text-muted-foreground shadow-sm"
+              className="hidden rounded-lg border @[28rem]:block bg-card/90 px-2.5 py-1.5 text-[10px] text-muted-foreground shadow-sm"
             >
               <p>── {t("split_legend_pinned")}</p>
               <p>··· {t("split_legend_follows")}</p>

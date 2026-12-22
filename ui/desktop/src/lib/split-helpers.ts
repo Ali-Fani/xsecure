@@ -9,6 +9,7 @@ import type {
   SplitMode,
   SplitTunnel,
 } from "./ipc-types";
+import { formatTemplate } from "./format";
 
 export interface AppPreset {
   id: string;
@@ -120,6 +121,63 @@ export function parseDomainLine(line: string): DomainMatch | null {
   if (t.startsWith("keyword:")) return { Keyword: t.slice(8).trim() };
   if (t.startsWith("regex:")) return { Regex: t.slice(6).trim() };
   return { Exact: t };
+}
+
+/**
+ * Short, readable form of a domain rule for the canvas. Exact and suffix entries read like
+ * host patterns; keyword and regex entries are spelled out so they cannot be mistaken for one.
+ */
+export function formatDomainPreview(d: DomainMatch, t: (key: string) => string): string {
+  if ("Exact" in d) return d.Exact;
+  if ("Suffix" in d) return `*.${d.Suffix.replace(/^\./, "")}`;
+  if ("Keyword" in d) return formatTemplate(t("split_preview_keyword"), d.Keyword);
+  return formatTemplate(t("split_preview_regex"), d.Regex);
+}
+
+export function parseDomainsText(text: string): DomainMatch[] {
+  return text
+    .split(/\r?\n/)
+    .map(parseDomainLine)
+    .filter((x): x is DomainMatch => x !== null);
+}
+
+export function parseListText(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+/** Adds the missing entries to an editor's text, keeping anything typed but not yet saved. */
+export function appendLines(text: string, entries: string[]): string {
+  const have = new Set(parseListText(text));
+  const missing = entries.filter((e) => !have.has(e));
+  if (!missing.length) return text;
+  return [text.replace(/\s+$/, ""), ...missing].filter(Boolean).join("\n");
+}
+
+/** Drops matching lines (only the first unless `all`), keeping every other typed line as it is. */
+export function removeLines(
+  text: string,
+  match: (line: string) => boolean,
+  all = true
+): { text: string; removed: string[] } {
+  const removed: string[] = [];
+  const kept = text.split(/\r?\n/).filter((line) => {
+    if (!line.trim() || (!all && removed.length) || !match(line.trim())) return true;
+    removed.push(line);
+    return false;
+  });
+  return { text: kept.join("\n"), removed };
+}
+
+/** Puts removed lines back before the first line matching `before`, else at the end. */
+export function insertLines(text: string, lines: string[], before: (line: string) => boolean): string {
+  if (!lines.length) return text;
+  const rows = text ? text.split(/\r?\n/) : [];
+  const at = rows.findIndex((line) => line.trim() !== "" && before(line.trim()));
+  rows.splice(at < 0 ? rows.length : at, 0, ...lines);
+  return rows.join("\n");
 }
 
 export type GroupKey = "domains" | "ips" | "geo";

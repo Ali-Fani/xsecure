@@ -7,7 +7,7 @@
 
 pub mod split;
 
-pub use split::{AppMatch, AppRoute, DomainMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};
+pub use split::{AppMatch, AppRoute, DomainMatch, NamedGroup, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -228,6 +228,9 @@ pub struct RouteMatchResult {
     pub outbound: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Name of the named group whose entry decided the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -270,6 +273,21 @@ pub enum State {
     Failed,
 }
 
+/// Reserved profile id for automatic best-server selection.
+pub const AUTO_PROFILE_ID: &str = "__auto__";
+
+/// Measured quality of the server currently chosen by automatic selection.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ServerQuality {
+    /// Median delay over recent successful probes.
+    pub delay_ms: u32,
+    /// Mean absolute difference between consecutive successful probes.
+    pub jitter_ms: u32,
+    /// Share of recent probes that failed, 0..=100.
+    pub loss_pct: u8,
+}
+
 /// Result of `status`, `server.switch`, and data of the `state` event.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,6 +312,18 @@ pub struct Status {
     /// True when the service failed while the WFP kill switch remains active and blocking traffic.
     #[serde(default)]
     pub kill_switch_blocking: bool,
+    /// Real server in use while `active_profile_id` is `__auto__`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_profile_id: Option<String>,
+    /// Quality of `resolved_profile_id`; only present in automatic mode once measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<ServerQuality>,
+    /// Number of servers automatic selection is choosing from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_candidates: Option<u32>,
+    /// Group (subscription) automatic selection is limited to; absent means all servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_group: Option<String>,
 }
 
 /// Subscription as shown to clients. The URL is a credential: only its host is ever returned.
@@ -360,6 +390,9 @@ pub struct Settings {
     pub last_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_mode: Option<Mode>,
+    /// Group used by the last automatic connection (`last_profile_id` = `__auto__`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_group: Option<String>,
     #[serde(default = "default_tun_stack")]
     pub tun_stack: String,
     #[serde(default)]
@@ -379,6 +412,7 @@ impl Default for Settings {
             proxy_port: None,
             last_profile_id: None,
             last_mode: None,
+            last_group: None,
             tun_stack: default_tun_stack(),
             tun_ipv6: false,
         }
@@ -455,6 +489,36 @@ pub struct UsageResetParams {
     pub scope: UsageResetScope,
 }
 
+/// Bytes split by the path they took. Bytes whose path could not be observed are in neither.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PathBytes {
+    #[serde(default)]
+    pub tunnel_up: u64,
+    #[serde(default)]
+    pub tunnel_down: u64,
+    #[serde(default)]
+    pub direct_up: u64,
+    #[serde(default)]
+    pub direct_down: u64,
+}
+
+/// Traffic of one application. Only the executable file name is ever stored.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppUsage {
+    /// Lowercase executable file name; `""` = unknown process, `"*other*"` = apps over the cap.
+    pub app: String,
+    #[serde(default)]
+    pub session: PathBytes,
+    #[serde(default)]
+    pub last_7d: PathBytes,
+    #[serde(default)]
+    pub last_30d: PathBytes,
+    #[serde(default)]
+    pub all_time: PathBytes,
+}
+
 /// One UTC calendar day of aggregated traffic and connected duration.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -464,6 +528,9 @@ pub struct DailyUsage {
     pub up_bytes: u64,
     pub down_bytes: u64,
     pub duration_secs: u64,
+    /// Known tunnel/direct split; the rest of `up_bytes`/`down_bytes` is unidentified.
+    #[serde(default)]
+    pub paths: PathBytes,
 }
 
 /// Aggregated traffic and connected duration for a single profile.
@@ -494,6 +561,13 @@ pub struct UsageStats {
     pub daily: Vec<DailyUsage>,
     #[serde(default)]
     pub by_profile: Vec<ProfileUsage>,
+    #[serde(default)]
+    pub session_paths: PathBytes,
+    #[serde(default)]
+    pub all_time_paths: PathBytes,
+    /// Per-application traffic, largest all-time total first.
+    #[serde(default)]
+    pub by_app: Vec<AppUsage>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -664,6 +738,7 @@ mod tests {
                 up_bytes: 100,
                 down_bytes: 200,
                 duration_secs: 120,
+                paths: PathBytes { tunnel_up: 80, tunnel_down: 150, direct_up: 20, direct_down: 50 },
             }],
             by_profile: vec![ProfileUsage {
                 profile_id: "p1".into(),
@@ -672,6 +747,9 @@ mod tests {
                 down_bytes: 200,
                 duration_secs: 120,
             }],
+            session_paths: PathBytes::default(),
+            all_time_paths: PathBytes { tunnel_up: 1000, ..Default::default() },
+            by_app: vec![AppUsage { app: "chrome.exe".into(), ..Default::default() }],
         };
         let encoded = serde_json::to_string(&stats).unwrap();
         let decoded: UsageStats = serde_json::from_str(&encoded).unwrap();

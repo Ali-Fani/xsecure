@@ -41,12 +41,13 @@ fn tcp_only_opts() -> BuildOptions {
 }
 
 fn split(mode: SplitMode) -> SplitTunnel {
-    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![], rule_groups: Default::default() }
+    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![], rule_groups: Default::default(), groups: vec![] }
 }
 
 /// Every matcher kind at once.
 fn full(mode: SplitMode) -> SplitTunnel {
     SplitTunnel {
+        groups: vec![],
         mode,
         apps: vec![AppMatch::Path(PATH.into()), AppMatch::Name("curl.exe".into())],
         ips: vec!["10.0.0.0/8".into()],

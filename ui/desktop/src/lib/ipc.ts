@@ -29,6 +29,7 @@ import type {
   UsageStats,
 } from "./ipc-types";
 import { mockBackend } from "./ipc-mock";
+import { releaseKind } from "./release";
 import { sampleQualityState, type QualityState } from "./quality-sample";
 
 export function isTauriRuntime(): boolean {
@@ -79,12 +80,13 @@ export const ipc = {
     return { ...mockBackend.status };
   },
 
-  async connect(profile_id: string, mode: Mode): Promise<void> {
+  /** `group` only applies to `__auto__`: limit the automatic choice to one subscription. */
+  async connect(profile_id: string, mode: Mode, group?: string | null): Promise<void> {
     if (isTauriRuntime()) {
-      await tauriInvoke("ipc_connect", { profile_id, mode });
+      await tauriInvoke("ipc_connect", { profile_id, mode, ...(group ? { group } : {}) });
       return;
     }
-    return mockBackend.connect(profile_id, mode);
+    return mockBackend.connect(profile_id, mode, group);
   },
 
   async disconnect(): Promise<void> {
@@ -211,11 +213,7 @@ export const ipc = {
 
   async getUsage(): Promise<UsageStats> {
     if (isTauriRuntime()) return tauriInvoke<UsageStats>("ipc_usage_get");
-    return {
-      ...mockBackend.usage,
-      daily: [...mockBackend.usage.daily],
-      by_profile: [...mockBackend.usage.by_profile],
-    };
+    return structuredClone(mockBackend.usage);
   },
 
   async resetUsage(scope: UsageResetScope): Promise<UsageStats> {
@@ -268,7 +266,20 @@ export const ipc = {
 
   async getUiSettings(): Promise<UiSettings> {
     if (isTauriRuntime()) return tauriInvoke<UiSettings>("ui_settings_get");
-    return { ...mockBackend.uiSettings };
+    const stored = { ...mockBackend.uiSettings };
+    // Mirrors `resolve_update_channel` in src-tauri/src/ui_settings.rs.
+    if (!stored.update_channel_chosen && releaseKind(mockBackend.appVersion) !== "stable") {
+      stored.update_channel = "beta";
+    }
+    return stored;
+  },
+
+  async getAppVersion(): Promise<string> {
+    if (isTauriRuntime()) {
+      const { getVersion } = await import("@tauri-apps/api/app");
+      return getVersion();
+    }
+    return mockBackend.appVersion;
   },
 
   async setUiSettings(settings: UiSettings): Promise<void> {
@@ -340,7 +351,15 @@ export const ipc = {
 
   async browseExeFile(): Promise<string | null> {
     if (isTauriRuntime()) return tauriInvoke<string | null>("browse_exe_file");
-    return null;
+    // Browser preview: the page may only learn the file's name, not its path.
+    return new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".exe";
+      input.addEventListener("change", () => resolve(input.files?.[0]?.name ?? null));
+      input.addEventListener("cancel", () => resolve(null));
+      input.click();
+    });
   },
 
   async checkUpdates(channel: UpdateChannel): Promise<UpdateInfo> {
@@ -362,7 +381,7 @@ export const ipc = {
   async getScrubbedDiagnostics(): Promise<string> {
     if (isTauriRuntime()) return tauriInvoke<string>("get_scrubbed_diagnostics");
     return [
-      `xsecure UI v0.2.0-alpha.1 (mock)`,
+      `xsecure UI v${mockBackend.appVersion} (mock)`,
       `Runtime: ${mockBackend.hello.runtime_mode}`,
       `State: ${mockBackend.status.state}`,
       `Logs: ${mockBackend.logs.length} entries (scrubbed)`,

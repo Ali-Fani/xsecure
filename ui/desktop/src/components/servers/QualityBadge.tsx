@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { cn } from "@/lib/utils";
-import type { QualityReport, Tier } from "@/lib/quality";
+import type { QualityReport, Tier } from "@/lib/ip-quality";
 
 export const TIER_STYLE: Record<Tier, string> = {
   S: "border-vpn/50 bg-vpn/15 text-vpn",

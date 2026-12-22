@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { QualityBadge } from "@/components/servers/QualityBadge";
 import { useI18n } from "@/i18n";
 import { formatTemplate } from "@/lib/format";
-import { QUALITY_PROFILES, type QualityProfile, type QualityReport } from "@/lib/quality";
+import { QUALITY_PROFILES, type QualityProfile, type QualityReport } from "@/lib/ip-quality";
 import { isTauriRuntime } from "@/lib/ipc";
 import type { QualityState } from "@/lib/quality-sample";
 
@@ -41,10 +41,10 @@ export function QualityBar({
   const unchecked = state.results.filter((r) => r.error).length;
 
   return (
-    <section className="rounded-xl border bg-card" aria-label={t("quality_title")}>
+    <section className="rounded-xl border bg-card" aria-label={t("ipq_title")}>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 p-3">
-        <span className="text-sm font-semibold">{t("quality_best_for")}</span>
-        <div role="radiogroup" aria-label={t("quality_best_for")} className="flex flex-wrap gap-1 rounded-lg bg-muted/70 p-1">
+        <span className="text-sm font-semibold">{t("ipq_best_for")}</span>
+        <div role="radiogroup" aria-label={t("ipq_best_for")} className="flex flex-wrap gap-1 rounded-lg bg-muted/70 p-1">
           {QUALITY_PROFILES.map((p) => (
             <button
               key={p}
@@ -59,14 +59,14 @@ export function QualityBar({
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              {t(`quality_profile_${p}`)}
+              {t(`ipq_profile_${p}`)}
             </button>
           ))}
         </div>
         {evaluating && (
           <Button className="ms-auto" variant="ghost" onClick={onCancel} data-testid="quality-cancel">
             <X className="h-4 w-4" />
-            {t("quality_cancel")}
+            {t("ipq_cancel")}
           </Button>
         )}
         <Button
@@ -78,8 +78,8 @@ export function QualityBar({
         >
           {evaluating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Gauge className="h-4 w-4" />}
           {evaluating
-            ? formatTemplate(t("quality_progress"), state.done, state.total)
-            : t(evaluated ? "quality_recheck" : "quality_check")}
+            ? formatTemplate(t("ipq_progress"), state.done, state.total)
+            : t(evaluated ? "ipq_recheck" : "ipq_check")}
         </Button>
       </div>
 
@@ -90,17 +90,17 @@ export function QualityBar({
             <div className="min-w-0 flex-1">
               <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Sparkles className="h-3 w-3" />
-                {formatTemplate(t("quality_top_pick"), t(`quality_profile_${profile}`))}
+                {formatTemplate(t("ipq_top_pick"), t(`ipq_profile_${profile}`))}
               </p>
               <p className="truncate text-sm font-semibold">{best.name}</p>
             </div>
             <Button variant="ghost" onClick={() => onDetails(best.id)}>
-              {t("quality_why")}
+              {t("ipq_why")}
             </Button>
-            <Button onClick={() => onUseBest(best.id)}>{t("quality_use")}</Button>
+            <Button onClick={() => onUseBest(best.id)}>{t("ipq_use")}</Button>
           </div>
         ) : (
-          <p className="text-xs text-muted-foreground">{t("quality_intro")}</p>
+          <p className="text-xs text-muted-foreground">{t("ipq_intro")}</p>
         )}
         {error && (
           <p role="alert" className="mt-2 text-xs text-destructive">
@@ -109,11 +109,11 @@ export function QualityBar({
         )}
         {!evaluating && unchecked > 0 && (
           <p className="mt-2 text-[11px] text-muted-foreground">
-            {formatTemplate(t("quality_unchecked_count"), unchecked)}
+            {formatTemplate(t("ipq_unchecked_count"), unchecked)}
           </p>
         )}
-        {chained && <p className="mt-2 text-[11px] text-warning">{t("quality_chained_notice")}</p>}
-        {!isTauriRuntime() && <p className="mt-2 text-[11px] text-warning">{t("quality_sample_notice")}</p>}
+        {chained && <p className="mt-2 text-[11px] text-warning">{t("ipq_chained_notice")}</p>}
+        {!isTauriRuntime() && <p className="mt-2 text-[11px] text-warning">{t("ipq_sample_notice")}</p>}
       </div>
     </section>
   );

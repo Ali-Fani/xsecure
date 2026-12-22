@@ -45,6 +45,21 @@ export interface Status {
   tcp_only?: boolean;
   kill_switch_blocking?: boolean;
   warning?: string | null;
+  /** Real server in use while active_profile_id is `__auto__`. */
+  resolved_profile_id?: string | null;
+  quality?: ServerQuality | null;
+  auto_candidates?: number | null;
+  auto_group?: string | null;
+}
+
+/** Reserved profile id for automatic best-server selection. */
+export const AUTO_PROFILE_ID = "__auto__";
+
+export interface ServerQuality {
+  delay_ms: number;
+  jitter_ms: number;
+  /** 0..100 */
+  loss_pct: number;
 }
 
 export interface Traffic {
@@ -148,6 +163,17 @@ export interface RuleGroups {
   geo?: RuleGroup;
 }
 
+/** A user-named box of websites and addresses with one fixed route. */
+export interface NamedGroup {
+  id: string;
+  name: string;
+  /** Omitted = on. */
+  enabled?: boolean;
+  target: RouteTarget;
+  domains: DomainMatch[];
+  ips: string[];
+}
+
 export interface SplitTunnel {
   mode: SplitMode;
   apps: AppMatch[];
@@ -157,6 +183,8 @@ export interface SplitTunnel {
   geoip: string[];
   geosite: string[];
   rule_groups?: RuleGroups;
+  /** Omitted when there are none. */
+  groups?: NamedGroup[];
 }
 
 export interface RoutingProfile {
@@ -179,6 +207,8 @@ export interface ApplyResult {
 export interface RouteMatchResult {
   outbound: string;
   rule?: string | null;
+  /** Name of the named group that decided. */
+  group?: string | null;
 }
 
 export interface Settings {
@@ -188,6 +218,7 @@ export interface Settings {
   geoip_url?: string | null;
   geosite_url?: string | null;
   last_mode?: Mode | null;
+  last_group?: string | null;
   last_profile_id?: string | null;
   local_dns?: string | null;
   proxy_port?: number | null;
@@ -196,11 +227,30 @@ export interface Settings {
   tun_stack?: string;
 }
 
+/** Bytes by path. Bytes whose path was not observed are in neither. */
+export interface PathBytes {
+  tunnel_up: number;
+  tunnel_down: number;
+  direct_up: number;
+  direct_down: number;
+}
+
+export interface AppUsage {
+  /** Lowercase exe name; "" = unknown process, "*other*" = apps over the cap. */
+  app: string;
+  session: PathBytes;
+  last_7d: PathBytes;
+  last_30d: PathBytes;
+  all_time: PathBytes;
+}
+
 export interface DailyUsage {
   date: string;
   up_bytes: number;
   down_bytes: number;
   duration_secs: number;
+  /** Absent on older services. */
+  paths?: PathBytes;
 }
 
 export interface ProfileUsage {
@@ -222,6 +272,10 @@ export interface UsageStats {
   total_sessions: number;
   daily: DailyUsage[];
   by_profile: ProfileUsage[];
+  /** The fields below are absent on older services. */
+  session_paths?: PathBytes;
+  all_time_paths?: PathBytes;
+  by_app?: AppUsage[];
 }
 
 export type UsageResetScope = "session" | "all_time";
@@ -253,6 +307,8 @@ export interface UpdateInfo {
   pub_date?: string | null;
   is_portable?: boolean;
   download_url?: string | null;
+  /** Set when the check itself failed; `available` is then meaningless. */
+  error?: string | null;
 }
 
 export interface UpdateProgressEvent {
@@ -272,6 +328,8 @@ export interface UiSettings {
   sentry_enabled: boolean;
   auto_check_updates: boolean;
   update_channel: UpdateChannel;
+  /** True once the user picked a channel with the toggle. */
+  update_channel_chosen: boolean;
 }
 
 export interface BugReportResult {

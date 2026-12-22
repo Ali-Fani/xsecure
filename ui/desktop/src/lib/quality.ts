@@ -1,61 +1,29 @@
 // SPDX-License-Identifier: MIT
 
-export const QUALITY_PROFILES = [
-  "Balanced",
-  "SensitiveAccounts",
-  "Streaming",
-  "GamingRealtime",
-] as const;
-export type QualityProfile = (typeof QUALITY_PROFILES)[number];
+import type { ServerQuality } from "./ipc-types";
 
-export const CATEGORIES = ["behavioral", "network", "ip_profile", "hygiene"] as const;
-export type Category = (typeof CATEGORIES)[number];
+export type QualityGrade = "excellent" | "good" | "fair" | "poor";
 
-export type Verdict = "pass" | "challenged" | "blocked" | "failed";
-export type Tier = "S" | "A" | "B" | "C";
-
-export interface GameResult {
-  id: string;
-  /** UDP beacons give a real ping; the rest time a server reply, connection setup included. */
-  udp: boolean;
-  sent: number;
-  received: number;
-  median_ms: number | null;
-}
-
-export interface QualityReport {
-  server_id: string | null;
-  country_code: string | null;
-  asn: number | null;
-  asn_org: string | null;
-  ip_type: "Residential" | "Business" | "Datacenter" | "Unknown";
-  ptr_record: string | null;
-  egress_ipv4: string | null;
-  category_scores: Record<Category, number | null>;
-  applied_caps: string[];
-  final_score: number;
-  tier: Tier;
-  raw_metrics: {
-    blocklist_hits: string[] | null;
-    behavioral: { id: string; verdict: Verdict }[];
-    network: {
-      median_ms: number | null;
-      p95_ms: number | null;
-      jitter_ms: number | null;
-      failure_rate: number;
-      throughput_mbps: number | null;
-      games: GameResult[];
-    } | null;
-  };
-  warnings: string[];
-}
-
-export type QualityReports = Record<QualityProfile, QualityReport>;
-
-/** The scorer's preset weights, shown next to each category. */
-export const WEIGHTS: Record<QualityProfile, Record<Category, number>> = {
-  Balanced: { behavioral: 0.4, network: 0.3, ip_profile: 0.2, hygiene: 0.1 },
-  SensitiveAccounts: { behavioral: 0.45, network: 0.1, ip_profile: 0.35, hygiene: 0.1 },
-  Streaming: { behavioral: 0.45, network: 0.35, ip_profile: 0.05, hygiene: 0.15 },
-  GamingRealtime: { behavioral: 0.15, network: 0.65, ip_profile: 0.1, hygiene: 0.1 },
+export const GRADE_BARS: Record<QualityGrade, 1 | 2 | 3 | 4> = {
+  excellent: 4,
+  good: 3,
+  fair: 2,
+  poor: 1,
 };
+
+/** Lower is better: delay, plus twice the variation, plus a penalty per failed percent. */
+export function qualityScore(q: ServerQuality): number {
+  return q.delay_ms + 2 * q.jitter_ms + 10 * q.loss_pct;
+}
+
+export function qualityGrade(q: ServerQuality): QualityGrade {
+  const score = qualityScore(q);
+  if (q.loss_pct >= 50 || score > 500) return "poor";
+  if (score > 300) return "fair";
+  if (score > 150) return "good";
+  return "excellent";
+}
+
+export function isStable(q: ServerQuality): boolean {
+  return q.loss_pct === 0 && q.jitter_ms <= 30;
+}

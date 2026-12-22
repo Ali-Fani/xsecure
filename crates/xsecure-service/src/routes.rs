@@ -19,7 +19,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-use xsecure_core::{DomainMatch, SplitMode, SplitTunnel};
+use xsecure_core::{DomainMatch, RouteTarget, SplitMode, SplitTunnel, carve_cidrs};
 
 use crate::{log_debug, log_info, log_warn};
 
@@ -523,6 +523,54 @@ impl Drop for RouteSession {
     }
 }
 
+const GROUP_WARNING: &str = "Some group entries cannot be applied on this VPN type: routes follow IP ranges and \
+                             exact host names in the mode's direction only";
+
+/// What `apply_split_routes` installs: `ips` and `domains` go the mode's way, `opposite_ips`
+/// only narrow them.
+struct RoutePlan {
+    ips: Vec<String>,
+    domains: Vec<DomainMatch>,
+    opposite_ips: Vec<String>,
+    warning: Option<&'static str>,
+}
+
+fn in_any(ip: IpAddr, ranges: &[IpCidr]) -> bool {
+    ranges.iter().any(|r| match (r, ip) {
+        (IpCidr::V4(c), IpAddr::V4(a)) => c.contains(&Ipv4Cidr::host(a)),
+        (IpCidr::V6(c), IpAddr::V6(a)) => c.contains(&Ipv6Cidr::host(a)),
+        _ => false,
+    })
+}
+
+fn plan_split(split: &SplitTunnel) -> RoutePlan {
+    // Disabled matcher families contribute no routes.
+    let mut plan = RoutePlan {
+        ips: if split.rule_groups.ips.enabled { split.ips.clone() } else { Vec::new() },
+        domains: if split.rule_groups.domains.enabled { split.domains.clone() } else { Vec::new() },
+        opposite_ips: Vec::new(),
+        warning: None,
+    };
+    let matched = if split.mode == SplitMode::Include { RouteTarget::Proxy } else { RouteTarget::Direct };
+    let mut active = false;
+    for g in split.groups.iter().filter(|g| g.enabled) {
+        active = true;
+        if g.target == matched {
+            plan.ips.extend(g.ips.iter().cloned());
+            plan.domains.extend(g.domains.iter().cloned());
+        } else {
+            plan.opposite_ips.extend(g.ips.iter().cloned());
+            if !g.domains.is_empty() {
+                plan.warning = Some(GROUP_WARNING);
+            }
+        }
+    }
+    if active && plan.domains.iter().any(|d| !matches!(d, DomainMatch::Exact(_))) {
+        plan.warning = Some(GROUP_WARNING);
+    }
+    plan
+}
+
 /// Builds and configures route surgery for a split-tunnel profile.
 ///
 /// - `tunnel_if_index`: the interface index of the tunnel adapter.
@@ -537,21 +585,31 @@ pub fn apply_split_routes(
     if split.mode == SplitMode::Off {
         return Ok((session, None));
     }
-    // Disabled matcher groups contribute no routes.
-    let mut effective = split.clone();
-    if !effective.rule_groups.ips.enabled {
-        effective.ips.clear();
-    }
-    if !effective.rule_groups.domains.enabled {
-        effective.domains.clear();
-    }
-    let split = &effective;
+    let plan = plan_split(split);
 
     // 1. Gather all IP CIDRs from `split.ips`
     let mut v4_list = Vec::new();
     let mut v6_list = Vec::new();
 
-    for ip_str in &split.ips {
+    // Domain against IP: direct wins, so in Include mode a resolved proxy host inside a direct
+    // group range gets no tunnel route.
+    let direct: Vec<IpCidr> = if split.mode == SplitMode::Include {
+        plan.opposite_ips.iter().filter_map(|c| IpCidr::parse(c).ok()).collect()
+    } else {
+        Vec::new()
+    };
+    let resolved: Vec<String> = resolve_exact_hostnames(&plan.domains)
+        .into_iter()
+        .filter(|ip| !in_any(*ip, &direct))
+        .map(|ip| ip.to_string())
+        .collect();
+    let keep: Vec<&str> = plan.ips.iter().map(String::as_str).collect();
+    let opposite: Vec<&str> = plan.opposite_ips.iter().map(String::as_str).collect();
+    // Longest prefix wins between the two directions; an exact tie goes direct.
+    let mut wanted = carve_cidrs(&keep, &opposite, split.mode == SplitMode::Exclude).map_err(|e| e.to_string())?;
+    wanted.extend(resolved);
+
+    for ip_str in &wanted {
         match IpCidr::parse(ip_str) {
             Ok(IpCidr::V4(c)) => v4_list.push(c),
             Ok(IpCidr::V6(c)) => v6_list.push(c),
@@ -559,20 +617,13 @@ pub fn apply_split_routes(
         }
     }
 
-    // 2. Resolve exact hostnames and add them as /32 or /128
-    let resolved_ips = resolve_exact_hostnames(&split.domains);
-    for ip in resolved_ips {
-        match ip {
-            IpAddr::V4(v4) => v4_list.push(Ipv4Cidr::host(v4)),
-            IpAddr::V6(v6) => v6_list.push(Ipv6Cidr::host(v6)),
-        }
-    }
-
-    // 3. Aggregate CIDRs
+    // 2. Aggregate CIDRs
     let agg_v4 = aggregate_ipv4_cidrs(&v4_list);
     let agg_v6 = aggregate_ipv6_cidrs(&v6_list);
     let total_routes = agg_v4.len() + agg_v6.len();
-    let warning = check_route_count_warning(total_routes);
+    let warnings: Vec<String> =
+        check_route_count_warning(total_routes).into_iter().chain(plan.warning.map(str::to_string)).collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
 
     match split.mode {
         SplitMode::Include => {
@@ -658,6 +709,48 @@ pub fn apply_split_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn group(target: RouteTarget, domains: Vec<DomainMatch>, ips: &[&str]) -> xsecure_core::NamedGroup {
+        xsecure_core::NamedGroup {
+            id: "g".into(),
+            name: "Secret name".into(),
+            enabled: true,
+            target,
+            domains,
+            ips: ips.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn route_plan_takes_the_mode_direction_and_warns_about_the_rest() {
+        let mut split = SplitTunnel {
+            mode: SplitMode::Include,
+            ips: vec!["10.0.0.0/8".into()],
+            domains: vec![DomainMatch::Suffix("example.com".into())],
+            ..SplitTunnel::default()
+        };
+        // Without groups: the base lists as before, no warning.
+        let plan = plan_split(&split);
+        assert_eq!((plan.ips.len(), plan.domains.len(), plan.opposite_ips.len()), (1, 1, 0));
+        assert!(plan.warning.is_none());
+
+        split.domains.clear();
+        split.groups = vec![
+            group(RouteTarget::Proxy, vec![DomainMatch::Exact("a.test".into())], &["192.0.2.0/24"]),
+            group(RouteTarget::Direct, vec![], &["10.1.0.0/16"]),
+        ];
+        let plan = plan_split(&split);
+        assert_eq!(plan.ips, ["10.0.0.0/8", "192.0.2.0/24"]);
+        assert_eq!(plan.opposite_ips, ["10.1.0.0/16"]);
+        assert!(plan.warning.is_none(), "IP-only opposite groups are honoured");
+
+        split.groups.push(group(RouteTarget::Direct, vec![DomainMatch::Suffix("b.test".into())], &[]));
+        let warning = plan_split(&split).warning.expect("opposite-target names cannot be honoured");
+        assert!(!warning.contains("Secret"));
+
+        split.groups = vec![group(RouteTarget::Proxy, vec![DomainMatch::Keyword("x".into())], &[])];
+        assert!(plan_split(&split).warning.is_some());
+    }
 
     #[test]
     fn cidr_parse_and_normalize() {

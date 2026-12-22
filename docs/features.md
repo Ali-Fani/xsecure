@@ -74,7 +74,8 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | TUN mode (system-wide), `strict_route` on. Kinds A and B; OpenVPN and IKEv2 use their own adapter | v1 |
 | System proxy mode (HTTP + SOCKS on localhost, no TUN). Kinds A and B only | v1 |
 | Latency test: TCP ping for every protocol; real URL test through the proxy for kinds A and B | v1 |
-| Auto-select the fastest server in a group, with failover (sing-box `urltest`). Kinds A and B | v1 |
+| Auto server picker: chooses by median delay, jitter and failures, switches live on failure or when another server stays clearly better, for all servers or one group. Native sing-box servers; Xray/AmneziaWG-only lists are picked by TCP ping at connect only | v1 |
+| Usage statistics per app, split by tunnel and direct (session, 7 days, 30 days, all time). Stores executable file names only, never paths or sites | v1 |
 | Kill switch (WFP filters in the service, blocking everything except the active tunnel adapter, the engine binaries and excluded apps, while connected or connecting) | v1 |
 | Boot-time firewall (block until connected) | v1.x |
 | Auto-connect at boot / on untrusted Wi-Fi | v1 / Later |
@@ -90,6 +91,7 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | Match IP / CIDR (v4 and v6) | v1 |
 | Match domains: exact, suffix, keyword, regex | v1 |
 | GeoIP and GeoSite (remote rule-sets, cached) | v1 |
+| Named split-tunnel groups (websites and IPs, each Direct or VPN, most specific entry wins, applied live) | v1 |
 | Several routing profiles, switchable from the tray | v1 |
 | Changes apply while connected: matcher edits live, server switch live, other changes by an automatic engine restart ([ADR 0005](adr/0005-split-tunneling-model.md)) | v1 (spike first) |
 | Presets (for example "Iran direct", "Bypass LAN", "Only browsers") | v1 |

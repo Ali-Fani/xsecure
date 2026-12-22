@@ -4,14 +4,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   AppWindow,
-  Check,
+  ChevronDown,
+  Eye,
   FolderOpen,
+  Keyboard,
   LayoutGrid,
   Loader2,
   Map as MapIcon,
   Activity,
+  FolderPlus,
+  ListPlus,
   PanelRight,
+  MoreVertical,
   Plus,
+  Route,
   Search,
   Trash2,
   X,
@@ -25,10 +31,31 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   Select,
   SelectContent,
@@ -42,6 +69,7 @@ import {
   ipc,
   type AppRoute,
   type ConnectionInfo,
+  type DomainMatch,
   type RouteMatchResult,
   type RouteTarget,
   type RoutingProfile,
@@ -50,8 +78,12 @@ import {
 } from "@/lib/ipc";
 import {
   APP_PRESETS,
+  appendLines,
   defaultRouteForMode,
   followedTarget,
+  insertLines,
+  parseDomainLine,
+  removeLines,
   withGroup,
   type GroupKey,
   extractBaseName,
@@ -61,15 +93,21 @@ import {
   matcherValue,
   modeForDefaultRoute,
   normalizeAppRoutes,
-  parseDomainLine,
+  parseDomainsText,
+  parseListText,
   togglePresetRoute,
   withAppRoutes,
 } from "@/lib/split-helpers";
 import { formatTemplate } from "@/lib/format";
 import { computeRates, type ConnTotals, type Rate } from "@/components/split/layout";
 import { SplitFlowCanvas } from "@/components/split/SplitFlowCanvas";
-import { SplitInspectorDrawer } from "@/components/split/SplitInspectorDrawer";
-import type { InspectorSection } from "@/components/split/context";
+import { SplitInspectorDrawer, type RuleSection } from "@/components/split/SplitInspectorDrawer";
+import { RuleAddField } from "@/components/split/RuleEditor";
+import { domainKey, ipKey } from "@/lib/rule-parser";
+import type { AddSection, InspectorSection } from "@/components/split/context";
+import { NewGroupDialog } from "@/components/split/NewGroupDialog";
+import { useNamedGroups } from "@/components/split/useNamedGroups";
+import { groupsOf, MAX_GROUPS } from "@/lib/groups";
 
 export function SplitPage() {
   const { t } = useI18n();
@@ -115,27 +153,40 @@ export function SplitPage() {
   const [geositeText, setGeositeText] = useState("");
   const [saving, setSaving] = useState(false);
 
-  // Sync draft when switching routing profile from outside
   const lastProfileIdRef = useRef<string | null>(null);
+  /** Undo toasts of removed rules; they belong to the profile on screen. */
+  const ruleToastsRef = useRef<Array<string | number>>([]);
+  const loadProfile = useCallback((profile: RoutingProfile) => {
+    ruleToastsRef.current.splice(0).forEach((id) => toast.dismiss(id));
+    lastProfileIdRef.current = profile.id;
+    setDraft({
+      ...profile,
+      split: withAppRoutes(profile.split, normalizeAppRoutes(profile.split)),
+    });
+    setDomainsText(profile.split.domains.map(formatDomainMatch).join("\n"));
+    setIpsText(profile.split.ips.join("\n"));
+    setGeoipText(profile.split.geoip.join("\n"));
+    setGeositeText(profile.split.geosite.join("\n"));
+  }, []);
+
+  // Sync draft when switching routing profile from outside
   useEffect(() => {
-    if (!activeProfile) return;
-    if (lastProfileIdRef.current !== activeProfile.id) {
-      lastProfileIdRef.current = activeProfile.id;
-      setDraft({
-        ...activeProfile,
-        split: withAppRoutes(activeProfile.split, normalizeAppRoutes(activeProfile.split)),
-      });
-      setDomainsText(activeProfile.split.domains.map(formatDomainMatch).join("\n"));
-      setIpsText(activeProfile.split.ips.join("\n"));
-      setGeoipText(activeProfile.split.geoip.join("\n"));
-      setGeositeText(activeProfile.split.geosite.join("\n"));
-    }
-  }, [activeProfile]);
+    if (activeProfile && lastProfileIdRef.current !== activeProfile.id) loadProfile(activeProfile);
+  }, [activeProfile, loadProfile]);
 
   const debounceRef = useRef<number | null>(null);
+  const pendingIdRef = useRef<string | null>(null);
+  /** Drops the delayed save of a profile that is about to be saved now or deleted. */
+  const cancelPendingSave = (id: string) => {
+    if (debounceRef.current === null || pendingIdRef.current !== id) return;
+    window.clearTimeout(debounceRef.current);
+    debounceRef.current = null;
+    setSaving(false);
+  };
   const scheduleSave = useCallback(
     (nextProfile: RoutingProfile) => {
       if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
+      pendingIdRef.current = nextProfile.id;
       setSaving(true);
       debounceRef.current = window.setTimeout(() => {
         debounceRef.current = null;
@@ -229,10 +280,14 @@ export function SplitPage() {
   const [manualOpen, setManualOpen] = useState(false);
   const [manualExe, setManualExe] = useState("");
   const handleAddExeButton = async () => {
-    const picked = await ipc.browseExeFile().catch(() => null);
-    if (picked) {
+    try {
+      const picked = await ipc.browseExeFile();
+      if (!picked) return; // Cancelled.
       handleAddApps([{ name: extractBaseName(picked), path: picked }]);
-    } else {
+      setManualExe("");
+      setManualOpen(false);
+    } catch (e) {
+      toast.error(String(e));
       setManualOpen(true);
     }
   };
@@ -360,70 +415,142 @@ export function SplitPage() {
     [profiles, status.active_profile_id]
   );
 
-  // Domains & IPs save
-  const handleSaveDomainsIps = () => {
-    const domains = domainsText
-      .split(/\r?\n/)
-      .map(parseDomainLine)
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-    const ips = ipsText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const next: RoutingProfile = {
-      ...draft,
-      split: { ...draft.split, domains, ips },
-    };
+  // Explicit saves write the latest rules plus one editor; other editors keep their unsaved text.
+  const saveNow = (fn: (s: RoutingProfile["split"]) => RoutingProfile["split"]) => {
+    cancelPendingSave(draftRef.current.id);
+    const next: RoutingProfile = { ...draftRef.current, split: fn(draftRef.current.split) };
+    draftRef.current = next;
     setDraft(next);
-    void saveRouting(next);
+    void saveRouting(next).catch((e) => toast.error(String(e)));
+  };
+  const handleSaveDomains = () =>
+    saveNow((s) => ({ ...s, domains: parseDomainsText(domainsText) }));
+  const handleSaveIps = () => saveNow((s) => ({ ...s, ips: parseListText(ipsText) }));
+  const handleSaveGeo = () =>
+    saveNow((s) => ({ ...s, geoip: parseListText(geoipText), geosite: parseListText(geositeText) }));
+
+  // Rows save at once. The text editors get the same change without losing anything typed.
+  const lineKey = (line: string) => {
+    const d = parseDomainLine(line);
+    return d ? domainKey(d) : "";
+  };
+  const named = useNamedGroups({
+    draftRef,
+    saveNow,
+    domainsText,
+    ipsText,
+    setDomainsText,
+    setIpsText,
+    toastsRef: ruleToastsRef,
+  });
+
+  function removeEntry<T>(
+    section: RuleSection,
+    index: number,
+    key: (item: T) => string,
+    keyOfLine: (line: string) => string,
+    label: (item: T) => string,
+    setText: (fn: (v: string) => string) => void
+  ) {
+    const list = draftRef.current.split[section] as T[];
+    const item = list[index];
+    if (item === undefined) return;
+    const id = draftRef.current.id;
+    const wanted = key(item);
+    const rest = list.filter((_, i) => i !== index);
+    const nextKey = rest[index] === undefined ? null : key(rest[index]);
+    const all = !rest.some((other) => key(other) === wanted);
+    saveNow((s) => ({ ...s, [section]: rest }));
+    // Computed outside the updater so Undo can restore the lines exactly as typed.
+    const text = section === "ips" ? ipsText : domainsText;
+    const { removed } = removeLines(text, (l) => keyOfLine(l) === wanted, all);
+    setText((v) => removeLines(v, (l) => keyOfLine(l) === wanted, all).text);
+    const toastId = toast(formatTemplate(t("split_rule_removed"), label(item)), {
+      action: {
+        label: t("split_undo"),
+        onClick: () => {
+          if (draftRef.current.id !== id) return;
+          const current = draftRef.current.split[section] as T[];
+          if (current.some((other) => key(other) === wanted) && all) return;
+          const restored = [...current];
+          restored.splice(Math.min(index, restored.length), 0, item);
+          saveNow((s) => ({ ...s, [section]: restored }));
+          setText((v) => insertLines(v, removed, (l) => keyOfLine(l) === nextKey));
+        },
+      },
+    });
+    ruleToastsRef.current.push(toastId);
+  }
+  const removeRule = (section: RuleSection, index: number) => {
+    if (section === "ips") {
+      removeEntry<string>("ips", index, ipKey, ipKey, (ip) => ip, setIpsText);
+    } else {
+      removeEntry<DomainMatch>(
+        "domains",
+        index,
+        domainKey,
+        lineKey,
+        (d) => Object.values(d)[0] as string,
+        setDomainsText
+      );
+    }
   };
 
-  // Geo presets
+  const [addOpen, setAddOpen] = useState(false);
+  /** Destination chosen in the Add dialog; "" is the standard lists. */
+  const [addTo, setAddTo] = useState("");
+  const addDest = groupsOf(draft.split).find((g) => g.id === addTo);
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
+  const addRuleRef = useRef<HTMLButtonElement>(null);
+  const [focusAdd, setFocusAdd] = useState<AddSection | null>(null);
+  const clearFocusAdd = useCallback(() => setFocusAdd(null), []);
+
+  // Geo presets add to the saved rules, and to the editors without replacing what was typed.
   const applyGeoPreset = (preset: "bypass_lan" | "iran" | "browsers") => {
-    const next = { ...draft, split: { ...draft.split } };
+    const add = (list: string[], extra: string[]) => Array.from(new Set([...list, ...extra]));
     if (preset === "bypass_lan") {
-      next.split.mode = "Exclude";
-      next.split.geoip = Array.from(new Set([...next.split.geoip, "private"]));
-      next.split.ips = Array.from(
-        new Set([...next.split.ips, "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"])
-      );
-      setGeoipText(next.split.geoip.join("\n"));
-      setIpsText(next.split.ips.join("\n"));
+      const lan = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"];
+      saveNow((s) => ({
+        ...s,
+        mode: "Exclude",
+        geoip: add(s.geoip, ["private"]),
+        ips: add(s.ips, lan),
+      }));
+      setGeoipText((v) => appendLines(v, ["private"]));
+      setIpsText((v) => appendLines(v, lan));
     } else if (preset === "iran") {
-      next.split.mode = "Exclude";
-      next.split.geoip = Array.from(new Set([...next.split.geoip, "private", "ir"]));
-      next.split.geosite = Array.from(new Set([...next.split.geosite, "ir"]));
-      next.split.domains = [
-        ...next.split.domains,
-        ...(!next.split.domains.some((d) => "Suffix" in d && d.Suffix === "ir")
-          ? [{ Suffix: "ir" }]
-          : []),
-      ];
-      setGeoipText(next.split.geoip.join("\n"));
-      setGeositeText(next.split.geosite.join("\n"));
-      setDomainsText(next.split.domains.map(formatDomainMatch).join("\n"));
+      saveNow((s) => ({
+        ...s,
+        mode: "Exclude",
+        geoip: add(s.geoip, ["private", "ir"]),
+        geosite: add(s.geosite, ["ir"]),
+        domains: s.domains.some((d) => "Suffix" in d && d.Suffix === "ir")
+          ? s.domains
+          : [...s.domains, { Suffix: "ir" }],
+      }));
+      setGeoipText((v) => appendLines(v, ["private", "ir"]));
+      setGeositeText((v) => appendLines(v, ["ir"]));
+      setDomainsText((v) => appendLines(v, ["suffix:ir"]));
     } else {
-      next.split.mode = "Include";
       const browserRoutes: AppRoute[] = [
         { matcher: { Name: "chrome.exe" }, target: "Proxy" },
         { matcher: { Name: "firefox.exe" }, target: "Proxy" },
         { matcher: { Name: "msedge.exe" }, target: "Proxy" },
       ];
-      next.split = withAppRoutes(next.split, browserRoutes);
+      saveNow((s) => withAppRoutes({ ...s, mode: "Include" }, browserRoutes));
     }
-    setDraft(next);
-    void saveRouting(next);
   };
 
-  const handleSaveGeo = () => {
-    const geoip = geoipText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const geosite = geositeText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const next: RoutingProfile = {
-      ...draft,
-      split: { ...draft.split, geoip, geosite },
-    };
-    setDraft(next);
-    void saveRouting(next);
+  const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
+  const unsaved = {
+    domains: differs(
+      parseDomainsText(domainsText).map(formatDomainMatch),
+      draft.split.domains.map(formatDomainMatch)
+    ),
+    ips: differs(parseListText(ipsText), draft.split.ips),
+    geo:
+      differs(parseListText(geoipText), draft.split.geoip) ||
+      differs(parseListText(geositeText), draft.split.geosite),
   };
 
   // Rule Tester
@@ -438,171 +565,290 @@ export function SplitPage() {
     }
   };
 
+  // Profile management
+  const [confirm, setConfirm] = useState<"delete-profile" | "remove-all" | null>(null);
+  const profileMenuRef = useRef<HTMLButtonElement>(null);
+  const handleSelectProfile = (id: string) => {
+    const found = routing.routing.find((r) => r.id === id);
+    if (!found) return;
+    loadProfile(found);
+    void activateRouting(found.id);
+  };
+  const handleNewProfile = () => {
+    const id = `rt-${Date.now()}`;
+    const created: RoutingProfile = {
+      id,
+      name: t("split_new_name"),
+      split: { mode: "Exclude", apps: [], app_routes: [], ips: [], domains: [], geoip: [], geosite: [] },
+    };
+    loadProfile(created);
+    void saveRouting(created).then(() => activateRouting(id));
+  };
+  const handleConfirm = () => {
+    if (confirm === "delete-profile") {
+      cancelPendingSave(draft.id);
+      void removeRouting(draft.id).catch((e) => toast.error(String(e)));
+    } else if (confirm === "remove-all") {
+      handleClearApps();
+    }
+  };
+
+  // The app filter only earns toolbar space once the canvas gets crowded.
+  const showSearch = appRoutes.length > 6;
+  const presets = APP_PRESETS.flatMap((preset) => {
+    const key = preset.exeName.toLowerCase();
+    const active = appRoutes.some((r) => matcherKey(r.matcher) === key);
+    const found = pickerApps.find((a) => extractBaseName(a.name).toLowerCase() === key);
+    // Only offer presets for apps actually found on this device (or already routed).
+    return active || found ? [{ preset, active, found }] : [];
+  });
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
-        <Select
-          value={draft.id}
-          onValueChange={(id) => {
-            const found = routing.routing.find((r) => r.id === id);
-            if (found) {
-              lastProfileIdRef.current = found.id;
-              setDraft({
-                ...found,
-                split: withAppRoutes(found.split, normalizeAppRoutes(found.split)),
-              });
-              void activateRouting(found.id);
-            }
-          }}
-        >
-          <SelectTrigger className="w-48">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {routing.routing.map((r) => (
-              <SelectItem key={r.id} value={r.id}>
-                {r.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            const id = `rt-${Date.now()}`;
-            const created: RoutingProfile = {
-              id,
-              name: t("split_new_name"),
-              split: { mode: "Exclude", apps: [], app_routes: [], ips: [], domains: [], geoip: [], geosite: [] },
-            };
-            lastProfileIdRef.current = id;
-            setDraft(created);
-            void saveRouting(created).then(() => activateRouting(id));
-          }}
-        >
-          <Plus className="h-4 w-4" />
-          {t("btn_new")}
-        </Button>
-        {routing.routing.length > 1 && (
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label={t("btn_delete")}
-            onClick={() => void removeRouting(draft.id)}
-          >
-            <Trash2 className="h-4 w-4 text-destructive" />
-          </Button>
-        )}
-        {saving && (
-          <span className="inline-flex items-center gap-1 text-xs text-primary">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            {t("split_saving")}
-          </span>
-        )}
+      {/* Toolbar: labels collapse to icons (with tooltips) before anything wraps. */}
+      <div className="@container shrink-0 border-b">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-0.5">
+              <Select value={draft.id} onValueChange={handleSelectProfile}>
+                <SelectTrigger
+                  aria-label={t("split_profiles")}
+                  data-testid="profile-select"
+                  className="h-8 w-32 @[46rem]:w-40"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {routing.routing.map((r) => (
+                    <SelectItem key={r.id} value={r.id}>
+                      {r.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <DropdownMenu modal={false}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        ref={profileMenuRef}
+                        variant="ghost"
+                        size="sm"
+                        className="w-8 px-0"
+                        data-testid="profile-menu"
+                        aria-label={t("split_profile_menu")}
+                      >
+                        <MoreVertical />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>{t("split_profile_menu")}</TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent>
+                  <DropdownMenuItem data-testid="menu-new-profile" onSelect={handleNewProfile}>
+                    <Plus />
+                    {t("split_profile_new")}
+                  </DropdownMenuItem>
+                  {routing.routing.length > 1 && (
+                    <DropdownMenuItem
+                      data-testid="menu-delete-profile"
+                      className="text-destructive focus:text-destructive"
+                      onSelect={() => setConfirm("delete-profile")}
+                    >
+                      <Trash2 />
+                      {t("split_profile_delete")}
+                    </DropdownMenuItem>
+                  )}
+                  {appRoutes.length > 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        data-testid="menu-remove-all"
+                        className="text-destructive focus:text-destructive"
+                        onSelect={() => setConfirm("remove-all")}
+                      >
+                        <X />
+                        {t("split_remove_all")}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
 
-        <span className="mx-1 h-5 w-px bg-border" />
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <Button size="sm" data-testid="add-app">
+                  <Plus />
+                  {t("split_add_app")}
+                  <ChevronDown className="hidden opacity-70 @[52rem]:block" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent>
+                <DropdownMenuItem data-testid="menu-running-apps" onSelect={() => void openRunningApps()}>
+                  <AppWindow />
+                  {t("split_add_running")}
+                </DropdownMenuItem>
+                <DropdownMenuItem data-testid="menu-browse-exe" onSelect={() => void handleAddExeButton()}>
+                  <FolderOpen />
+                  {t("split_add_browse")}
+                </DropdownMenuItem>
+                <DropdownMenuItem data-testid="menu-type-exe" onSelect={() => setManualOpen(true)}>
+                  <Keyboard />
+                  {t("split_add_type")}
+                </DropdownMenuItem>
+                {presets.length > 0 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>{t("split_suggested")}</DropdownMenuLabel>
+                    {presets.map(({ preset, active, found }) => (
+                      <DropdownMenuCheckboxItem
+                        key={preset.id}
+                        checked={active}
+                        data-testid={`preset-${preset.id}`}
+                        title={found?.path}
+                        onCheckedChange={() => commitRoutes(togglePresetRoute(appRoutes, preset))}
+                      >
+                        {found?.icon_base64 ? (
+                          <img
+                            src={`data:image/png;base64,${found.icon_base64}`}
+                            alt=""
+                            className="h-4 w-4 object-contain"
+                          />
+                        ) : (
+                          <AppWindow />
+                        )}
+                        {preset.label}
+                      </DropdownMenuCheckboxItem>
+                    ))}
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
 
-        <Button size="sm" onClick={() => void handleAddExeButton()}>
-          <FolderOpen className="h-4 w-4" />
-          {t("split_add_exe")}
-        </Button>
-        <Button size="sm" variant="outline" onClick={() => void openRunningApps()}>
-          <AppWindow className="h-4 w-4" />
-          {t("split_running_apps")}
-        </Button>
-        {APP_PRESETS.map((preset) => {
-          const key = preset.exeName.toLowerCase();
-          const active = appRoutes.some((r) => matcherKey(r.matcher) === key);
-          const found = pickerApps.find((a) => extractBaseName(a.name).toLowerCase() === key);
-          // Only offer presets for apps actually found on this device (or already routed).
-          if (!active && !found) return null;
-          return (
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <Button ref={addRuleRef} size="sm" variant="outline" data-testid="add-rule">
+                  <ListPlus />
+                  {t("split_add_rule")}
+                  <ChevronDown className="hidden opacity-70 @[52rem]:block" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent>
+                <DropdownMenuItem
+                  data-testid="menu-add-rules"
+                  onSelect={() => {
+                    setAddTo("");
+                    setAddOpen(true);
+                  }}
+                >
+                  <ListPlus />
+                  {t("split_add_rules_item")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  data-testid="menu-new-group"
+                  disabled={groupsOf(draft.split).length >= MAX_GROUPS}
+                  onSelect={() => setNewGroupOpen(true)}
+                >
+                  <FolderPlus />
+                  {t(groupsOf(draft.split).length >= MAX_GROUPS ? "split_group_limit" : "split_group_new")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+
             <Button
-              key={preset.id}
               size="sm"
-              variant={active ? "secondary" : "outline"}
-              data-testid={`preset-${preset.id}`}
-              title={found?.path}
-              className={active ? "border-primary/40 bg-primary/10 text-primary" : ""}
-              onClick={() => commitRoutes(togglePresetRoute(appRoutes, preset))}
+              variant="outline"
+              data-testid="toolbar-test-btn"
+              onClick={() => openInspector("tester")}
             >
-              {active ? (
-                <Check className="h-3.5 w-3.5" />
-              ) : found?.icon_base64 ? (
-                <img src={`data:image/png;base64,${found.icon_base64}`} alt="" className="h-4 w-4 object-contain" />
-              ) : null}
-              {preset.label}
+              <Route />
+              {t("split_test_route")}
             </Button>
-          );
-        })}
-        {appRoutes.length > 0 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive hover:text-destructive"
-            onClick={handleClearApps}
-          >
-            <Trash2 className="h-4 w-4" />
-            {formatTemplate(t("split_clear_apps"), appRoutes.length)}
-          </Button>
-        )}
+            {/* Fixed slot, so the saving indicator never moves its neighbours. */}
+            <span role="status" className="flex w-4 shrink-0 justify-center">
+              {saving && (
+                <span title={t("split_saving")}>
+                  <Loader2 aria-hidden className="h-4 w-4 animate-spin text-primary" />
+                  <span className="sr-only">{t("split_saving")}</span>
+                </span>
+              )}
+            </span>
+          </div>
 
-        <span className="mx-1 h-5 w-px bg-border" />
-
-        <Input
-          value={testHost}
-          data-testid="toolbar-test-input"
-          onChange={(e) => setTestHost(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && void handleTestRoute()}
-          placeholder={t("split_tester_placeholder")}
-          className="h-8 w-48 font-mono text-xs"
-        />
-        <Button size="sm" variant="outline" data-testid="toolbar-test-btn" onClick={() => void handleTestRoute()}>
-          {t("split_tester_btn")}
-        </Button>
-        <Input
-          value={nodeSearch}
-          onChange={(e) => setNodeSearch(e.target.value)}
-          placeholder={t("split_search_nodes")}
-          className="h-8 w-36 text-xs"
-        />
-
-        <div className="ms-auto flex items-center gap-1">
-          <Button
-            size="sm"
-            variant={liveTraffic ? "secondary" : "ghost"}
-            aria-pressed={liveTraffic}
-            data-testid="toggle-live-traffic"
-            onClick={() => setLiveTraffic((v) => !v)}
-          >
-            <Activity className="h-4 w-4" />
-            {t("split_live_traffic")}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setLayoutNonce((n) => n + 1)}>
-            <LayoutGrid className="h-4 w-4" />
-            {t("split_auto_layout")}
-          </Button>
-          <Button
-            size="sm"
-            variant={showMiniMap ? "secondary" : "ghost"}
-            aria-pressed={showMiniMap}
-            onClick={() => setShowMiniMap((v) => !v)}
-          >
-            <MapIcon className="h-4 w-4" />
-            {t("split_minimap")}
-          </Button>
-          <Button
-            size="sm"
-            variant={inspectorOpen ? "secondary" : "ghost"}
-            aria-pressed={inspectorOpen}
-            data-testid="toggle-inspector"
-            onClick={() => setInspectorOpen((v) => !v)}
-          >
-            <PanelRight className="h-4 w-4" />
-            {t("split_inspector_title")}
-          </Button>
+          <div className="ms-auto flex items-center gap-1">
+            {showSearch && (
+              <Input
+                value={nodeSearch}
+                data-testid="find-app"
+                aria-label={t("split_search_nodes")}
+                onChange={(e) => setNodeSearch(e.target.value)}
+                placeholder={t("split_search_nodes")}
+                className="h-8 w-28 text-xs @[60rem]:w-40"
+              />
+            )}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
+                  variant={liveTraffic ? "secondary" : "ghost"}
+                  aria-pressed={liveTraffic}
+                  aria-label={t("split_live_traffic")}
+                  data-testid="toggle-live-traffic"
+                  className="px-2"
+                  onClick={() => setLiveTraffic((v) => !v)}
+                >
+                  <Activity />
+                  <span className="hidden @[60rem]:inline">{t("split_live_traffic")}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{t("split_live_traffic")}</TooltipContent>
+            </Tooltip>
+            <DropdownMenu modal={false}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="px-2"
+                      data-testid="view-menu"
+                      aria-label={t("split_view")}
+                    >
+                      <Eye />
+                      <span className="hidden @[60rem]:inline">{t("split_view")}</span>
+                    </Button>
+                  </DropdownMenuTrigger>
+                </TooltipTrigger>
+                <TooltipContent>{t("split_view")}</TooltipContent>
+              </Tooltip>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem data-testid="menu-tidy" onSelect={() => setLayoutNonce((n) => n + 1)}>
+                  <LayoutGrid />
+                  {t("split_tidy_layout")}
+                </DropdownMenuItem>
+                <DropdownMenuCheckboxItem
+                  data-testid="menu-minimap"
+                  checked={showMiniMap}
+                  onCheckedChange={setShowMiniMap}
+                >
+                  <MapIcon />
+                  {t("split_show_minimap")}
+                </DropdownMenuCheckboxItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Button
+              size="sm"
+              variant={inspectorOpen ? "secondary" : "ghost"}
+              aria-pressed={inspectorOpen}
+              data-testid="toggle-inspector"
+              className="px-2"
+              onClick={() => setInspectorOpen((v) => !v)}
+            >
+              <PanelRight className="rtl:-scale-x-100" />
+              {t("split_inspector_title")}
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -644,7 +890,7 @@ export function SplitPage() {
             knownApps={pickerApps}
             liveTraffic={liveTraffic}
             showMiniMap={showMiniMap}
-            searchQuery={nodeSearch}
+            searchQuery={showSearch ? nodeSearch : ""}
             testResult={testResult}
             layoutNonce={layoutNonce}
             onSetSystemTarget={(target) => {
@@ -667,6 +913,11 @@ export function SplitPage() {
             onRemoveApps={handleRemoveApps}
             onToggleExact={handleToggleExactPath}
             onOpenInspector={openInspector}
+            onUpdateNamedGroup={named.update}
+            onAddRule={(section) => {
+              openInspector(section);
+              setFocusAdd(section);
+            }}
           />
           {appRoutes.length === 0 && (
             <p className="pointer-events-none absolute inset-x-0 top-3 mx-auto w-fit rounded-lg border border-dashed bg-card/80 px-3 py-1.5 text-xs text-muted-foreground">
@@ -682,6 +933,11 @@ export function SplitPage() {
                 {testResult.outbound.toUpperCase()}
               </Badge>
               <span className="font-mono">{testResult.rule ?? t("split_tester_no_rule")}</span>
+              {testResult.group && (
+                <bdi className="max-w-40 truncate font-semibold" title={testResult.group}>
+                  {testResult.group}
+                </bdi>
+              )}
               <button
                 type="button"
                 aria-label={t("btn_close")}
@@ -706,40 +962,158 @@ export function SplitPage() {
           onIpsText={setIpsText}
           onGeoipText={setGeoipText}
           onGeositeText={setGeositeText}
-          onSaveDomainsIps={handleSaveDomainsIps}
+          onSaveDomains={handleSaveDomains}
+          onSaveIps={handleSaveIps}
+          unsaved={unsaved}
           onSaveGeo={handleSaveGeo}
           onPreset={applyGeoPreset}
           testHost={testHost}
           onTestHost={setTestHost}
           onTest={() => void handleTestRoute()}
           testResult={testResult}
+          split={draft.split}
+          onAddRules={(rules, moves, from) => named.addRules(null, rules, moves, from)}
+          profileId={draft.id}
+          onNewGroup={() => setNewGroupOpen(true)}
+          groupActions={{
+            onUpdate: named.update,
+            onDelete: (id) => {
+              named.remove(id);
+              setInspectorSection("domains");
+            },
+            onAdd: named.addRules,
+            onRemoveRule: named.removeFromGroup,
+            onMoveRule: named.moveRule,
+          }}
+          onRemoveRule={removeRule}
+          focusAdd={focusAdd}
+          onAddFocused={clearFocusAdd}
         />
       </div>
 
+      <Dialog open={addOpen} onOpenChange={setAddOpen}>
+        <DialogContent
+          className="max-w-lg"
+          data-testid="add-rule-dialog"
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            addRuleRef.current?.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{t("split_add_rule_title")}</DialogTitle>
+            <DialogDescription>{t("split_add_rule_desc")}</DialogDescription>
+          </DialogHeader>
+          {groupsOf(draft.split).length > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-sm font-medium">{t("split_add_to")}</span>
+              <Select value={addDest?.id ?? "standard"} onValueChange={(v) => setAddTo(v === "standard" ? "" : v)}>
+                <SelectTrigger data-testid="add-to" aria-label={t("split_add_to")} className="h-8 min-w-0 flex-1">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent className="max-w-96">
+                  <SelectItem value="standard">{t("split_standard_lists")}</SelectItem>
+                  {groupsOf(draft.split).map((g) => (
+                    <SelectItem key={g.id} value={g.id}>
+                      <span dir="auto" title={g.name} className="block truncate">
+                    {g.name}
+                  </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          <RuleAddField
+            split={draft.split}
+            dest={addDest}
+            onAdd={(rules, moves) => named.addRules(addDest?.id ?? null, rules, moves)}
+            onDone={() => setAddOpen(false)}
+            label={t("split_add_rule_title")}
+            testId="add-dialog"
+            rows={4}
+            placeholder={"example.com\n10.0.0.0/8"}
+            footer={
+              <p className="text-xs text-muted-foreground">
+                {t("split_add_keys")} {t("split_overlap_hint")}
+              </p>
+            }
+          />
+        </DialogContent>
+      </Dialog>
+
+      <NewGroupDialog
+        open={newGroupOpen}
+        onOpenChange={setNewGroupOpen}
+        split={draft.split}
+        onCreate={(group, moves) => {
+          named.create(group, moves);
+          openInspector(`group:${group.id}`);
+        }}
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          (document.querySelector<HTMLElement>('[data-testid="group-name"]') ?? addRuleRef.current)?.focus();
+        }}
+      />
+
+      <AlertDialog open={confirm !== null} onOpenChange={(open) => !open && setConfirm(null)}>
+        <AlertDialogContent
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            profileMenuRef.current?.focus();
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {confirm === "remove-all" ? t("split_remove_all_title") : t("split_delete_title")}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirm === "remove-all"
+                ? formatTemplate(t("split_remove_all_confirm"), appRoutes.length)
+                : formatTemplate(t("split_delete_confirm"), draft.name)}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="confirm-cancel">{t("btn_cancel")}</AlertDialogCancel>
+            <AlertDialogAction data-testid="confirm-ok" onClick={handleConfirm}>
+              {confirm === "remove-all" ? t("split_remove_all_action") : t("split_profile_delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       {/* Manual .exe Add Dialog */}
       <Dialog open={manualOpen} onOpenChange={setManualOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>{t("split_manual_exe_title")}</DialogTitle>
           </DialogHeader>
-          <Input
-            value={manualExe}
-            onChange={(e) => setManualExe(e.target.value)}
-            placeholder={t("split_manual_exe_placeholder")}
-            className="font-mono"
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && manualExe.trim()) {
-                handleAddApps([{ name: manualExe.trim() }]);
-                setManualExe("");
-                setManualOpen(false);
-              }
-            }}
-          />
+          <div className="flex gap-2">
+            <Input
+              value={manualExe}
+              onChange={(e) => setManualExe(e.target.value)}
+              placeholder={t("split_manual_exe_placeholder")}
+              aria-label={t("split_manual_exe_title")}
+              className="min-w-0 font-mono"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && manualExe.trim()) {
+                  handleAddApps([{ name: manualExe.trim() }]);
+                  setManualExe("");
+                  setManualOpen(false);
+                }
+              }}
+            />
+            <Button variant="outline" data-testid="manual-browse" onClick={() => void handleAddExeButton()}>
+              <FolderOpen className="h-4 w-4" />
+              {t("split_browse")}
+            </Button>
+          </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setManualOpen(false)}>
               {t("btn_cancel")}
             </Button>
             <Button
+              disabled={!manualExe.trim()}
               onClick={() => {
                 if (manualExe.trim()) {
                   handleAddApps([{ name: manualExe.trim() }]);

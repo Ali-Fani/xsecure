@@ -12,7 +12,7 @@ import {
   type QualityProfile,
   type QualityReports,
   type Verdict,
-} from "@/lib/quality";
+} from "@/lib/ip-quality";
 
 const VERDICTS: Record<Verdict, { icon: typeof Ban; tone: string }> = {
   pass: { icon: CheckCircle2, tone: "text-vpn" },
@@ -60,16 +60,16 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
 
   const facts: [string, string][] = report
     ? [
-        ["quality_median", ms(net?.median_ms)],
-        ["quality_p95", ms(net?.p95_ms)],
-        ["quality_jitter", ms(net?.jitter_ms)],
-        ["quality_failures", net ? `${Math.round(net.failure_rate * 100)}%` : "–"],
-        ["quality_speed", net?.throughput_mbps == null ? "–" : `${net.throughput_mbps.toFixed(1)} Mbit/s`],
-        ["quality_country", report.country_code ?? "–"],
-        ["quality_exit_ip", report.egress_ipv4 ?? "–"],
-        ["quality_network_owner", report.asn == null ? "–" : `AS${report.asn} ${report.asn_org ?? ""}`],
-        ["quality_ip_type", t(`quality_type_${report.ip_type}`)],
-        ["quality_ptr", report.ptr_record ?? t("quality_none")],
+        ["ipq_median", ms(net?.median_ms)],
+        ["ipq_p95", ms(net?.p95_ms)],
+        ["ipq_jitter", ms(net?.jitter_ms)],
+        ["ipq_failures", net ? `${Math.round(net.failure_rate * 100)}%` : "–"],
+        ["ipq_speed", net?.throughput_mbps == null ? "–" : `${net.throughput_mbps.toFixed(1)} Mbit/s`],
+        ["ipq_country", report.country_code ?? "–"],
+        ["ipq_exit_ip", report.egress_ipv4 ?? "–"],
+        ["ipq_network_owner", report.asn == null ? "–" : `AS${report.asn} ${report.asn_org ?? ""}`],
+        ["ipq_ip_type", t(`ipq_type_${report.ip_type}`)],
+        ["ipq_ptr", report.ptr_record ?? t("ipq_none")],
       ]
     : [];
 
@@ -92,7 +92,7 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                     {target.name}
                   </DialogPrimitive.Title>
                   <p className="text-xs text-muted-foreground">
-                    {formatTemplate(t("quality_scored_for"), t(`quality_profile_${profile}`))}
+                    {formatTemplate(t("ipq_scored_for"), t(`ipq_profile_${profile}`))}
                   </p>
                 </div>
                 <DialogPrimitive.Close
@@ -109,14 +109,14 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                     {report.applied_caps.map((c) => (
                       <li key={c} className="flex gap-2">
                         <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-destructive" />
-                        <span>{formatTemplate(t("quality_capped"), c)}</span>
+                        <span>{formatTemplate(t("ipq_capped"), c)}</span>
                       </li>
                     ))}
                   </ul>
                 )}
 
                 <section>
-                  <h3 className={heading}>{t("quality_compare")}</h3>
+                  <h3 className={heading}>{t("ipq_compare")}</h3>
                   <div className="grid grid-cols-4 gap-1.5">
                     {QUALITY_PROFILES.map((p) => {
                       const other = reports?.[p];
@@ -133,7 +133,7 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                           >
                             <QualityBadge report={other} />
                             <span className="text-center text-[10px] leading-tight text-muted-foreground">
-                              {t(`quality_profile_${p}`)}
+                              {t(`ipq_profile_${p}`)}
                             </span>
                           </button>
                         )
@@ -143,7 +143,7 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                 </section>
 
                 <section>
-                  <h3 className={heading}>{t("quality_breakdown")}</h3>
+                  <h3 className={heading}>{t("ipq_breakdown")}</h3>
                   <div className="space-y-2.5">
                     {CATEGORIES.map((c) => {
                       const score = report.category_scores[c];
@@ -151,19 +151,19 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                         <div key={c}>
                           <div className="mb-1 flex justify-between gap-2 text-xs">
                             <span>
-                              {t(`quality_cat_${c}`)}
+                              {t(`ipq_cat_${c}`)}
                               <span className="text-muted-foreground">
                                 {" · "}
-                                {formatTemplate(t("quality_weight"), Math.round(weights[c] * 100))}
+                                {formatTemplate(t("ipq_weight"), Math.round(weights[c] * 100))}
                               </span>
                             </span>
                             <span className="font-medium tabular-nums">
-                              {score == null ? t("quality_no_data") : Math.round(score)}
+                              {score == null ? t("ipq_no_data") : Math.round(score)}
                             </span>
                           </div>
                           <div
                             role="meter"
-                            aria-label={t(`quality_cat_${c}`)}
+                            aria-label={t(`ipq_cat_${c}`)}
                             aria-valuenow={score == null ? 0 : Math.round(score)}
                             aria-valuemin={0}
                             aria-valuemax={100}
@@ -178,7 +178,7 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                 </section>
 
                 <section>
-                  <h3 className={heading}>{t("quality_sites")}</h3>
+                  <h3 className={heading}>{t("ipq_sites")}</h3>
                   <ul className="divide-y rounded-lg border">
                     {report.raw_metrics.behavioral.map((o) => {
                       const { icon: Icon, tone } = VERDICTS[o.verdict];
@@ -187,7 +187,7 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                           <span>{SITE_NAMES[o.id] ?? o.id}</span>
                           <span className={`flex items-center gap-1.5 ${tone}`}>
                             <Icon className="h-3.5 w-3.5" />
-                            {t(`quality_verdict_${o.verdict}`)}
+                            {t(`ipq_verdict_${o.verdict}`)}
                           </span>
                         </li>
                       );
@@ -197,11 +197,11 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
 
                 {net && net.games.length > 0 && (
                   <section data-testid="quality-games">
-                    <h3 className={heading}>{t("quality_games")}</h3>
+                    <h3 className={heading}>{t("ipq_games")}</h3>
                     {[true, false].map((udp) => (
                       <div key={String(udp)} className="mb-2">
                         <p className="mb-1 text-[11px] text-muted-foreground">
-                          {t(udp ? "quality_games_ping" : "quality_games_reply")}
+                          {t(udp ? "ipq_games_ping" : "ipq_games_reply")}
                         </p>
                         <ul className="divide-y rounded-lg border">
                           {net.games
@@ -220,13 +220,13 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                                     {down ? (
                                       <>
                                         <Ban className="h-3.5 w-3.5" />
-                                        {t("quality_no_reply")}
+                                        {t("ipq_no_reply")}
                                       </>
                                     ) : (
                                       <>
                                         {udp && lost > 0 && (
                                           <span>
-                                            {formatTemplate(t("quality_loss"), Math.round((lost / g.sent) * 100))}
+                                            {formatTemplate(t("ipq_loss"), Math.round((lost / g.sent) * 100))}
                                           </span>
                                         )}
                                         <span dir="ltr">{ms(g.median_ms)}</span>
@@ -239,12 +239,12 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                         </ul>
                       </div>
                     ))}
-                    <p className="text-[11px] text-muted-foreground">{t("quality_games_note")}</p>
+                    <p className="text-[11px] text-muted-foreground">{t("ipq_games_note")}</p>
                   </section>
                 )}
 
                 <section>
-                  <h3 className={heading}>{t("quality_details")}</h3>
+                  <h3 className={heading}>{t("ipq_details")}</h3>
                   <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
                     {facts.map(([key, value]) => (
                       <div key={key} className="contents">
@@ -257,7 +257,7 @@ export function QualityDrawer({ target, reports, profile, onProfileChange, onClo
                   </dl>
                 </section>
 
-                <p className="text-[11px] text-muted-foreground">{t("quality_attribution")}</p>
+                <p className="text-[11px] text-muted-foreground">{t("ipq_attribution")}</p>
 
                 {report.warnings.length > 0 && (
                   <ul className="space-y-1 text-[11px] text-muted-foreground">

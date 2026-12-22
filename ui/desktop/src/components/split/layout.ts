@@ -14,6 +14,7 @@ export const RULE_IPS = "rules:ips";
 export const RULE_GEO = "rules:geo";
 export const RULE_IDS = [RULE_DOMAINS, RULE_IPS, RULE_GEO];
 export const appNodeId = (key: string) => `app:${key}`;
+export const groupNodeId = (id: string) => `group:${id}`;
 
 const COL_GAP = 520;
 const ROW_H = 110;
@@ -35,9 +36,9 @@ export function sourceSlot(index: number, isRtl: boolean): XY {
 }
 
 /** Full auto-layout for every node id. */
-export function computeAutoLayout(appKeys: string[], isRtl: boolean): Positions {
+export function computeAutoLayout(appKeys: string[], isRtl: boolean, groupIds: string[] = []): Positions {
   const out: Positions = {};
-  const sources = [...SOURCE_FIXED, ...appKeys.map(appNodeId)];
+  const sources = [...SOURCE_FIXED, ...groupIds.map(groupNodeId), ...appKeys.map(appNodeId)];
   sources.forEach((id, i) => {
     out[id] = sourceSlot(i, isRtl);
   });
@@ -90,7 +91,8 @@ export function resolvePositions(
   saved: Positions,
   isRtl: boolean
 ): Positions {
-  const auto = computeAutoLayout(appKeys, isRtl);
+  const groupIds = nodeIds.filter((id) => id.startsWith("group:")).map((id) => id.slice(6));
+  const auto = computeAutoLayout(appKeys, isRtl, groupIds);
   const out: Positions = {};
   const occupied: XY[] = [];
   for (const id of nodeIds) {
@@ -102,11 +104,15 @@ export function resolvePositions(
   let slot = 0;
   const free = (p: XY) =>
     !occupied.some((o) => Math.abs(o.x - p.x) < SLOT_TOLERANCE && Math.abs(o.y - p.y) < SLOT_TOLERANCE);
+  const covered = (p: XY) =>
+    occupied.some((o) => Math.abs(o.x - p.x) < 260 && Math.abs(o.y - p.y) < ROW_H - 10);
   for (const id of nodeIds) {
     if (out[id]) continue;
-    if (id.startsWith("app:") || id === SYSTEM_ID || id.startsWith("rules:")) {
+    const group = id.startsWith("group:");
+    if (group || id.startsWith("app:") || id === SYSTEM_ID || id.startsWith("rules:")) {
       let p = sourceSlot(slot, isRtl);
-      while (!free(p)) {
+      // A new group must not land on a box that was dragged between two slots.
+      while (group ? covered(p) : !free(p)) {
         slot += 1;
         p = sourceSlot(slot, isRtl);
       }

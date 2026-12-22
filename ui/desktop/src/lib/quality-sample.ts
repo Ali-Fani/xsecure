@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 /** Browser-preview data: reports produced by the Rust scorer from made-up measurements. */
-import { QUALITY_PROFILES, type QualityReport, type QualityReports } from "./quality";
+import { QUALITY_PROFILES, type QualityReport, type QualityReports } from "./ip-quality";
 import sample from "./quality-sample.json";
 
 export interface QualityEntry {

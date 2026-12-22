@@ -32,6 +32,7 @@ import { useApp } from "@/state/app-state";
 import { useI18n } from "@/i18n";
 import { ipc, type UpdateChannel } from "@/lib/ipc";
 import { formatTemplate } from "@/lib/format";
+import { releaseKind } from "@/lib/release";
 
 export function SettingsPage() {
   const { t } = useI18n();
@@ -63,6 +64,7 @@ export function SettingsPage() {
   const [geositeUrl, setGeositeUrl] = useState(settings.geosite_url ?? "");
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [sentryConfigured, setSentryConfigured] = useState(false);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
 
   useEffect(() => {
     setProxyPort(settings.proxy_port ? String(settings.proxy_port) : "");
@@ -78,7 +80,10 @@ export function SettingsPage() {
 
   useEffect(() => {
     void ipc.isSentryConfigured().then(setSentryConfigured).catch(() => {});
+    void ipc.getAppVersion().then(setAppVersion).catch(() => {});
   }, []);
+
+  const buildKind = appVersion ? releaseKind(appVersion) : null;
 
   const handleSaveProxy = async () => {
     const trimmed = proxyPort.trim();
@@ -161,9 +166,9 @@ export function SettingsPage() {
               <p className="font-medium">
                 {t("svc_state_label")}: <span className="text-muted-foreground">{svcStateLabel}</span>
               </p>
-              <p className="text-xs text-muted-foreground font-mono">
-                {t("settings_version_ui")}: 0.2.0-alpha.1 · {t("settings_version_service")}:{" "}
-                {hello?.service_version ?? t("settings_version_offline")}
+              <p className="text-xs text-muted-foreground" title={t("settings_version_service_hint")}>
+                {t("settings_version_service")}:{" "}
+                <bdi dir="ltr">{hello?.service_version ?? t("settings_version_offline")}</bdi>
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -217,10 +222,13 @@ export function SettingsPage() {
         <CardHeader>
           <div className="flex items-center justify-between gap-2">
             <CardTitle className="text-base">{t("updates_header")}</CardTitle>
-            <Badge variant={uiSettings.update_channel === "beta" ? "warning" : "default"}>
-              {uiSettings.update_channel === "beta"
-                ? t("updates_channel_beta")
-                : t("updates_channel_stable")}
+            <Badge
+              data-testid="updates-build-badge"
+              variant={
+                buildKind === null ? "outline" : buildKind === "stable" ? "default" : "warning"
+              }
+            >
+              {buildKind === null ? "…" : t(`updates_build_${buildKind}`)}
             </Badge>
           </div>
         </CardHeader>
@@ -249,20 +257,22 @@ export function SettingsPage() {
               onCheckedChange={(checked) =>
                 void updateUiSettings({
                   update_channel: (checked ? "beta" : "stable") as UpdateChannel,
+                  update_channel_chosen: true,
                 })
               }
             />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            {updateInfo?.available && updateInfo.latest_version ? (
-              <Button variant="secondary" size="sm" onClick={() => setUpdateDialogOpen(true)}>
-                {formatTemplate(t("updates_available_title"), updateInfo.latest_version)}
-              </Button>
-            ) : (
-              <span className="text-xs text-muted-foreground">
-                {t("updates_current_version")}: {updateInfo?.current_version ?? "0.2.0-alpha.1"}
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm font-medium" data-testid="app-version">
+                {t("updates_current_version")}: <bdi dir="ltr">{appVersion ?? "…"}</bdi>
               </span>
-            )}
+              {updateInfo?.available && updateInfo.latest_version && (
+                <Button variant="secondary" size="sm" onClick={() => setUpdateDialogOpen(true)}>
+                  {formatTemplate(t("updates_available_title"), updateInfo.latest_version)}
+                </Button>
+              )}
+            </div>
             <Button variant="outline" disabled={checkingUpdates} onClick={() => void handleCheckUpdates()}>
               {checkingUpdates ? (
                 <Loader2 className="h-4 w-4 animate-spin" />

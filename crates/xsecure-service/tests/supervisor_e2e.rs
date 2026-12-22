@@ -39,6 +39,7 @@ fn split_off() -> SplitTunnel {
         geosite: vec![],
         app_routes: vec![],
         rule_groups: Default::default(),
+        groups: vec![],
     }
 }
 

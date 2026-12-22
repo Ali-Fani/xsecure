@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Rss,
   Search,
+  Sparkles,
   Trash2,
   Waves,
   Zap,
@@ -44,29 +45,24 @@ import { QrCodeModal } from "@/components/QrCodeModal";
 import { QualityBadge } from "@/components/servers/QualityBadge";
 import { QualityBar } from "@/components/servers/QualityBar";
 import { QualityDrawer } from "@/components/servers/QualityDrawer";
-import type { QualityProfile } from "@/lib/quality";
+import type { QualityProfile } from "@/lib/ip-quality";
 import { useQuality } from "@/lib/useQuality";
 import { useApp } from "@/state/app-state";
 import { useI18n } from "@/i18n";
 import { ipc, type PingEntry, type ProfileSummary } from "@/lib/ipc";
 import { engineDisplayName, formatTemplate } from "@/lib/format";
+import { latencyClass } from "@/lib/latency";
+import { effectiveServerId, isAuto } from "@/lib/auto";
+import { AutoServerCard } from "@/components/servers/AutoServerCard";
 
 export const GROUP_ALL = "__all__";
 export const GROUP_MANUAL = "__manual__";
 
 type SortKey = "default" | "quality" | "ping" | "name" | "protocol";
 
-export function latencyClass(ms: number): string {
-  if (ms < 150) return "text-vpn";
-  if (ms <= 400) return "text-warning";
-  return "text-destructive";
-}
-
 interface Props {
   groupFilter: string;
   onGroupFilterChange: (g: string) => void;
-  pings: Record<string, PingEntry>;
-  onPings: (p: Record<string, PingEntry>) => void;
   highlightId: string | null;
   onGoImportClipboard: () => void;
   onGoSubscriptions: () => void;
@@ -78,8 +74,6 @@ interface Props {
 export function ServersListTab({
   groupFilter,
   onGroupFilterChange,
-  pings,
-  onPings,
   highlightId,
   onGoImportClipboard,
   onGoSubscriptions,
@@ -97,6 +91,8 @@ export function ServersListTab({
     setSelectedProfileId,
     refreshProfiles,
     switchServer,
+    pings,
+    setPings,
   } = useApp();
 
   const [query, setQuery] = useState("");
@@ -182,7 +178,7 @@ export function ServersListTab({
       entries.forEach((en) => {
         map[en.id] = en;
       });
-      onPings(map);
+      setPings(map);
     } catch (e) {
       toast.error(String(e));
     } finally {
@@ -268,6 +264,8 @@ export function ServersListTab({
 
   return (
     <div className="space-y-4">
+      <AutoServerCard />
+
       <QualityBar
         profile={useCase}
         onProfileChange={setUseCase}
@@ -353,7 +351,8 @@ export function ServersListTab({
       ) : (
         <div className={compact ? "grid gap-1.5" : "grid gap-2.5 grid-cols-1 xl:grid-cols-2"}>
           {visible.map((p) => {
-            const isActive = status.active_profile_id === p.id;
+            const isActive = effectiveServerId(status) === p.id;
+            const isAutoPick = isActive && isAuto(status);
             const isSelected = !status.active_profile_id && selectedProfileId === p.id;
             const isSwitchingThis = switchingTargetId === p.id;
             const ping = pings[p.id];
@@ -379,8 +378,8 @@ export function ServersListTab({
                   {uncheckedReason && (
                     <span
                       role="img"
-                      aria-label={formatTemplate(t("quality_unchecked"), uncheckedReason)}
-                      title={formatTemplate(t("quality_unchecked"), uncheckedReason)}
+                      aria-label={formatTemplate(t("ipq_unchecked"), uncheckedReason)}
+                      title={formatTemplate(t("ipq_unchecked"), uncheckedReason)}
                       className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border text-muted-foreground"
                     >
                       –
@@ -390,8 +389,8 @@ export function ServersListTab({
                     <button
                       type="button"
                       data-testid={`quality-badge-${p.id}`}
-                      aria-label={formatTemplate(t("quality_details_named"), p.name)}
-                      title={t("quality_why")}
+                      aria-label={formatTemplate(t("ipq_details_named"), p.name)}
+                      title={t("ipq_why")}
                       className="cursor-pointer rounded-lg focus:outline-none focus:ring-2 focus:ring-ring"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -414,6 +413,12 @@ export function ServersListTab({
                         <Badge variant="vpn">
                           <CheckCircle2 className="h-3 w-3" />
                           {t("server_active_badge")}
+                        </Badge>
+                      )}
+                      {isAutoPick && (
+                        <Badge variant="outline">
+                          <Sparkles className="h-3 w-3 text-vpn" />
+                          {t("auto_badge")}
                         </Badge>
                       )}
                       {isSwitchingThis && <Loader2 className="h-3.5 w-3.5 animate-spin text-warning" />}

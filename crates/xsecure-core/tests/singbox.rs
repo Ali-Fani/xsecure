@@ -49,7 +49,7 @@ fn opts(mode: ConnectMode) -> BuildOptions {
 }
 
 fn split(mode: SplitMode) -> SplitTunnel {
-    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![], rule_groups: Default::default() }
+    SplitTunnel { mode, apps: vec![], ips: vec![], domains: vec![], geoip: vec![], geosite: vec![], app_routes: vec![], rule_groups: Default::default(), groups: vec![] }
 }
 
 fn profile(server: &str, protocol: Protocol) -> Profile {
@@ -125,6 +125,7 @@ fn trojan() -> Profile {
 #[test]
 fn trojan_include_everything() {
     let s = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Include,
         apps: vec![AppMatch::Path(r"C:\Program Files\App\app.exe".into()), AppMatch::Name("other.exe".into())],
         ips: vec!["1.2.3.4/32".into(), "2001:db8::/32".into(), "9.9.9.9".into()],
@@ -347,6 +348,7 @@ fn validators_accept_and_reject() {
     assert!(validate_rule_set_template("https://example.com/geoip.srs").is_err());
 
     let good_split = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Exclude,
         apps: vec![AppMatch::Name("chrome.exe".into())],
         ips: vec!["10.0.0.0/8".into()],
@@ -492,9 +494,10 @@ fn urltest_config_shape_and_singbox_check() {
 #[test]
 fn match_host_covers_modes_and_normalizes() {
     let off = split(SplitMode::Off);
-    assert_eq!(match_host(&off, "example.com"), RouteMatch { outbound: "proxy".into(), rule: None });
+    assert_eq!(match_host(&off, "example.com"), RouteMatch { outbound: "proxy".into(), rule: None, group: None });
 
     let exc = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Exclude,
         apps: vec![],
         ips: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
@@ -508,15 +511,16 @@ fn match_host_covers_modes_and_normalizes() {
         app_routes: vec![],
         rule_groups: Default::default(),
     };
-    assert_eq!(match_host(&exc, "10.1.2.3:443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:10.0.0.0/8".into()) });
-    assert_eq!(match_host(&exc, "[2001:db8::1]:8443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:2001:db8::/32".into()) });
-    assert_eq!(match_host(&exc, "EXACT.EXAMPLE.:443"), RouteMatch { outbound: "direct".into(), rule: Some("exact:Exact.Example.".into()) });
-    assert_eq!(match_host(&exc, "sub.shop.ir."), RouteMatch { outbound: "direct".into(), rule: Some("suffix:ir".into()) });
-    assert_eq!(match_host(&exc, "ir"), RouteMatch { outbound: "direct".into(), rule: Some("suffix:ir".into()) });
-    assert_eq!(match_host(&exc, "my-tracker.example.com"), RouteMatch { outbound: "direct".into(), rule: Some("keyword:tracker".into()) });
-    assert_eq!(match_host(&exc, "google.com"), RouteMatch { outbound: "proxy".into(), rule: None });
+    assert_eq!(match_host(&exc, "10.1.2.3:443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:10.0.0.0/8".into()), group: None });
+    assert_eq!(match_host(&exc, "[2001:db8::1]:8443"), RouteMatch { outbound: "direct".into(), rule: Some("ip:2001:db8::/32".into()), group: None });
+    assert_eq!(match_host(&exc, "EXACT.EXAMPLE.:443"), RouteMatch { outbound: "direct".into(), rule: Some("exact:Exact.Example.".into()), group: None });
+    assert_eq!(match_host(&exc, "sub.shop.ir."), RouteMatch { outbound: "direct".into(), rule: Some("suffix:ir".into()), group: None });
+    assert_eq!(match_host(&exc, "ir"), RouteMatch { outbound: "direct".into(), rule: Some("suffix:ir".into()), group: None });
+    assert_eq!(match_host(&exc, "my-tracker.example.com"), RouteMatch { outbound: "direct".into(), rule: Some("keyword:tracker".into()), group: None });
+    assert_eq!(match_host(&exc, "google.com"), RouteMatch { outbound: "proxy".into(), rule: None, group: None });
 
     let inc = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Include,
         apps: vec![],
         ips: vec![],
@@ -526,18 +530,19 @@ fn match_host_covers_modes_and_normalizes() {
         app_routes: vec![],
         rule_groups: Default::default(),
     };
-    assert_eq!(match_host(&inc, "www.youtube.com"), RouteMatch { outbound: "proxy".into(), rule: Some("suffix:youtube.com".into()) });
+    assert_eq!(match_host(&inc, "www.youtube.com"), RouteMatch { outbound: "proxy".into(), rule: Some("suffix:youtube.com".into()), group: None });
     // Regex `^ads\..*` now evaluates and misses; the geo lists then make the host "unknown".
-    assert_eq!(match_host(&inc, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir,geosite:category-ads-all".into()) });
-    assert_eq!(match_host(&inc, "ads.example.com"), RouteMatch { outbound: "proxy".into(), rule: Some(r"regex:^ads\..*".into()) });
+    assert_eq!(match_host(&inc, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir,geosite:category-ads-all".into()), group: None });
+    assert_eq!(match_host(&inc, "ads.example.com"), RouteMatch { outbound: "proxy".into(), rule: Some(r"regex:^ads\..*".into()), group: None });
 
     let geo_only = SplitTunnel { geoip: vec!["ir".into()], geosite: vec![], ..split(SplitMode::Exclude) };
-    assert_eq!(match_host(&geo_only, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir".into()) });
+    assert_eq!(match_host(&geo_only, "example.com"), RouteMatch { outbound: "unknown".into(), rule: Some("geoip:ir".into()), group: None });
 }
 
 #[test]
 fn user_rule_sets_build_and_pass_singbox_check() {
     let s = SplitTunnel {
+        groups: vec![],
         mode: SplitMode::Exclude,
         apps: vec![AppMatch::Path(r"C:\Windows\notepad.exe".into()), AppMatch::Name("curl.exe".into())],
         ips: vec!["10.0.0.0/8".into()],
@@ -595,6 +600,7 @@ fn tcp_only_sidecar_blocks_udp_in_all_modes() {
 
     for mode in [SplitMode::Off, SplitMode::Exclude, SplitMode::Include] {
         let s = SplitTunnel {
+            groups: vec![],
             mode,
             apps: vec![AppMatch::Name("curl.exe".into())],
             ips: vec!["1.2.3.4/32".into()],

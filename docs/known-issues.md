@@ -224,6 +224,27 @@ split-tunneling needs the signed driver (and before the conflicting-VPN warning)
 still trigger it, so a profile whose only app rules are switched off shows a false warning. Filter on `ar.enabled`
 at both call sites.
 
+### 20. Per-app usage has gaps by design
+
+Open. The service samples sing-box `/connections` twice a second, so a connection that opens and closes between
+two samples (and the last bytes before any connection closes) has no known app or path. Those bytes stay in the
+totals and are shown as **Unidentified**. System Proxy mode only sees apps that use the proxy, and OpenVPN/IKEv2
+bypass sing-box, so they have no usage data at all. Bytes recorded before this feature have no app or path.
+
+### 21. The WinUI client drops named split-tunnel groups when it saves a profile
+
+Open. `ui/windows` (`Ipc/Wire.cs`, `SplitTunnel`) has no `groups` field, and **Save** on its Split page sends a
+whole profile through `routing.upsert`, which replaces the stored one. Named groups made in another client are
+deleted (as `app_routes` and `rule_groups` already are). The browser extension only calls
+`routing.add_domains` / `routing.remove_domains`, so it keeps groups, but it does not show them: its
+per-site state looks at the base `domains` list only, and a group entry can override what it reports.
+
+### 22. Named groups are only partly honoured on OpenVPN and IKEv2
+
+Open. Those tunnels split by IP route in one direction per mode. Routes take the groups whose target is that
+direction (IP ranges and exact host names), narrowed by longer opposite IP ranges. Suffix, keyword and regex
+entries, and names in opposite-target groups, cannot be applied; the connection warning says so.
+
 ## Reporting a hang or a crash
 
 In the WinUI app, click the bug icon in the top bar (or **Report a bug** on **Logs** / **Settings**) to preview scrubbed diagnostics and submit a bug report directly to Sentry (or copy the scrubbed report to the clipboard for GitHub Issues if Sentry DSN is not embedded).

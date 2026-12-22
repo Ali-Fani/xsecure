@@ -287,13 +287,13 @@ async fn ipc_connect(
     bridge: State<'_, Arc<IpcBridge>>,
     profile_id: String,
     mode: Mode,
+    group: Option<String>,
 ) -> Result<(), String> {
-    call_bridge(
-        &bridge,
-        "connect",
-        json!({ "profile_id": profile_id, "mode": mode }),
-    )
-    .await?;
+    let mut params = json!({ "profile_id": profile_id, "mode": mode });
+    if let Some(group) = group {
+        params["group"] = Value::String(group);
+    }
+    call_bridge(&bridge, "connect", params).await?;
     Ok(())
 }
 
