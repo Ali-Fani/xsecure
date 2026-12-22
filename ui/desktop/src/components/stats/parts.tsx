@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { formatBytes } from "@/lib/format";
+import { Grow } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 
 /** A byte count kept left-to-right so the unit never jumps sides in Persian. */
@@ -48,21 +49,27 @@ export function SplitBar({
   return (
     <div aria-hidden className={cn("h-2 w-full overflow-hidden rounded-full bg-muted", className)}>
       {sum > 0 && scale > 0 && (
-        <div
+        <Grow
+          dimension="width"
+          from="0%"
+          value={`${Math.min(100, (sum / scale) * 100)}%`}
           className="flex h-full gap-0.5 overflow-hidden rounded-full"
-          style={{ width: `${Math.min(100, (sum / scale) * 100)}%`, minWidth: "0.375rem" }}
+          style={{ minWidth: "0.375rem" }}
         >
           {segments
             .filter((s) => s.value > 0)
             .map((s) => (
-              <span
+              <Grow
+                as="span"
+                dimension="flexGrow"
+                value={s.value}
                 key={s.series}
                 data-series={s.series}
                 className={cn("h-full min-w-0.5", SERIES_FILL[s.series])}
-                style={{ flexGrow: s.value, flexBasis: 0 }}
+                style={{ flexBasis: 0 }}
               />
             ))}
-        </div>
+        </Grow>
       )}
     </div>
   );

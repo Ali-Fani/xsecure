@@ -9,6 +9,7 @@ import { Bytes, Segmented, SplitBar, Swatch } from "@/components/stats/parts";
 import { useI18n } from "@/i18n";
 import { appLabel, OTHER_APPS, UNKNOWN_APP } from "@/lib/app-names";
 import { formatTemplate } from "@/lib/format";
+import { useFlip } from "@/lib/motion";
 import type { AppUsage } from "@/lib/ipc-types";
 import { appRows, type AppRange, type AppRow, type PathFilter } from "@/lib/usage";
 import { cn } from "@/lib/utils";
@@ -71,6 +72,7 @@ export function AppsCard({ apps, note, connected }: Props) {
     (r) => !q || appLabel(r.app, t).toLowerCase().includes(q) || r.app.includes(q)
   );
   const rows = useStableOrder(sorted, `${range}|${filter}|${q}`, hold);
+  const list = useFlip<HTMLUListElement>();
   const top = Math.max(0, ...rows.map((r) => r.shown));
   const visible = showAll || q ? rows : rows.slice(0, TOP);
 
@@ -176,7 +178,8 @@ export function AppsCard({ apps, note, connected }: Props) {
               <span className="text-end">{t("stats_col_total")}</span>
             </div>
             <ul
-              className="divide-y"
+              ref={list}
+              className="relative divide-y"
               onPointerEnter={() => setHold(true)}
               onPointerLeave={() => setHold(false)}
             >
@@ -184,7 +187,13 @@ export function AppsCard({ apps, note, connected }: Props) {
                 const name = appLabel(r.app, t);
                 const special = r.app === UNKNOWN_APP || r.app === OTHER_APPS;
                 return (
-                  <li key={r.app || "unknown"} data-testid="app-row" data-app={r.app} className="py-2.5">
+                  <li
+                    key={r.app || "unknown"}
+                    data-testid="app-row"
+                    data-app={r.app}
+                    data-flip-key={r.app}
+                    className="py-2.5"
+                  >
                     <div className={COLUMNS}>
                       <div className="flex min-w-0 items-center gap-2.5">
                         <AppTile app={r.app} name={name} />

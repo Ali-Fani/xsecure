@@ -21,13 +21,13 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_selector_config, build_urltest_config, build_user_rule_sets,
+    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_selector_config_with, build_urltest_config_with, build_user_rule_sets,
 };
-use xsecure_core::{EngineKind, Profile, SplitMode, SplitTunnel};
+use xsecure_core::{EngineKind, Profile, SidecarKind, SplitMode, SplitTunnel};
 
 use crate::netif;
 use crate::sidecar::{RunningSidecar, open_verified_exe_with};
-use crate::{log_info, log_warn};
+use crate::{log_error, log_info, log_warn};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -164,7 +164,7 @@ impl Drop for KillOnDrop {
     }
 }
 
-struct RemoveDirOnDrop(PathBuf);
+pub(crate) struct RemoveDirOnDrop(pub PathBuf);
 
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {
@@ -292,6 +292,10 @@ fn spawn_unless_stopped<T>(stopped: &AtomicBool, slot: &Mutex<T>, spawn: impl Fn
     }
     *guard = spawn()?;
     Ok(true)
+}
+
+fn is_xray(profile: &Profile) -> bool {
+    profile.engine() == EngineKind::Sidecar(SidecarKind::Xray)
 }
 
 /// Live-update gate: `split` can reuse the running engine's config when its mode and geoip/geosite
@@ -879,6 +883,10 @@ impl Supervisor {
         write_json_atomic(&user_direct, &direct_rs)?;
         write_json_atomic(&user_proxy, &proxy_rs)?;
 
+        let mut selector: Vec<(&str, &Profile)> = match target {
+            Target::Selector { profiles, .. } => profiles.iter().map(|(id, p)| (id.as_str(), p)).collect(),
+            Target::Single(_) => Vec::new(),
+        };
         let (job, sidecar) = if let Some((j, sc)) = prestarted {
             (j, Some(sc))
         } else {
@@ -898,10 +906,26 @@ impl Supervisor {
                         return Err(format!("{} requires kernel tunnel support (not yet implemented)", p.protocol_name()));
                     }
                 },
-                Target::Selector { .. } => None,
+                Target::Selector { .. } => {
+                    let xray: Vec<_> = selector.iter().copied().filter(|(_, p)| is_xray(p)).collect();
+                    match (!xray.is_empty())
+                        .then(|| RunningSidecar::start_xray_hub(&xray, engine_dir, run_dir, &job, &start_opts.cancel))
+                    {
+                        Some(Ok(hub)) => Some(Arc::new(hub)),
+                        // The other servers still work without Xray.
+                        Some(Err(e)) if xray.len() < selector.len() && !start_opts.cancel.load(Ordering::SeqCst) => {
+                            log_warn!("continuing without Xray servers: {}", e.lines().next().unwrap_or_default());
+                            None
+                        }
+                        Some(Err(e)) => return Err(e),
+                        None => None,
+                    }
+                }
             };
             (job, sidecar)
         };
+        let members = sidecar.as_ref().map(|s| s.members().clone()).unwrap_or_default();
+        selector.retain(|(id, p)| !is_xray(p) || members.contains_key(*id));
 
         let opts = BuildOptions {
             mode: start_opts.mode,
@@ -910,7 +934,7 @@ impl Supervisor {
             clash_api_secret: secret.clone(),
             mixed_port,
             log_path: run_dir.join("sing-box.log").to_string_lossy().into_owned(),
-            sidecar: sidecar.as_ref().map(|s| s.endpoint()),
+            sidecar: sidecar.as_ref().filter(|_| matches!(target, Target::Single(_))).map(|s| s.endpoint()),
             sidecar_binaries: sidecar.as_ref().map_or_else(Vec::new, |s| s.binary_paths_strings()),
             remote_dns: start_opts.remote_dns.clone(),
             local_dns: start_opts.local_dns.clone(),
@@ -923,19 +947,19 @@ impl Supervisor {
                 user_proxy.to_string_lossy().into_owned(),
             )),
         };
-        let selector_ids = match target {
-            Target::Selector { profiles, .. } => profiles.iter().map(|(id, _)| id.clone()).collect(),
-            _ => Vec::new(),
-        };
-        let selected = Arc::new(Mutex::new(match target {
-            Target::Selector { active_id, .. } => Some(active_id.clone()),
+        let selector_ids: Vec<String> = selector.iter().map(|(id, _)| (*id).to_string()).collect();
+        // The requested member, or the first one left when Xray refused its config.
+        let active = match target {
+            Target::Selector { active_id, .. } => {
+                selector_ids.iter().find(|id| *id == active_id).or_else(|| selector_ids.first()).cloned()
+            }
             Target::Single(_) => None,
-        }));
+        };
+        let selected = Arc::new(Mutex::new(active.clone()));
         let cfg = match target {
             Target::Single(p) => build_config(p, split, &opts),
-            Target::Selector { profiles, active_id } => {
-                let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
-                build_selector_config(&refs, active_id, split, &opts)
+            Target::Selector { .. } => {
+                build_selector_config_with(&selector, active.as_deref().unwrap_or_default(), split, &opts, &members)
             }
         }
         .map_err(|e| format!("{e}"))?;
@@ -1047,17 +1071,42 @@ impl Supervisor {
         if profiles.is_empty() {
             return Ok(Vec::new());
         }
+        let mut refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
+        let xray: Vec<_> = refs.iter().copied().filter(|(_, p)| is_xray(p)).collect();
+        // Xray servers are reached through a temporary shared Xray, stopped with this call.
+        let mut failed = Vec::new();
+        let mut hub = None;
+        if !xray.is_empty() {
+            let tmp = run_dir.join(format!("urltest-xray-{}", random_hex::<8>()?));
+            std::fs::create_dir_all(&tmp).map_err(|e| format!("create urltest dir: {e}"))?;
+            let dir = RemoveDirOnDrop(tmp.clone());
+            let job = new_job()?;
+            match RunningSidecar::start_xray_hub(&xray, engine_dir, &tmp, &job, &AtomicBool::new(false)) {
+                Ok(sidecar) => hub = Some((sidecar, job, dir)),
+                Err(e) => log_warn!("urltest without Xray servers: {}", e.lines().next().unwrap_or_default()),
+            }
+        }
+        let members = hub.as_ref().map(|(s, ..)| s.members().clone()).unwrap_or_default();
+        refs.retain(|(id, p)| {
+            let usable = !is_xray(p) || members.contains_key(*id);
+            if !usable {
+                failed.push(((*id).to_string(), Err("xray could not start this server".to_string())));
+            }
+            usable
+        });
+        if refs.is_empty() {
+            return Ok(failed);
+        }
         let engine = TempEngine::spawn("urltest", engine_dir, run_dir, |clash_port, secret, log_path| {
-            let refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
-            build_urltest_config(&refs, clash_port, secret, log_path).map_err(|e| e.to_string())
+            build_urltest_config_with(&refs, clash_port, secret, log_path, &members).map_err(|e| e.to_string())
         })?;
         let (clash_port, secret) = (engine.clash_port, engine.secret.clone());
 
         let clash = Clash { port: clash_port, secret };
         let next = AtomicUsize::new(0);
-        let ids: Vec<String> = profiles.iter().map(|(id, _)| id.clone()).collect();
-        let slots: Vec<Mutex<Option<Result<u32, String>>>> = (0..profiles.len()).map(|_| Mutex::new(None)).collect();
-        let workers = profiles.len().min(8);
+        let ids: Vec<String> = refs.iter().map(|(id, _)| (*id).to_string()).collect();
+        let slots: Vec<Mutex<Option<Result<u32, String>>>> = (0..ids.len()).map(|_| Mutex::new(None)).collect();
+        let workers = ids.len().min(8);
 
         std::thread::scope(|s| {
             for _ in 0..workers {
@@ -1070,11 +1119,12 @@ impl Supervisor {
             }
         });
 
-        let out = profiles
-            .iter()
+        let mut out: Vec<_> = ids
+            .into_iter()
             .zip(slots)
-            .map(|((id, _), slot)| (id.clone(), slot.into_inner().unwrap_or_else(PoisonError::into_inner).expect("probed")))
+            .map(|(id, slot)| (id, slot.into_inner().unwrap_or_else(PoisonError::into_inner).expect("probed")))
             .collect();
+        out.append(&mut failed);
 
         drop(engine);
         Ok(out)
@@ -1143,6 +1193,9 @@ impl Watcher {
 
     /// Blocks until the current child (or attached sidecar) exits; None when stop() was called.
     fn wait_exit(&self) -> Option<ExitKind> {
+        let mut hub_restarts = 0u32;
+        let mut hub_retry_at: Option<Instant> = None;
+        let mut hub_healthy_since = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let exited = lock_or_recover(&self.child).try_wait();
@@ -1156,7 +1209,30 @@ impl Watcher {
                     engine_output(&self.lines, &self.run_dir)
                 )));
             }
-            if let Some(ref sc) = self.sidecar
+            // A shared Xray serves only some group members, so it is restarted by itself.
+            if let Some(sc) = self.sidecar.as_ref().filter(|s| !s.members().is_empty()) {
+                if let Some(at) = hub_retry_at {
+                    if Instant::now() >= at {
+                        hub_retry_at = None;
+                        hub_healthy_since = Instant::now();
+                        if let Err(e) = sc.respawn(&self.job, &self.stopped) {
+                            log_warn!("could not restart xray: {e}");
+                        }
+                    }
+                } else if let Ok(Some(code)) = sc.try_wait() {
+                    if hub_healthy_since.elapsed() >= HEALTHY_RESET {
+                        hub_restarts = 0;
+                    }
+                    if hub_restarts < MAX_RESTARTS {
+                        hub_restarts += 1;
+                        log_warn!("xray exited ({code}); restarting it (attempt {hub_restarts})");
+                        hub_retry_at = Some(Instant::now() + backoff(hub_restarts));
+                    } else if hub_restarts == MAX_RESTARTS {
+                        hub_restarts += 1;
+                        log_error!("xray keeps exiting; its servers stay unavailable until reconnect");
+                    }
+                }
+            } else if let Some(ref sc) = self.sidecar
                 && let Ok(Some(code)) = sc.try_wait()
             {
                 std::thread::sleep(Duration::from_millis(100));

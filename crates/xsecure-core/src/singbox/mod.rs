@@ -5,7 +5,7 @@
 //! Nothing in the output may come from the profile or the user except proxy
 //! parameters and split-tunnel matchers: no paths, no file-writing fields.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -777,6 +777,43 @@ fn build_with_proxies(
     Ok(cfg)
 }
 
+/// The sing-box side of a sidecar: a SOCKS outbound to its loopback port.
+fn sidecar_outbound(s: &SidecarEndpoint, tag: &str, udp: bool) -> Value {
+    let mut out = json!({
+        "type": "socks",
+        "tag": tag,
+        "server": "127.0.0.1",
+        "server_port": s.port,
+    });
+    if let Some(u) = s.username.as_deref().filter(|u| !u.is_empty()) {
+        out["username"] = json!(u);
+    }
+    if let Some(p) = s.password.as_deref().filter(|p| !p.is_empty()) {
+        out["password"] = json!(p);
+    }
+    if !udp {
+        out["network"] = json!("tcp");
+    }
+    out
+}
+
+/// A group member tagged `tag`: sing-box's own outbound, or the SOCKS port of its sidecar.
+fn group_member(
+    id: &str,
+    profile: &Profile,
+    tag: &str,
+    sidecars: &BTreeMap<String, SidecarEndpoint>,
+) -> Result<Proxy, BuildError> {
+    match profile.kind() {
+        ProtocolKind::SingBox => outbound::build_tagged(profile, tag),
+        ProtocolKind::Sidecar => {
+            let s = sidecars.get(id).ok_or(BuildError::NotSingBox)?;
+            Ok(Proxy::Outbound(sidecar_outbound(s, tag, s.udp && profile.supports_udp())))
+        }
+        ProtocolKind::KernelTunnel => Err(BuildError::NotSingBox),
+    }
+}
+
 /// Direct hosts that a sidecar connects to upstream (keeps Windows DNS Client lookups & sockets loop-free).
 fn sidecar_direct_hosts(profile: &Profile) -> Vec<&str> {
     if matches!(&profile.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. }) {
@@ -812,22 +849,7 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         ProtocolKind::Sidecar => {
             let s = opts.sidecar.as_ref().ok_or(BuildError::MissingSidecar)?;
             udp_proxy = udp_proxy && s.udp;
-            let mut out = json!({
-                "type": "socks",
-                "tag": "proxy",
-                "server": "127.0.0.1",
-                "server_port": s.port,
-            });
-            if let Some(u) = s.username.as_deref().filter(|u| !u.is_empty()) {
-                out["username"] = json!(u);
-            }
-            if let Some(p) = s.password.as_deref().filter(|p| !p.is_empty()) {
-                out["password"] = json!(p);
-            }
-            if !udp_proxy {
-                out["network"] = json!("tcp");
-            }
-            Proxy::Outbound(out)
+            Proxy::Outbound(sidecar_outbound(s, "proxy", udp_proxy))
         }
         ProtocolKind::SingBox => outbound::build(profile)?,
     };
@@ -879,6 +901,18 @@ pub fn build_selector_config(
     split: &SplitTunnel,
     opts: &BuildOptions,
 ) -> Result<Value, BuildError> {
+    build_selector_config_with(profiles, default_id, split, opts, &BTreeMap::new())
+}
+
+/// [`build_selector_config`] whose group may also hold sidecar profiles, each reached through its
+/// endpoint in `sidecars` (keyed by profile id).
+pub fn build_selector_config_with(
+    profiles: &[(&str, &Profile)],
+    default_id: &str,
+    split: &SplitTunnel,
+    opts: &BuildOptions,
+    sidecars: &BTreeMap<String, SidecarEndpoint>,
+) -> Result<Value, BuildError> {
     if profiles.is_empty() {
         return Err(BuildError::Empty("profiles"));
     }
@@ -890,16 +924,17 @@ pub fn build_selector_config(
     let mut found_default = false;
     for (id, p) in profiles {
         non_empty(id, "profile id")?;
-        if p.kind() != ProtocolKind::SingBox {
-            return Err(BuildError::NotSingBox);
-        }
         if *id == default_id {
             found_default = true;
         }
         let tag = format!("p-{id}");
-        proxies.push(outbound::build_tagged(p, &tag)?);
+        proxies.push(group_member(id, p, &tag, sidecars)?);
         member_tags.push(tag);
-        servers.push(p.server.as_str());
+        if p.kind() == ProtocolKind::Sidecar {
+            servers.extend(sidecar_direct_hosts(p));
+        } else {
+            servers.push(p.server.as_str());
+        }
         udp_proxy &= p.supports_udp();
     }
     if !found_default {
@@ -925,6 +960,17 @@ pub fn build_urltest_config(
     clash_api_secret: &str,
     log_path: &str,
 ) -> Result<Value, BuildError> {
+    build_urltest_config_with(profiles, clash_api_port, clash_api_secret, log_path, &BTreeMap::new())
+}
+
+/// [`build_urltest_config`] that also takes sidecar profiles, as [`build_selector_config_with`] does.
+pub fn build_urltest_config_with(
+    profiles: &[(&str, &Profile)],
+    clash_api_port: u16,
+    clash_api_secret: &str,
+    log_path: &str,
+    sidecars: &BTreeMap<String, SidecarEndpoint>,
+) -> Result<Value, BuildError> {
     if profiles.is_empty() {
         return Err(BuildError::Empty("profiles"));
     }
@@ -935,11 +981,8 @@ pub fn build_urltest_config(
     let mut endpoints = Vec::new();
     for (id, p) in profiles {
         non_empty(id, "profile id")?;
-        if p.kind() != ProtocolKind::SingBox {
-            return Err(BuildError::NotSingBox);
-        }
         let tag = format!("p-{id}");
-        match outbound::build_tagged(p, &tag)? {
+        match group_member(id, p, &tag, sidecars)? {
             Proxy::Outbound(o) => outbounds.push(o),
             Proxy::Endpoint(e) => endpoints.push(e),
         }

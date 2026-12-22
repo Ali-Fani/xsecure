@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Statistics** page animations: bars and chart columns grow in, ease to new values, and rows slide when their order changes. They are off when Windows animations are turned off.
+
+### Changed
+- **Auto** can now pick Xray servers (XHTTP, TLS fragment and VLESS encryption), and they are pinged like other servers. An Auto connection that includes them runs `xray.exe` alongside sing-box.
+
+### Fixed
+- **Check quality** now rates Xray servers (XHTTP, TLS fragment and VLESS encryption profiles). It previously reported them as an unsupported protocol.
+
 ## [0.2.0-alpha.5] - 2026-12-23
 
 Component versions: `service 0.2.4`, `ui 0.2.3`, `extension 0.2.0`.

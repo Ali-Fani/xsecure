@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Background server quality checks: temporary loopback inbounds probed by `xsecure-ipquality`.
+//! Background server quality checks: `xsecure-ipquality` probes each server through a temporary
+//! loopback proxy, either a sing-box inbound or that server's own Xray sidecar.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use xsecure_core::{ProbeInbound, Profile, build_probe_config};
+use xsecure_core::{EngineKind, ProbeInbound, Profile, SidecarKind, build_probe_config};
 use xsecure_ipc as ipc;
 use xsecure_ipquality::{
     CancelToken, EvaluateOptions, Evaluator, ProxyUrl, UseCaseProfile, needs_refresh, refresh_offline_dbs_via,
@@ -18,9 +20,10 @@ use xsecure_ipquality::{
 };
 
 use crate::log_warn;
-use crate::supervisor::{TempEngine, lock_or_recover, random_hex};
+use crate::sidecar::RunningSidecar;
+use crate::supervisor::{Job as ProcessJob, RemoveDirOnDrop, TempEngine, lock_or_recover, new_job, random_hex};
 
-/// Profiles per temporary engine instance.
+/// Profiles per temporary engine instance (and at most this many Xray sidecars at once).
 const CHUNK: usize = 16;
 /// Servers measured at once; more would distort each other's latency and throughput.
 const CONCURRENCY: usize = 3;
@@ -108,11 +111,7 @@ impl Quality {
             if cancel.is_cancelled() {
                 return;
             }
-            if let Err(e) = self.run_chunk(&runtime, &evaluator, chunk, remote_dns, cancel) {
-                for (id, _) in chunk {
-                    self.push(failed(id.clone(), e.clone()));
-                }
-            }
+            self.run_chunk(&runtime, &evaluator, chunk, remote_dns, cancel);
         }
     }
 
@@ -123,36 +122,38 @@ impl Quality {
         chunk: &[(String, Profile)],
         remote_dns: &str,
         cancel: &CancelToken,
-    ) -> Result<(), String> {
-        let (user, password) = (random_hex::<8>()?, random_hex::<16>()?);
-        // Listeners are held together so the ports differ, then freed for the engine.
-        let listeners = chunk
-            .iter()
-            .map(|_| TcpListener::bind("127.0.0.1:0"))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let ports = listeners
-            .iter()
-            .map(|l| l.local_addr().map(|a| a.port()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(listeners);
+    ) {
+        let (xray, native): (Vec<_>, Vec<_>) =
+            chunk.iter().partition(|(_, p)| p.engine() == EngineKind::Sidecar(SidecarKind::Xray));
+        // Each proxy stays up until every server in the chunk has been checked.
+        let mut urls = Vec::with_capacity(chunk.len());
+        let _engine = match self.start_native(&native, remote_dns) {
+            Ok(Some((engine, native_urls))) => {
+                urls.extend(native_urls);
+                Some(engine)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                for (id, _) in &native {
+                    self.push(failed(id.clone(), e.clone()));
+                }
+                None
+            }
+        };
+        let mut sidecars = Vec::with_capacity(xray.len());
+        for (id, profile) in xray {
+            if cancel.is_cancelled() {
+                return;
+            }
+            match self.start_xray(profile) {
+                Ok((sidecar, url)) => {
+                    urls.push((id.clone(), url));
+                    sidecars.push(sidecar);
+                }
+                Err(e) => self.push(failed(id.clone(), e)),
+            }
+        }
 
-        let engine = TempEngine::spawn("quality", &self.engine_dir, &self.run_dir, |clash_port, secret, log| {
-            let inbounds: Vec<ProbeInbound> = chunk
-                .iter()
-                .zip(&ports)
-                .map(|((id, profile), &port)| ProbeInbound { id, profile, port })
-                .collect();
-            build_probe_config(&inbounds, &user, &password, remote_dns, clash_port, secret, log)
-                .map_err(|e| e.to_string())
-        })?;
-
-        let urls: Vec<(String, String)> = chunk
-            .iter()
-            .zip(&ports)
-            .map(|((id, _), port)| (id.clone(), format!("socks5h://{user}:{password}@127.0.0.1:{port}")))
-            .collect();
         runtime.block_on(async {
             tokio::select! {
                 () = cancel.cancelled() => {}
@@ -172,9 +173,84 @@ impl Quality {
             }
             while tasks.join_next().await.is_some() {}
         });
-        drop(engine);
-        Ok(())
     }
+
+    /// One temporary sing-box with a loopback inbound per server; `None` when there are none.
+    fn start_native(
+        &self,
+        targets: &[&(String, Profile)],
+        remote_dns: &str,
+    ) -> Result<Option<(TempEngine, ProxyUrls)>, String> {
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let (user, password) = (random_hex::<8>()?, random_hex::<16>()?);
+        // Listeners are held together so the ports differ, then freed for the engine.
+        let listeners = targets
+            .iter()
+            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let ports = listeners
+            .iter()
+            .map(|l| l.local_addr().map(|a| a.port()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(listeners);
+
+        let engine = TempEngine::spawn("quality", &self.engine_dir, &self.run_dir, |clash_port, secret, log| {
+            let inbounds: Vec<ProbeInbound> = targets
+                .iter()
+                .zip(&ports)
+                .map(|((id, profile), &port)| ProbeInbound { id, profile, port })
+                .collect();
+            build_probe_config(&inbounds, &user, &password, remote_dns, clash_port, secret, log)
+                .map_err(|e| e.to_string())
+        })?;
+
+        let urls = targets
+            .iter()
+            .zip(&ports)
+            .map(|((id, _), &port)| (id.clone(), proxy_url(&user, &password, port)))
+            .collect();
+        Ok(Some((engine, urls)))
+    }
+
+    /// The server's own Xray sidecar, whose SOCKS inbound is the probe proxy: its config has no
+    /// routing rules, so everything goes to that server.
+    fn start_xray(&self, profile: &Profile) -> Result<(XrayProbe, String), String> {
+        let dir = self.run_dir.join(format!("quality-{}", random_hex::<8>()?));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create quality dir: {e}"))?;
+        // The directory holds the config with the server's credentials.
+        let guard = RemoveDirOnDrop(dir.clone());
+        let job = new_job()?;
+        // A stopped check is noticed between servers; a start takes at most the sidecar timeout.
+        let never = AtomicBool::new(false);
+        let sidecar = RunningSidecar::start(profile, SidecarKind::Xray, &self.engine_dir, &dir, &job, &never)
+            // Engine output after the first line may quote the profile.
+            .map_err(|e| e.lines().next().unwrap_or_default().trim_end_matches(':').to_string())?;
+        let endpoint = sidecar.endpoint();
+        let url = proxy_url(
+            endpoint.username.as_deref().unwrap_or_default(),
+            endpoint.password.as_deref().unwrap_or_default(),
+            endpoint.port,
+        );
+        Ok((XrayProbe { _sidecar: sidecar, _job: job, _dir: guard }, url))
+    }
+}
+
+/// `(profile id, proxy URL)` pairs.
+type ProxyUrls = Vec<(String, String)>;
+
+struct XrayProbe {
+    // Field order is drop order: the process stops before its directory is removed.
+    _sidecar: RunningSidecar,
+    _job: ProcessJob,
+    _dir: RemoveDirOnDrop,
+}
+
+fn proxy_url(user: &str, password: &str, port: u16) -> String {
+    format!("socks5h://{user}:{password}@127.0.0.1:{port}")
 }
 
 /// Downloads missing or month-old IP datasets through the first servers that work. A failure

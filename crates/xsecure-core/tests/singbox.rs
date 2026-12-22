@@ -849,3 +849,39 @@ fn sidecar_dns_and_route_rules_prevent_tun_loop_and_quic_drop() {
     assert!(tor_dns.iter().any(|r| r["process_path"] == serde_json::json!(o_tor.sidecar_binaries) && r["server"] == "local"));
     assert!(!tor_dns.iter().any(|r| r["domain"] == serde_json::json!(["tor.local"])));
 }
+
+#[test]
+fn xray_hub_routes_each_port_to_its_own_server() {
+    let link = |host: &str| {
+        xsecure_core::parse_link(&format!(
+            "vless://11111111-2222-3333-4444-555555555555@{host}:443?type=xhttp&security=tls#{host}"
+        ))
+        .unwrap()
+    };
+    let (a, b) = (link("a.example"), link("b.example"));
+    let files = xsecure_core::build_xray_hub_config(&[(&a, 1001), (&b, 1002)], "u", "p").unwrap();
+    let cfg: serde_json::Value = serde_json::from_slice(&files.files[0].1).unwrap();
+    // Unmatched traffic is dropped, not sent to some server or out directly.
+    assert_eq!(cfg["outbounds"][0]["protocol"], "blackhole");
+    for (i, (port, host)) in [(1001, "a.example"), (1002, "b.example")].into_iter().enumerate() {
+        assert_eq!(cfg["inbounds"][i]["port"], port);
+        let rule = &cfg["routing"]["rules"][i];
+        assert_eq!(rule["inboundTag"][0], cfg["inbounds"][i]["tag"]);
+        let outbound = cfg["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == rule["outboundTag"]).unwrap();
+        assert_eq!(outbound["settings"]["vnext"][0]["address"], host);
+    }
+}
+
+#[test]
+fn group_members_reach_sidecar_profiles_through_their_port() {
+    let xray = xsecure_core::parse_link(
+        "vless://11111111-2222-3333-4444-555555555555@x.example:443?type=xhttp&security=tls#x",
+    )
+    .unwrap();
+    let endpoint = xsecure_core::SidecarEndpoint { port: 1001, username: Some("u".into()), password: Some("p".into()), udp: true };
+    let sidecars = std::collections::BTreeMap::from([("x".to_string(), endpoint)]);
+    let cfg =
+        xsecure_core::build_urltest_config_with(&[("x", &xray)], 19090, "s", "l.log", &sidecars).unwrap();
+    let out = &cfg["outbounds"][0];
+    assert_eq!((out["tag"].as_str(), out["type"].as_str(), out["server_port"].as_u64()), (Some("p-x"), Some("socks"), Some(1001)));
+}

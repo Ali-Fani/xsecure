@@ -531,11 +531,17 @@ fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathB
             (!p.supports_udp(), Some(p.engine_name().to_string()), bins)
         }
         Target::Selector { profiles, active_id } => {
-            let tcp_only = profiles
+            let active = profiles.iter().find(|(id, _)| id == active_id).map(|(_, p)| p);
+            let tcp_only = active.is_some_and(|p| !p.supports_udp());
+            let engine = active.map_or("sing-box", |p| p.engine_name()).to_string();
+            // Xray members share one process, which needs the same exemptions as a lone sidecar.
+            let bins = profiles
                 .iter()
-                .find(|(id, _)| id == active_id)
-                .is_some_and(|(_, p)| !p.supports_udp());
-            (tcp_only, Some("sing-box".to_string()), Vec::new())
+                .find(|(_, p)| p.engine() == EngineKind::Sidecar(SidecarKind::Xray))
+                .map_or_else(Vec::new, |(_, p)| {
+                    crate::sidecar::sidecar_binary_paths(SidecarKind::Xray, p, &sh.engine_dir)
+                });
+            (tcp_only, Some(engine), bins)
         }
     }
 }
@@ -887,10 +893,19 @@ fn auto_settle(sh: &Shared, my_gen: u64, cancel: &Arc<AtomicBool>, keep: Option<
         if cancelled() {
             return Err("connection cancelled".into());
         }
-        let auto = lock_or_recover(&sh.auto);
-        let (Some(sup), Some(a)) = (inner.sup.as_ref(), auto.as_ref()) else { return Ok(None) };
-        let Some(start) = a.resolved.as_ref().map(|r| r.id.clone()) else { return Ok(None) };
-        (sup.clash(), sup.pid(), a.members.clone(), start)
+        let mut auto = lock_or_recover(&sh.auto);
+        let (Some(sup), Some(a)) = (inner.sup.as_ref(), auto.as_mut()) else { return Ok(None) };
+        let Some(mut start) = a.resolved.as_ref().map(|r| r.id.clone()) else { return Ok(None) };
+        let mounted = sup.selector_ids();
+        let members: Vec<String> = a.members.iter().filter(|id| mounted.contains(id)).cloned().collect();
+        // Xray may have refused some configs, including that of the server meant to start.
+        if !mounted.contains(&start)
+            && let Some((id, sp)) = members.first().and_then(|id| Some((id, inner.store.get(id)?)))
+        {
+            a.resolved = Some(Resolved::of(id, &sp.profile));
+            start = id.clone();
+        }
+        (sup.clash(), sup.pid(), members, start)
     };
     let round = Instant::now();
     let rx = spawn_probes(clash, members.clone(), sh.probe_url.clone(), cancel.clone());
@@ -1222,11 +1237,7 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
                             error: Some("info banner (not a server)".to_string()),
                         });
                     } else {
-                        let supported = stored.profile.kind() == ProtocolKind::SingBox
-                            && !matches!(stored.profile.protocol, Protocol::Naive { .. })
-                            && xsecure_core::build_urltest_config(&[(id.as_str(), &stored.profile)], 1, "s", "l.log")
-                                .is_ok();
-                        if !supported {
+                        if !is_probeable(id, &stored.profile) {
                             entries[i] = Some(ipc::PingEntry {
                                 id: id.clone(),
                                 ms: None,
@@ -1288,7 +1299,7 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
             match inner.store.get(&id) {
                 None => rejected.push((id, "unknown profile")),
                 Some(s) if is_info_banner_profile(&s.profile) => rejected.push((id, "info banner (not a server)")),
-                Some(s) if !is_buildable_singbox(&id, &s.profile) => {
+                Some(s) if !is_probeable(&id, &s.profile) => {
                     rejected.push((id, "unsupported protocol for quality check"))
                 }
                 Some(s) => targets.push((id, s.profile.clone())),
@@ -1873,6 +1884,12 @@ fn is_buildable_singbox(id: &str, p: &xsecure_core::Profile) -> bool {
         && xsecure_core::build_urltest_config(&[(id, p)], 1, "s", "l.log").is_ok()
 }
 
+/// Servers that can be checked, pinged and picked by Auto: sing-box's own, and Xray ones through
+/// their sidecar.
+fn is_probeable(id: &str, p: &xsecure_core::Profile) -> bool {
+    p.engine() == EngineKind::Sidecar(SidecarKind::Xray) || is_buildable_singbox(id, p)
+}
+
 fn profile_display_name(store: &Store, id: &str) -> String {
     store.get(id).map_or_else(|| id.to_string(), |sp| sp.profile.name.clone())
 }
@@ -1932,7 +1949,7 @@ fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefe
         let candidates: Vec<Candidate> = usable
             .iter()
             .filter(|sp| group.is_none() || sp.group == group)
-            .filter(|sp| is_buildable_singbox(&sp.id, &sp.profile))
+            .filter(|sp| is_probeable(&sp.id, &sp.profile))
             .map(|sp| Candidate { id: sp.id.clone(), tcp_only: !sp.profile.supports_udp(), group: sp.group.clone() })
             .collect();
         let members = {
@@ -1948,7 +1965,7 @@ fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefe
         let sidecars: Vec<_> = usable
             .iter()
             .filter(|sp| group.is_none() || sp.group == group)
-            .filter(|sp| matches!(sp.profile.engine(), EngineKind::Sidecar(SidecarKind::Xray | SidecarKind::AmneziaWg)))
+            .filter(|sp| sp.profile.engine() == EngineKind::Sidecar(SidecarKind::AmneziaWg))
             .map(|sp| (sp.id.clone(), sp.profile.clone()))
             .collect();
         if !sidecars.is_empty() {
@@ -3407,7 +3424,7 @@ mod tests {
     }
 
     #[test]
-    fn info_banner_detection_and_auto_sidecar_fallback() {
+    fn auto_skips_info_banners_and_includes_xray_servers() {
         let banner1 = xsecure_core::parse_link("vless://11111111-1111-1111-1111-111111111111@730215254:1#Quota").unwrap();
         let banner2 = xsecure_core::parse_link("vless://11111111-1111-1111-1111-111111111111@0.0.0.0:443#Banner").unwrap();
         let real_xray = xsecure_core::parse_link(
@@ -3433,12 +3450,10 @@ mod tests {
 
         let params = ipc::ConnectParams { profile_id: AUTO_PROFILE_ID.into(), mode: ipc::Mode::Tun, group: None };
         let (target, auto) = build_target(&st, &params, &Mutex::default(), None).unwrap().resolve(None).unwrap();
-        assert!(auto.is_some_and(|a| !a.live && a.resolved.is_some() && a.members.len() == 1));
+        assert!(auto.is_some_and(|a| a.live && a.resolved.is_some() && a.members.len() == 1));
         match target {
-            Target::Single(p) => assert_eq!(p.server, "cdn.example.com"),
-            Target::Selector { .. } => {
-                panic!("expected Xray sidecar fallback instead of info-banner sing-box group")
-            }
+            Target::Selector { profiles, .. } => assert_eq!(profiles[0].1.server, "cdn.example.com"),
+            Target::Single(_) => panic!("expected the Xray server in the Auto group"),
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
