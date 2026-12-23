@@ -74,3 +74,24 @@ pub fn filter_count() -> io::Result<usize> {
 pub fn describe() -> io::Result<Vec<String>> {
     Ok(vec!["kill switch unsupported on this OS".into()])
 }
+
+/// The firewall operations the service performs, so tests can inject failures without touching the
+/// machine's real filters.
+pub trait Firewall: Send + Sync {
+    /// Atomically replaces the policy; after an error the previous policy is still in force.
+    fn enable(&self, allow: &Allow) -> io::Result<()>;
+    fn disable(&self) -> io::Result<()>;
+}
+
+/// The real thing: WFP on Windows.
+pub struct SystemFirewall;
+
+impl Firewall for SystemFirewall {
+    fn enable(&self, allow: &Allow) -> io::Result<()> {
+        enable(allow)
+    }
+
+    fn disable(&self) -> io::Result<()> {
+        disable()
+    }
+}

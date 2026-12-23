@@ -72,6 +72,9 @@ pub struct Config {
     pub runtime_mode: ipc::RuntimeMode,
     /// Tests only (no client or stored data can set it): latency check URL instead of the public one.
     pub probe_url: Option<String>,
+    /// The machine's firewall; only tests replace it.
+    #[doc(hidden)]
+    pub firewall: Arc<dyn ks_plat::Firewall>,
 }
 
 impl Config {
@@ -81,12 +84,18 @@ impl Config {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_firewall(mut self, firewall: Arc<dyn ks_plat::Firewall>) -> Self {
+        self.firewall = firewall;
+        self
+    }
+
     pub fn privileged(pipe_name: String, dev_owner_access: bool, engine_dir: PathBuf) -> Self {
-        Self { pipe_name, dev_owner_access, engine_dir, runtime_mode: ipc::RuntimeMode::PrivilegedDaemon, probe_url: None }
+        Self { pipe_name, dev_owner_access, engine_dir, runtime_mode: ipc::RuntimeMode::PrivilegedDaemon, probe_url: None, firewall: Arc::new(ks_plat::SystemFirewall) }
     }
 
     pub fn user_mode(pipe_name: String, engine_dir: PathBuf) -> Self {
-        Self { pipe_name, dev_owner_access: false, engine_dir, runtime_mode: ipc::RuntimeMode::UserMode, probe_url: None }
+        Self { pipe_name, dev_owner_access: false, engine_dir, runtime_mode: ipc::RuntimeMode::UserMode, probe_url: None, firewall: Arc::new(ks_plat::SystemFirewall) }
     }
 }
 
@@ -201,6 +210,7 @@ struct Shared {
     /// Percent-encoded latency check URL.
     probe_url: String,
     quality: Arc<Quality>,
+    firewall: Arc<dyn ks_plat::Firewall>,
 }
 
 pub struct Server {
@@ -316,6 +326,7 @@ impl Server {
             refresh_lock: Mutex::new(()),
             auto: Mutex::new(None),
             book: Arc::default(),
+            firewall: cfg.firewall,
             probe_url: cfg.probe_url.map_or_else(|| DELAY_URL.to_string(), |u| percent_encode(&u)),
         });
         let weak = Arc::downgrade(&shared);
@@ -582,7 +593,7 @@ fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: boo
             return Err("tunnel adapter not found".to_string());
         }
     };
-    match ks_plat::enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)) {
+    match sh.firewall.enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)) {
         Ok(()) => {
             sh.ks_active.store(true, Ordering::SeqCst);
             Ok(())
@@ -1286,7 +1297,9 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     };
 
     let mut results_by_id: HashMap<String, Result<u32, String>> = HashMap::new();
-    for chunk in compat.chunks(50) {
+    // Every batch starts an engine. A VPN entry logs in at each start, so it gets a single batch.
+    let batch = if entry.as_ref().is_some_and(|h| h.profile.logs_in_on_start()) { MAX_PING_IDS } else { 50 };
+    for chunk in compat.chunks(batch) {
         match Supervisor::urltest(chunk, entry.as_deref(), &remote_dns, &sh.probe_url, &sh.engine_dir, &sh.run_dir) {
             Ok(res) => {
                 for (id, r) in res {
@@ -2069,9 +2082,11 @@ fn exit_reason(exit: &StoredProfile, entry: Option<&StoredProfile>) -> Option<St
     xsecure_core::validate_chain(&exit.profile, &entry.profile).err().map(chain_error)
 }
 
+/// Servers a batch (Auto or the URL test) may mount as exits. A valid pair is not enough: one that
+/// logs in on start would connect just by being listed.
 fn is_probeable_stored(store: &Store, stored: &StoredProfile) -> bool {
     if let Some(entry) = store.entry() {
-        return exit_reason(stored, Some(entry)).is_none();
+        return !stored.profile.logs_in_on_start() && exit_reason(stored, Some(entry)).is_none();
     }
     is_probeable(&stored.id, &stored.profile)
 }
@@ -2706,7 +2721,7 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                 union_bins.push(b.clone());
             }
         }
-        let _ = ks_plat::enable(&ks_allow(sh, &union_bins, None, settings.allow_lan));
+        let _ = sh.firewall.enable(&ks_allow(sh, &union_bins, None, settings.allow_lan));
         sh.ks_active.store(true, Ordering::SeqCst);
     }
 
@@ -2913,7 +2928,7 @@ fn start_engine_lifecycle(
     let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon && settings.kill_switch;
     if ks && enable_ks_before {
         // Up BEFORE the engine starts, allowing only the engine (and sidecar) exes; fail closed if it cannot be raised.
-        match ks_plat::enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
+        match sh.firewall.enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
             Ok(()) => sh.ks_active.store(true, Ordering::SeqCst),
             Err(e) => {
                 log_error!("kill switch enable failed: {e}");
@@ -3147,7 +3162,7 @@ fn disconnect(sh: &Shared) -> Result<Value, String> {
         && lock_or_recover(&sh.inner).store.settings().kill_switch;
     let mut warning = None;
     if ks || sh.ks_active.load(Ordering::SeqCst) {
-        match ks_plat::disable() {
+        match sh.firewall.disable() {
             Ok(()) => sh.ks_active.store(false, Ordering::SeqCst),
             Err(e) => {
                 log_error!("kill switch disable failed: {e}");
@@ -3218,7 +3233,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         }
         if !next.kill_switch && sh.ks_active.load(Ordering::SeqCst) {
             // Also when disconnected: clears filters left behind by a crash in production.
-            match ks_plat::disable() {
+            match sh.firewall.disable() {
                 Ok(()) => sh.ks_active.store(false, Ordering::SeqCst),
                 Err(e) => {
                     log_error!("kill switch disable failed: {e}");
@@ -3268,7 +3283,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         let r = if tun {
             ks_enable_tun(sh, &tun_name, &sidecar_bins, p.allow_lan)
         } else {
-            ks_plat::enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
+            sh.firewall.enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
                 .map(|()| sh.ks_active.store(true, Ordering::SeqCst))
                 .map_err(|_| "kill switch enable failed".to_string())
         };

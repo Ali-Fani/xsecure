@@ -1605,8 +1605,12 @@ impl AutoRig {
     }
 
     fn with_state(probe_url: &str, state: PathBuf) -> Self {
-        let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
-        let config = Config::privileged(pipe.clone(), true, engine_dir()).with_probe_url(probe_url);
+        Self::with_config(state, |c| c.with_probe_url(probe_url))
+    }
+
+    fn with_config(state: PathBuf, customize: impl FnOnce(Config) -> Config) -> Self {
+        let pipe = format!(r"\.\pipe\xsecure-test-{}", new_id());
+        let config = customize(Config::privileged(pipe.clone(), true, engine_dir()));
         let server = Server::new(Store::open(state.clone()).unwrap(), config).unwrap();
         let handle = server.handle();
         let thread = std::thread::spawn(move || server.run().unwrap());
@@ -2207,5 +2211,123 @@ fn auto_probing_can_be_cancelled_quickly() {
     let st = rig.c.call("status", json!({})).unwrap();
     assert_eq!(st["state"], "stopped", "{st}");
     assert_eq!(rig.c.call("usage.get", json!({})).unwrap()["session_duration_secs"], 0);
+    rig.finish();
+}
+
+// ---- sidecar and entry server hardening --------------------------------------------------------
+
+/// Counts TCP connections and closes each one, like a VPN server that refuses the login.
+fn login_counter() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (port, count)
+}
+
+fn import_all(c: &mut Conn, text: &str) -> Vec<String> {
+    let r = c.call("profiles.import", json!({ "text": text })).unwrap();
+    assert_eq!(r["errors"], json!([]), "{r}");
+    r["added"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+}
+
+/// A CONNECT proxy to any address, so an entry server can carry whatever the exit dials.
+fn open_http_proxy() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || -> std::io::Result<()> {
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first)?;
+                let mut line = String::new();
+                while stream.read_line(&mut line)? > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let target = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let mut up = std::net::TcpStream::connect(target)?;
+                stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+                let (mut up2, mut down) = (up.try_clone()?, stream.get_ref().try_clone()?);
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut stream, &mut up2);
+                    let _ = up2.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut up, &mut down);
+                let _ = down.shutdown(std::net::Shutdown::Write);
+                Ok(())
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn chained_url_test_and_auto_never_log_in_to_vpn_exits() {
+    use std::sync::atomic::Ordering;
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(60);
+    let (vpn, logins) = login_counter();
+    let proxy = open_http_proxy();
+    let mut rig = AutoRig::new();
+    let ids = import_all(
+        &mut rig.c,
+        &format!("http://127.0.0.1:{proxy}#entry\nopenconnect://u:pw@127.0.0.1:{vpn}#vpn"),
+    );
+    let plain = add_server(&mut rig.c, free_port());
+    rig.c.call("chain.set_entry", json!({ "id": ids[0] })).unwrap();
+
+    let res = rig.c.call("profiles.urltest", json!({ "ids": [ids[1], plain] })).unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 0, "the URL test logged in to the VPN server: {res}");
+    assert!(res[0]["ms"].is_null() && res[0]["error"].is_string(), "{res}");
+
+    rig.c.call("connect", json!({ "profile_id": "__auto__", "mode": "system_proxy" })).unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 0, "Auto logged in to the VPN server");
+
+    // Chosen by hand it is still dialled, through the entry.
+    let _ = rig.c.call("connect", json!({ "profile_id": ids[1], "mode": "system_proxy" }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while logins.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(logins.load(Ordering::SeqCst) > 0, "a manual connection must dial the VPN server");
+    rig.finish();
+}
+
+#[test]
+fn a_big_url_test_dials_a_vpn_entry_once() {
+    use std::sync::atomic::Ordering;
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(90);
+    // Holds each connection open, so one engine dials only once.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let vpn = listener.local_addr().unwrap().port();
+    let logins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = logins.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    let mut rig = AutoRig::new();
+    let entry = import_all(&mut rig.c, &format!("openconnect://u:pw@127.0.0.1:{vpn}#vpn")).remove(0);
+    let links: Vec<String> = (2..=52).map(|p| format!("http://127.0.0.1:{p}#e{p}")).collect();
+    let exits = import_all(&mut rig.c, &links.join("\n"));
+    rig.c.call("chain.set_entry", json!({ "id": entry })).unwrap();
+    let res = rig.c.call("profiles.urltest", json!({ "ids": exits })).unwrap();
+    assert_eq!(res.as_array().unwrap().len(), 51);
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
     rig.finish();
 }

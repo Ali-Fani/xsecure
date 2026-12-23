@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The kill switch can now find the IKEv2 tunnel adapter.
 - Split tunneling: **Only this exact location** on an app added by name now fills in the program's path, or asks for the file, instead of failing with an error.
 - Psiphon: removed placeholder IDs; settings are read from `psiphon-network.json` in the engine folder.
+- With an entry server set, Auto and the URL test no longer log in to every OpenVPN and OpenConnect server, and a VPN entry is dialed once per test.
 
 ## [0.2.0-beta.1] - 2026-12-23
 
