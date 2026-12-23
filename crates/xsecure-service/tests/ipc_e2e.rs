@@ -1903,11 +1903,15 @@ fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
     assert_eq!(rig.c.call("chain.set_entry", json!({"id": first})).unwrap(), json!({"entry": first}));
     let deadline = Instant::now() + Duration::from_secs(12);
     let port = loop {
+        // Status can still describe the old engine while its config is being removed.
+        // chain.path requires a live supervisor. Read the port only after checking it.
+        let path = rig.c.call("chain.path", json!({})).unwrap();
         let st = rig.c.call("status", json!({})).unwrap();
-        if st["state"] == "running"
+        if path["entry"]["id"] == first && path["exit"]["id"] == exit
+            && st["state"] == "running"
             && let Some(port) = st["proxy_port"].as_u64()
-            && clash_secret(&rig.state) != old_instance
         {
+            assert!(clash_secret(&rig.state) != old_instance, "engine was not replaced");
             break port as u16;
         }
         assert!(Instant::now() < deadline, "connection was not reloaded: {st}");
