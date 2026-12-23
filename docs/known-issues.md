@@ -245,6 +245,13 @@ Open. Those tunnels split by IP route in one direction per mode. Routes take the
 direction (IP ranges and exact host names), narrowed by longer opposite IP ranges. Suffix, keyword and regex
 entries, and names in opposite-target groups, cannot be applied; the connection warning says so.
 
+### 23. A download can go direct if the tunnel rebuilds while it runs
+
+In TUN mode with the kill switch off, a subscription refresh or provider request that is already
+running can finish outside the tunnel if the connection is rebuilt at that moment (for example after
+a WARP identity change), showing your own address to that server. Keep the kill switch on if that
+matters. Not fixed yet (`wait_for_route` in `ipc_server.rs`).
+
 ## Reporting a hang or a crash
 
 In the WinUI app, click the bug icon in the top bar (or **Report a bug** on **Logs** / **Settings**) to preview scrubbed diagnostics and submit a bug report directly to Sentry (or copy the scrubbed report to the clipboard for GitHub Issues if Sentry DSN is not embedded).
