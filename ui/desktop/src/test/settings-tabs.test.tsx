@@ -7,7 +7,7 @@ import fa from "@/i18n/fa.json";
 import { ipc } from "@/lib/ipc";
 import { DEFAULT_UI_SETTINGS, mockBackend } from "@/lib/ipc-mock";
 
-const IDS = ["general", "appearance", "connection", "chaining", "system"];
+const IDS = ["general", "appearance", "connection", "chaining", "system", "warp"];
 const initialSettings = { ...mockBackend.settings };
 
 const tab = (id: string) => screen.getByTestId(`settings-tab-${id}`);
@@ -35,14 +35,14 @@ describe("tabbed settings", () => {
     mockBackend.uiSettings = { ...DEFAULT_UI_SETTINGS };
   });
 
-  it("lists only the app tabs and shows each one's controls", async () => {
+  it("lists the app tabs, then the protocol tabs, and shows each one's controls", async () => {
     await openSettings();
     const list = screen.getByRole("tablist", { name: "Settings" });
     expect(list).toHaveAttribute("aria-orientation", "vertical");
     expect(within(list).getAllByRole("tab").map((x) => x.dataset.testid)).toEqual(
       IDS.map((id) => `settings-tab-${id}`)
     );
-    expect(list).not.toHaveTextContent("Protocols");
+    expect(list).toHaveTextContent("Protocols");
 
     expect(tab("general")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("updates-beta-switch")).toBeInTheDocument();
@@ -67,9 +67,9 @@ describe("tabbed settings", () => {
     };
     tab("general").focus();
     await press("ArrowDown", "appearance");
-    await press("End", "system");
+    await press("End", "warp");
     await press("ArrowDown", "general");
-    await press("ArrowUp", "system");
+    await press("ArrowUp", "warp");
     await press("Home", "general");
   });
 

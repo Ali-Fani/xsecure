@@ -21,7 +21,7 @@ pub use xsecure_ipquality as ip_quality;
 
 pub use links::{
     LinkError, openvpn_endpoint, parse_link, parse_many, parse_openvpn_conf,
-    parse_wireguard_conf, to_link,
+    decode_wireguard_bytes, encode_wireguard_bytes, parse_wireguard_conf, to_link,
 };
 pub use profile::{
     AmneziaWgParams, IkeV2AuthMethod, OpenConnectProto, OpenVpnProto, Profile, Protocol, Security, TlsFragment,

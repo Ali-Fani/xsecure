@@ -15,6 +15,7 @@ import type {
   ProfileData,
   ProfileDetail,
   ProfileSummary,
+  ProviderStatus,
   RefreshItem,
   RouteMatchResult,
   RoutingProfile,
@@ -31,6 +32,8 @@ import type {
   UpdateProgressEvent,
   UsageResetScope,
   UsageStats,
+  WarpAction,
+  WarpState,
 } from "./ipc-types";
 import { mockBackend } from "./ipc-mock";
 import { releaseKind } from "./release";
@@ -91,6 +94,24 @@ export const ipc = {
       return;
     }
     return mockBackend.connect(profile_id, mode, group);
+  },
+
+  async warpStatus(): Promise<ProviderStatus<WarpState>> {
+    if (isTauriRuntime()) return tauriInvoke<ProviderStatus<WarpState>>("ipc_providers_get", { provider: "warp" });
+    return mockBackend.warp.get();
+  },
+
+  /** Returns once the action has started; `warpStatus` has the outcome. */
+  async warpRun(action: WarpAction): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("ipc_providers_run", { action: { provider: "warp", action } });
+      return;
+    }
+    mockBackend.warp.run(action);
+  },
+
+  async warpCancel(): Promise<void> {
+    if (isTauriRuntime()) await tauriInvoke("ipc_providers_cancel", { provider: "warp" });
   },
 
   async disconnect(): Promise<void> {

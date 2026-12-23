@@ -161,7 +161,8 @@ fn wireguard_both_schemes() {
                 pre_shared_key: Some("PSK".into()),
                 local_addresses: vec!["10.0.0.2/32".into(), "fd00::2/128".into()],
                 mtu: Some(1280),
-                reserved: Some([1, 2, 3])
+                reserved: Some([1, 2, 3]),
+                keepalive: None,
             }
         );
     }
@@ -335,6 +336,7 @@ AllowedIPs = 0.0.0.0/0
             local_addresses: vec!["10.0.0.2/32".into(), "fd00::2/128".into()],
             mtu: Some(1380),
             reserved: Some([1, 2, 3]),
+            keepalive: None,
         }
     );
     let (ok_, bad) = parse_many(conf);

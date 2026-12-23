@@ -38,6 +38,7 @@ import type {
   UsageStats,
 } from "./ipc-types";
 import { bestRule } from "./mock-match";
+import { MockWarp } from "@/providers/warp/mock";
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
   language: "en",
@@ -212,6 +213,7 @@ function chainable(p: ProfileSummary): boolean {
 
 export class MockIpcBackend {
   chainEntry: string | null = null;
+  warp = new MockWarp();
   hello: HelloResult = {
     protocol_version: 1,
     service_version: "0.2.2",

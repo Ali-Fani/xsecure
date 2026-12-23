@@ -2,6 +2,9 @@
 
 //! WireGuard `.conf` INI parser (`[Interface]` + `[Peer]`).
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use super::{LinkError, Res, default_name, host_port, list, non_empty, require};
 use crate::profile::{AmneziaWgParams, Profile, Protocol};
 
@@ -18,6 +21,15 @@ fn parse_u16(val: &str, what: &'static str) -> Res<u16> {
 
 fn parse_u32(val: &str, what: &'static str) -> Res<u32> {
     val.parse::<u32>().map_err(|_| LinkError::BadValue(what))
+}
+
+/// The `N` bytes of a base64 WireGuard key or reserved field.
+pub fn decode_wireguard_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
+    STANDARD.decode(text.trim()).ok()?.try_into().ok()
+}
+
+pub fn encode_wireguard_bytes(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
 }
 
 /// Parse a WireGuard or AmneziaWG `.conf` file into a `Profile`.
@@ -122,6 +134,7 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
             local_addresses,
             mtu,
             reserved,
+            keepalive: None,
         }
     } else {
         Protocol::AmneziaWg {

@@ -174,6 +174,7 @@ fn wireguard_endpoint() {
             local_addresses: vec!["10.8.0.2/32".into(), "fd00::2/128".into()],
             mtu: Some(1280),
             reserved: Some([1, 2, 3]),
+            keepalive: None,
         },
     );
     golden("wireguard_endpoint", &build_config(&p, &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap());
@@ -397,6 +398,7 @@ fn native_chain_protocols_work_in_both_positions() {
             local_addresses: vec!["10.8.0.2/32".into()],
             mtu: Some(1280),
             reserved: None,
+            keepalive: None,
         },
     ));
     let tcp_ovpn = parse_openvpn_conf(&format!("client\nremote vpn.example 443 tcp\n<ca>\n{TEST_CA}\n</ca>\n"), "tcp").unwrap();
@@ -580,6 +582,7 @@ fn group_urltest_new_outbounds_doq_and_cache() {
             local_addresses: vec!["10.8.0.2/32".into()],
             mtu: Some(1280),
             reserved: None,
+            keepalive: None,
         },
     );
     let mut o = opts(ConnectMode::Tun);
@@ -616,6 +619,7 @@ fn urltest_config_shape_and_singbox_check() {
             local_addresses: vec!["10.8.0.2/32".into()],
             mtu: Some(1280),
             reserved: None,
+            keepalive: None,
         },
     );
 

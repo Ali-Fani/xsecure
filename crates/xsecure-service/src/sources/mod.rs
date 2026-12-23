@@ -55,7 +55,7 @@ impl fmt::Display for SourceError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "only a real source builds a request"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "no source sends a PATCH or DELETE yet"))]
 pub(crate) enum Verb {
     Get,
     Post,
@@ -79,7 +79,6 @@ pub(crate) struct HttpRequest {
 }
 
 /// Any status is a response, redirects included; they are never followed.
-#[expect(dead_code, reason = "only a real source reads a response")]
 pub(crate) struct HttpResponse {
     pub status: u32,
     pub body: Vec<u8>,
@@ -95,6 +94,11 @@ pub(crate) trait SourceHost {
     fn put_server(&self, id: ProviderId, key: &str, profile: Profile) -> Result<String, SourceError>;
     fn remove_server(&self, id: ProviderId, key: &str) -> Result<(), SourceError>;
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError>;
+    /// Delay of one server with real traffic through a temporary engine, without storing it.
+    /// None when it did not answer.
+    fn probe(&self, _profile: &Profile) -> Result<Option<u32>, SourceError> {
+        Err(SourceError::Unavailable)
+    }
 }
 
 /// Read-only access, for building what clients see.
@@ -117,7 +121,6 @@ impl<'a> ViewCx<'a> {
         }
     }
 
-    #[expect(dead_code, reason = "only a real source calls this")]
     pub fn server_id(&self, key: &str) -> Option<String> {
         self.host.server_id(self.id, key)
     }
@@ -135,7 +138,6 @@ impl<'a> SourceCx<'a> {
         Self { view, cancel }
     }
 
-    #[expect(dead_code, reason = "only a real source calls this")]
     pub fn view(&self) -> ViewCx<'a> {
         self.view
     }
@@ -146,7 +148,6 @@ impl<'a> SourceCx<'a> {
     }
 
     /// Changes the stored data in one save. Data from a newer version is never overwritten.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only a real source calls this"))]
     pub fn update<T, R>(&self, change: impl FnOnce(&mut T) -> R) -> Result<R, SourceError>
     where
         T: Serialize + DeserializeOwned + Default,
@@ -163,22 +164,25 @@ impl<'a> SourceCx<'a> {
 
     /// Adds the server this source calls `key`, or replaces it and keeps its id. The same rules as
     /// `profiles.update` decide whether a running connection restarts.
-    #[expect(dead_code, reason = "only a real source calls this")]
     pub fn put_server(&self, key: &str, profile: Profile) -> Result<String, SourceError> {
         self.view.host.put_server(self.view.id, key, profile)
     }
 
     /// Does nothing when the server is already gone.
-    #[expect(dead_code, reason = "only a real source calls this")]
     pub fn remove_server(&self, key: &str) -> Result<(), SourceError> {
         self.view.host.remove_server(self.view.id, key)
     }
 
     /// Through the current connection when there is one, else direct. Never retried the other way.
-    #[expect(dead_code, reason = "only a real source calls this")]
     pub fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
         self.check_cancelled()?;
         self.view.host.fetch(request)
+    }
+
+    /// See [`SourceHost::probe`].
+    pub fn probe(&self, profile: &Profile) -> Result<Option<u32>, SourceError> {
+        self.check_cancelled()?;
+        self.view.host.probe(profile)
     }
 }
 

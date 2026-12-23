@@ -232,6 +232,9 @@ pub enum Protocol {
         local_addresses: Vec<String>,
         mtu: Option<u16>,
         reserved: Option<[u8; 3]>,
+        /// Seconds between keepalive packets; None sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keepalive: Option<u16>,
     },
     Ssh {
         user: String,

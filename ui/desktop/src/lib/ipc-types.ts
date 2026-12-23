@@ -413,3 +413,47 @@ export type CustomEngineProfileParams =
   | AddTorParams
   | AddPsiphonParams
   | AddOpenConnectParams;
+
+/** `providers.get`; `state` is the provider's own shape and never carries secrets. */
+export interface ProviderStatus<State> {
+  busy: boolean;
+  error?: string | null;
+  provider: string;
+  state: State;
+}
+
+export interface WarpOptions {
+  endpoint: string | null;
+  outer_endpoint: string | null;
+  endpoint_family: "auto" | "ipv4" | "ipv6";
+  tunnel_family: "both" | "ipv4" | "ipv6";
+  mtu: number | null;
+  keepalive: number | null;
+  reserved: [number, number, number] | null;
+}
+
+export interface WarpIdentity {
+  origin: "registered" | "imported";
+  server_id: string | null;
+  endpoint: string;
+  account_type: string | null;
+  warp_plus: boolean | null;
+  premium_data: number | null;
+  has_license: boolean;
+}
+
+export interface WarpState {
+  main: WarpIdentity | null;
+  outer: WarpIdentity | null;
+  options: WarpOptions;
+  scan: { tested: number; working: number; endpoint: string | null; delay_ms: number | null } | null;
+}
+
+export type WarpAction =
+  | { type: "register"; accept_terms: boolean; outer: boolean }
+  | { type: "import"; text: string; outer: boolean }
+  | { type: "set_license"; key: string }
+  | { type: "refresh" }
+  | { type: "set_options"; options: WarpOptions }
+  | { type: "scan" }
+  | { type: "remove"; outer: boolean };

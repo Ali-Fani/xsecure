@@ -44,7 +44,10 @@ describe("provider registry", () => {
     expect(psiphon.addServer?.visible).toBe(false);
     expect(psiphon.profileFields?.Psiphon).toBeDefined();
 
-    for (const id of ["warp", "vpngate", "aether", "dnstt"] as const) {
+    expect(byId("warp").addServer).toBeUndefined();
+    expect(byId("warp").settingsTab?.group).toBe("protocols");
+
+    for (const id of ["vpngate", "aether", "dnstt"] as const) {
       const reserved = byId(id);
       expect(reserved.addServer).toBeUndefined();
       expect(reserved.settingsTab).toBeUndefined();
@@ -144,8 +147,9 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "warp",
     ]);
-    expect(SETTINGS_TABS.every((tab) => tab.group === "app")).toBe(true);
+    expect(SETTINGS_TABS.filter((tab) => tab.group === "protocols").map((tab) => tab.id)).toEqual(["warp"]);
 
     const Dummy = () => null;
     expect(() =>
@@ -187,10 +191,8 @@ describe("provider registry", () => {
   });
 
   it("merges EN/FA strings purely and rejects duplicate or mismatched locale keys", () => {
-    expect(providerStrings).toEqual([]);
     expect(Object.keys(en).sort()).toEqual(Object.keys(fa).sort());
-    expect(en).toEqual(baseEn);
-    expect(fa).toEqual(baseFa);
+    expect({ en, fa }).toEqual(mergeStrings({ en: baseEn, fa: baseFa }, providerStrings));
 
     const base = { en: { a: "A" }, fa: { a: "آ" } };
     const merged = mergeStrings(base, [{ en: { b: "B" }, fa: { b: "ب" } }] as const);
@@ -289,6 +291,7 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "warp",
       "synthetic-warp",
     ]);
 
@@ -310,6 +313,7 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "warp",
     ]);
     expect("synthetic_warp_label" in en).toBe(false);
   });

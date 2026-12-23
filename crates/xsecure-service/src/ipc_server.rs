@@ -1762,6 +1762,27 @@ impl SourceHost for Host {
         let proxy = lock_or_recover(&self.0.inner).mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
         subscriptions::send(request, proxy.as_deref()).map_err(SourceError::Fetch)
     }
+
+    fn probe(&self, profile: &Profile) -> Result<Option<u32>, SourceError> {
+        self.check_running()?;
+        // Held for the test, so no connection starts with the same identity meanwhile.
+        let _op = lock_or_recover(&self.0.connect_op);
+        let remote_dns = {
+            let inner = lock_or_recover(&self.0.inner);
+            if inner.sup.is_some() {
+                return Err(SourceError::Refused("disconnect before testing endpoints"));
+            }
+            // Never a silent direct attempt when a first hop is set.
+            if inner.store.settings().entry.is_some() {
+                return Err(SourceError::Refused("turn off the entry server before testing endpoints"));
+            }
+            inner.store.settings().remote_dns.clone()
+        };
+        let one = [("provider-probe".to_string(), profile.clone())];
+        let results = Supervisor::urltest(&one, None, &remote_dns, &self.0.probe_url, &self.0.engine_dir, &self.0.run_dir)
+            .map_err(|_| SourceError::Refused("the engine could not start for the test"))?;
+        Ok(results.into_iter().find_map(|(_, delay)| delay.ok()))
+    }
 }
 
 fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {

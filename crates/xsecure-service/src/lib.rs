@@ -41,3 +41,5 @@ pub mod service_ctl;
 pub mod sidecar;
 #[cfg(windows)]
 mod winsec;
+#[cfg(windows)]
+mod x25519;

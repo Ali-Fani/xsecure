@@ -1188,9 +1188,232 @@
             "description": "What clients may see. Never keys, tokens or licence codes.",
             "type": "object"
           },
+          "WarpEndpointFamily": {
+            "description": "Which address of Cloudflare's endpoint to dial.",
+            "enum": [
+              "auto",
+              "ipv4",
+              "ipv6"
+            ],
+            "type": "string"
+          },
+          "WarpIdentity": {
+            "description": "What may be known about one identity. Never its keys, token or licence.",
+            "properties": {
+              "account_type": {
+                "description": "`free`, `limited`, `unlimited` or `team`, as last read.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "endpoint": {
+                "description": "The endpoint it came with.",
+                "type": "string"
+              },
+              "has_license": {
+                "type": "boolean"
+              },
+              "origin": {
+                "$ref": "#/$defs/WarpOrigin"
+              },
+              "premium_data": {
+                "description": "WARP+ data left, in bytes.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "server_id": {
+                "description": "Absent after the user removed the server.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "warp_plus": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "origin",
+              "endpoint",
+              "has_license"
+            ],
+            "type": "object"
+          },
+          "WarpOptions": {
+            "properties": {
+              "endpoint": {
+                "default": null,
+                "description": "`host:port` to dial instead of the one Cloudflare gave.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "endpoint_family": {
+                "$ref": "#/$defs/WarpEndpointFamily",
+                "default": "auto"
+              },
+              "keepalive": {
+                "default": null,
+                "description": "Seconds between keepalive packets; none when unset.",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "mtu": {
+                "default": null,
+                "description": "Tunnel MTU; 1280 when unset.",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outer_endpoint": {
+                "default": null,
+                "description": "The same for the outer hop.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved": {
+                "default": null,
+                "description": "Replaces the three reserved bytes Cloudflare gave this device.",
+                "items": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "tunnel_family": {
+                "$ref": "#/$defs/WarpTunnelFamily",
+                "default": "both"
+              }
+            },
+            "type": "object"
+          },
+          "WarpOrigin": {
+            "enum": [
+              "registered",
+              "imported"
+            ],
+            "type": "string"
+          },
+          "WarpScan": {
+            "properties": {
+              "delay_ms": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "endpoint": {
+                "description": "The endpoint it kept, and its delay.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "tested": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "working": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "tested",
+              "working"
+            ],
+            "type": "object"
+          },
           "WarpState": {
             "description": "What clients may see. Never keys, tokens or licence codes.",
+            "properties": {
+              "main": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WarpIdentity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "options": {
+                "$ref": "#/$defs/WarpOptions",
+                "default": {
+                  "endpoint": null,
+                  "endpoint_family": "auto",
+                  "keepalive": null,
+                  "mtu": null,
+                  "outer_endpoint": null,
+                  "reserved": null,
+                  "tunnel_family": "both"
+                }
+              },
+              "outer": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WarpIdentity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "scan": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WarpScan"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
             "type": "object"
+          },
+          "WarpTunnelFamily": {
+            "description": "Which addresses the tunnel itself carries.",
+            "enum": [
+              "both",
+              "ipv4",
+              "ipv6"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1325,8 +1548,212 @@
             "not": {}
           },
           "WarpAction": {
-            "description": "What the user can ask for. No `Debug`: it may carry secrets.",
-            "not": {}
+            "description": "What the user can ask for. No `Debug`: it may carry secrets.\n\n`outer` picks the second identity, the outer hop of WARP-in-WARP.",
+            "oneOf": [
+              {
+                "description": "Registers a new device with Cloudflare, replacing this identity only when it succeeds.\nRefused unless the user accepted Cloudflare's terms.",
+                "properties": {
+                  "accept_terms": {
+                    "type": "boolean"
+                  },
+                  "outer": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "const": "register",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "accept_terms"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Uses the user's own identity: a WireGuard `.conf` file or `wireguard://` link.",
+                "properties": {
+                  "outer": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "import",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Binds the user's WARP+ licence key to the registered device.",
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "set_license",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Reads the plan of the registered device.",
+                "properties": {
+                  "type": {
+                    "const": "refresh",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "options": {
+                    "$ref": "#/$defs/WarpOptions"
+                  },
+                  "type": {
+                    "const": "set_options",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "options"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Tries the endpoints with real traffic and keeps the fastest one that works.",
+                "properties": {
+                  "type": {
+                    "const": "scan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Forgets the identity on this PC. Cloudflare is not contacted.",
+                "properties": {
+                  "outer": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "const": "remove",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "WarpEndpointFamily": {
+            "description": "Which address of Cloudflare's endpoint to dial.",
+            "enum": [
+              "auto",
+              "ipv4",
+              "ipv6"
+            ],
+            "type": "string"
+          },
+          "WarpOptions": {
+            "properties": {
+              "endpoint": {
+                "default": null,
+                "description": "`host:port` to dial instead of the one Cloudflare gave.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "endpoint_family": {
+                "$ref": "#/$defs/WarpEndpointFamily",
+                "default": "auto"
+              },
+              "keepalive": {
+                "default": null,
+                "description": "Seconds between keepalive packets; none when unset.",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "mtu": {
+                "default": null,
+                "description": "Tunnel MTU; 1280 when unset.",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outer_endpoint": {
+                "default": null,
+                "description": "The same for the outer hop.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reserved": {
+                "default": null,
+                "description": "Replaces the three reserved bytes Cloudflare gave this device.",
+                "items": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "tunnel_family": {
+                "$ref": "#/$defs/WarpTunnelFamily",
+                "default": "both"
+              }
+            },
+            "type": "object"
+          },
+          "WarpTunnelFamily": {
+            "description": "Which addresses the tunnel itself carries.",
+            "enum": [
+              "both",
+              "ipv4",
+              "ipv6"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - View and edit any server's settings from its card. Secrets stay hidden until you reveal them; subscription servers are saved as a copy.
 - IKEv2 form in Add VPN, and `.ovpn` import from both file pickers and the drop zone.
 - A sign-in prompt when an imported `.ovpn` file needs a username and password.
+- Cloudflare WARP over WireGuard: register or import an identity, WARP+ licence keys, WARP-in-WARP, connection options and an endpoint scan, in its own settings tab. Everyone who uses the PC shares the identity.
 
 ### Changed
 - OpenVPN and OpenConnect run inside sing-box. No `openvpn.exe`, `openconnect.exe` or tunsocks is needed.
