@@ -10,14 +10,16 @@
 //! 3. Support one-click UAC-elevated service install/start/stop/uninstall and safe
 //!    in-memory IPC profile migration (never logged or written to disk unencrypted).
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use xsecure_client::{
     DEFAULT_SERVICE_NAME, IpcClient, ServiceState, query_service_state, service_exe_candidates,
     user_pipe_path,
 };
-use xsecure_ipc::{Capabilities, RuntimeMode};
+use xsecure_ipc::{Capabilities, ImportResult, ProfileDetail, RuntimeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -289,34 +291,100 @@ pub fn connect_hybrid() -> (Option<IpcClient>, Option<UserModeChild>, DaemonSnap
     }
 }
 
-/// Exports share links from a `--user-mode` daemon into memory for one-click
-/// migration to the privileged daemon. Never log the returned strings.
-pub fn export_profiles_for_migration(client: &mut IpcClient) -> Vec<String> {
-    let Ok(profiles) = client.list_profiles() else {
-        return Vec::new();
-    };
-    let mut links = Vec::new();
-    for p in profiles {
-        if let Ok(exported) = client.export_profile(&p.id)
-            && !exported.link.trim().is_empty()
-        {
-            links.push(exported.link);
-        }
-    }
-    links
+#[derive(Default)]
+pub struct MigrationExports {
+    pub links: Vec<String>,
+    pub failed: usize,
+    pub managed: usize,
 }
 
-/// Imports previously exported share links into the newly started privileged
-/// daemon. Returns the number of profiles added without logging secrets.
-pub fn import_migrated_profiles(client: &mut IpcClient, links: &[String]) -> usize {
-    if links.is_empty() {
-        return 0;
+/// Exports user-owned profiles into memory. The returned links contain credentials.
+pub fn export_profiles_for_migration(
+    client: &mut IpcClient,
+) -> Result<MigrationExports, &'static str> {
+    let profiles = client
+        .list_profiles()
+        .map_err(|_| "Could not read the user-mode server list.")?;
+    let mut exported = MigrationExports::default();
+    for p in profiles {
+        if p.group.is_some() {
+            exported.managed += 1;
+            continue;
+        }
+        let link = if p.protocol == "openvpn" {
+            // Older user-mode daemons omit the OpenVPN configuration from profiles.export.
+            let detail = client.call::<ProfileDetail>("profiles.get", json!({ "id": p.id }));
+            match detail {
+                Ok(detail) if detail.managed => {
+                    exported.managed += 1;
+                    continue;
+                }
+                Ok(detail) => openvpn_migration_link(&detail),
+                Err(_) => None,
+            }
+        } else {
+            client.export_profile(&p.id).ok().map(|result| result.link)
+        };
+        match link {
+            Some(link) if !link.trim().is_empty() => exported.links.push(link),
+            _ => exported.failed += 1,
+        }
     }
-    let payload = links.join("\n");
-    match client.import_profiles(&payload) {
-        Ok(res) => res.added.len(),
-        Err(_) => 0,
+    Ok(exported)
+}
+
+fn openvpn_migration_link(detail: &ProfileDetail) -> Option<String> {
+    detail.profile.pointer("/protocol/OpenVpn/ovpn_config")?.as_str()?;
+    // Same hostless profile format as the core exporter. Older importers reject it.
+    Some(format!(
+        "openvpn:///{}",
+        URL_SAFE_NO_PAD.encode(detail.profile.to_string())
+    ))
+}
+
+/// Import in batches that fit the service's 4 MiB limit. Return counts without exposing links
+/// or forwarding errors that might contain credentials.
+pub fn import_migrated_profiles(
+    links: &[String],
+    mut import: impl FnMut(&str) -> Option<ImportResult>,
+) -> (usize, usize) {
+    const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+    let mut added = 0;
+    let mut failed = 0;
+    let mut payload = String::new();
+    let mut pending = 0;
+    let mut flush = |payload: &str, count: usize| {
+        if count == 0 {
+            return;
+        }
+        match import(payload) {
+            Some(res) => {
+                added += res.added.len();
+                let unaccounted = count.saturating_sub(res.added.len().saturating_add(res.duplicates));
+                failed += unaccounted.max(usize::from(!res.errors.is_empty()));
+            }
+            None => failed += count,
+        }
+    };
+    let mut oversized = 0;
+    for link in links {
+        if link.len() > MAX_IMPORT_BYTES {
+            oversized += 1;
+            continue;
+        }
+        if payload.len() + 1 + link.len() > MAX_IMPORT_BYTES {
+            flush(&payload, pending);
+            payload.clear();
+            pending = 0;
+        }
+        if pending > 0 {
+            payload.push('\n');
+        }
+        payload.push_str(link);
+        pending += 1;
     }
+    flush(&payload, pending);
+    (added, failed + oversized)
 }
 
 /// Computes the elevated command-line arguments for a requested service action.
@@ -487,6 +555,47 @@ pub fn run_service_action(_action: ServiceAction) -> ServiceActionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_wraps_the_full_profile_from_an_older_daemon() {
+        let detail = ProfileDetail {
+            profile: json!({
+                "name": "Work VPN",
+                "server": "vpn.example.com",
+                "port": 1194,
+                "protocol": { "OpenVpn": {
+                    "proto": "udp",
+                    "ovpn_config": "client\nremote vpn.example.com\n<ca>\nca-material\n</ca>",
+                    "username": "alice",
+                    "password": "p&+%",
+                    "prefer_dco": false,
+                }},
+            }),
+            managed: false,
+        };
+        let link = openvpn_migration_link(&detail).unwrap();
+        let payload = link.strip_prefix("openvpn:///").unwrap();
+        let profile: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(profile, detail.profile);
+    }
+
+    #[test]
+    fn migration_counts_duplicates_and_reports_rejected_and_oversized_servers() {
+        let links = ["a".repeat(4 * 1024 * 1024 + 1), "one".into(), "two".into(), "three".into()];
+        assert_eq!(
+            import_migrated_profiles(&links, |text| {
+                assert_eq!(text, "one\ntwo\nthree");
+                Some(ImportResult {
+                    added: vec!["added-id".into()],
+                    duplicates: 1,
+                    errors: vec!["private error".into()],
+                })
+            }),
+            (1, 2)
+        );
+        assert_eq!(import_migrated_profiles(&links, |_| None), (0, 4));
+    }
 
     #[test]
     fn service_action_args_handle_state_matrix() {

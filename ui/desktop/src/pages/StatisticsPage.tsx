@@ -25,13 +25,14 @@ import { formatTemplate } from "@/lib/format";
 
 export function StatisticsPage() {
   const { t } = useI18n();
-  const { usage, usageFailed, resetUsage, status } = useApp();
+  const { usage, usageFailed, resetUsage, status, profiles } = useApp();
 
   const connected = status.state === "running";
-  const engine = (status.engine ?? "").toLowerCase();
+  const activeId = status.resolved_profile_id ?? status.active_profile_id;
+  const activeProtocol = profiles.find((profile) => profile.id === activeId)?.protocol;
   const note = !connected
     ? null
-    : engine === "openvpn"
+    : status.engine === "kernel-tunnel" || activeProtocol === "openvpn"
     ? t("apps_note_kernel")
     : status.mode === "system_proxy"
     ? t("apps_note_proxy")

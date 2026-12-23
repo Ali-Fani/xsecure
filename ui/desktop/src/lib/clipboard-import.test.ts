@@ -21,6 +21,11 @@ describe("classifyClipboardText", () => {
     expect(classifyClipboardText(text).kind).toBe("profiles");
   });
 
+  it("recognizes an exported OpenVPN link for clipboard import", () => {
+    const text = "openvpn:///eyJuYW1lIjoiV29yayJ9";
+    expect(classifyClipboardText(text)).toEqual({ kind: "profiles", text });
+  });
+
   it("detects base64 link lists", () => {
     const b64 = btoa("vless://uuid@example.com:443#a\ntrojan://pw@example.com:443#b");
     expect(classifyClipboardText(b64).kind).toBe("profiles");

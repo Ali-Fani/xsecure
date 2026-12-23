@@ -164,7 +164,10 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
         "awg" => amnezia::parse_awg_link(s),
         "vpn" => amnezia::parse_vpn_link(rest),
         "openconnect" => amnezia::parse_openconnect_link(s),
-        "openvpn" => openvpn_link(s),
+        "openvpn" => match rest.strip_prefix('/') {
+            Some(payload) => openvpn::parse_exported_profile(payload),
+            None => openvpn_link(s),
+        },
         "ikev2" => ikev2_link(s),
         other => Err(LinkError::UnknownScheme(other.chars().take(16).collect())),
     }
@@ -181,8 +184,7 @@ pub fn validate_edit(profile: &Profile) -> Result<Profile, LinkError> {
         return Err(LinkError::BadValue("server"));
     }
     if let Protocol::OpenVpn { ovpn_config, username, password, .. } = &profile.protocol {
-        // An `openvpn://` link cannot carry the config, so check the config itself. The address
-        // and transport are read back from it, so they cannot drift apart.
+        // Derive the address and transport from the edited config so they cannot drift apart.
         let mut saved = parse_openvpn_conf(ovpn_config, name)?;
         if let Protocol::OpenVpn { username: u, password: p, .. } = &mut saved.protocol {
             *u = u.take().or_else(|| username.clone());

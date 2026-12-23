@@ -354,18 +354,20 @@ fn run_actor(app: AppHandle, rx: mpsc::Receiver<BridgeCmd>, last_status: Arc<Mut
                 }
                 BridgeCmd::ServiceAction { action, reply } => {
                     // Export user-mode profiles in memory before upgrading to privileged daemon.
-                    let migrated_links = if matches!(
+                    let migration = if matches!(
                         action,
                         ServiceAction::InstallOrStart | ServiceAction::Start
                     ) && actor.snapshot.mode == DaemonMode::UserMode
-                        && let Some(ref mut user_client) = actor.client
                     {
-                        export_profiles_for_migration(user_client)
+                        actor.client.as_mut().map_or_else(
+                            || Err("Could not read the user-mode server list."),
+                            export_profiles_for_migration,
+                        )
                     } else {
-                        Vec::new()
+                        Ok(Default::default())
                     };
 
-                    let res = run_service_action(action);
+                    let mut res = run_service_action(action);
                     if res.ok
                         && matches!(action, ServiceAction::InstallOrStart | ServiceAction::Start)
                     {
@@ -376,16 +378,39 @@ fn run_actor(app: AppHandle, rx: mpsc::Receiver<BridgeCmd>, last_status: Arc<Mut
                         }
                         crate::system_proxy::restore();
 
+                        let mut migration_errors = Vec::new();
+                        let exported = migration.unwrap_or_else(|error| {
+                            migration_errors.push(error.to_string());
+                            Default::default()
+                        });
+                        if exported.failed > 0 {
+                            migration_errors.push(format!(
+                                "Could not export {} server(s).",
+                                exported.failed
+                            ));
+                        }
+                        if exported.managed > 0 {
+                            migration_errors.push(format!(
+                                "{} subscription-managed server(s) stayed in user mode.",
+                                exported.managed
+                            ));
+                        }
                         // Poll privileged pipe briefly while SCM transitions to Running.
                         let deadline = Instant::now() + Duration::from_secs(8);
                         while Instant::now() < deadline {
                             if let Ok(mut priv_client) = IpcClient::connect_default() {
-                                if !migrated_links.is_empty() {
-                                    let count =
-                                        import_migrated_profiles(&mut priv_client, &migrated_links);
+                                if !exported.links.is_empty() {
+                                    let (count, failed) =
+                                        import_migrated_profiles(&exported.links, |text| {
+                                            priv_client.import_profiles(text).ok()
+                                        });
                                     crate::log::info(format!(
                                         "migrated {count} profile(s) to privileged service"
                                     ));
+                                    if failed > 0 {
+                                        migration_errors
+                                            .push(format!("Could not import {failed} server(s)."));
+                                    }
                                 }
                                 let snap =
                                     DaemonSnapshot::from_client(&priv_client, DaemonMode::Privileged);
@@ -400,7 +425,20 @@ fn run_actor(app: AppHandle, rx: mpsc::Receiver<BridgeCmd>, last_status: Arc<Mut
                             std::thread::sleep(Duration::from_millis(200));
                         }
                         if actor.client.is_none() {
+                            if !exported.links.is_empty() {
+                                migration_errors.push(format!(
+                                    "Could not reach the background service to import {} server(s).",
+                                    exported.links.len()
+                                ));
+                            }
                             actor.establish_hybrid(&app, &last_status);
+                        }
+                        if !migration_errors.is_empty() {
+                            res.ok = false;
+                            res.error = Some(format!(
+                                "Server migration incomplete. {}",
+                                migration_errors.join(" ")
+                            ));
                         }
                     } else if res.ok
                         && matches!(action, ServiceAction::Stop | ServiceAction::Uninstall)

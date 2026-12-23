@@ -704,12 +704,33 @@ fn openvpn_builder_and_link_round_trip() {
     let exported = to_link(&p_link);
     assert!(exported.starts_with("openvpn://"));
     let re_parsed = parse_link(&exported).unwrap();
-    assert_eq!(re_parsed.name, p_link.name);
-    assert_eq!(re_parsed.server, p_link.server);
-    assert_eq!(re_parsed.port, p_link.port);
+    assert_eq!(re_parsed, p_link);
 
     // A bare link carries no CA, so it cannot be run; an imported `.ovpn` can.
     assert!(openvpn_endpoint(&p_link, "proxy").is_err());
+}
+
+#[test]
+fn openvpn_export_preserves_imported_configuration() {
+    let conf = "client\nremote vpn.example.com 443 tcp\nremote 2001:db8::1 1194 udp\n\
+                <ca>\nca-material\n</ca>\n<cert>\ncert-material\n</cert>\n\
+                <key>\nkey-material\n</key>\n<tls-auth>\nstatic-key\n</tls-auth>\n\
+                key-direction 1\n<auth-user-pass>\nuser@example.com\np&+%# word\n</auth-user-pass>\n";
+    let mut profile = parse_openvpn_conf(conf, "Work VPN #1").unwrap();
+    let Protocol::OpenVpn { prefer_dco, .. } = &mut profile.protocol else { panic!() };
+    *prefer_dco = false;
+    let (imported, errors) = parse_many(&to_link(&profile));
+    assert!(errors.is_empty());
+    assert_eq!(imported, [profile.clone()]);
+    assert_eq!(openvpn_endpoint(&imported[0], "proxy").unwrap(), openvpn_endpoint(&profile, "proxy").unwrap());
+}
+
+#[test]
+fn openvpn_import_rejects_disallowed_config_without_echoing_it() {
+    let mut profile = parse_openvpn_conf("client\nremote vpn.example.com", "Work").unwrap();
+    let Protocol::OpenVpn { ovpn_config, .. } = &mut profile.protocol else { panic!() };
+    ovpn_config.push_str("\nup secret-value");
+    assert_eq!(parse_link(&to_link(&profile)), Err(LinkError::BadValue("openvpn config")));
 }
 
 #[test]

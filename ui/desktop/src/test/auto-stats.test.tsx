@@ -6,6 +6,7 @@ import App from "@/App";
 import { I18nProvider } from "@/i18n";
 import { ipc } from "@/lib/ipc";
 import { mockBackend } from "@/lib/ipc-mock";
+import { engineDisplayName } from "@/lib/format";
 import { ThemeProvider } from "@/lib/theme";
 import { AppProvider, useApp } from "@/state/app-state";
 
@@ -166,9 +167,17 @@ describe("Statistics", () => {
     expect(within(screen.getByTestId("chart-legend")).getByText("Download")).toBeInTheDocument();
   });
 
-  it("notes that OpenVPN and IKEv2 have no per-app data", async () => {
+  it("notes that OpenVPN on sing-box has no per-app data", async () => {
     await mockBackend.connect("de-fra-01", "tun");
-    mockBackend.simulateStatus({ engine: "openvpn" });
+    const profile = mockBackend.profiles.find((p) => p.id === "de-fra-01")!;
+    vi.spyOn(ipc, "listProfiles").mockResolvedValue([{ ...profile, protocol: "openvpn" }]);
+    await open();
+    expect(await screen.findByTestId("apps-note")).toHaveTextContent("OpenVPN and IKEv2");
+  });
+
+  it("notes that the IKEv2 kernel tunnel has no per-app data", async () => {
+    await mockBackend.connect("de-fra-01", "tun");
+    mockBackend.simulateStatus({ engine: "kernel-tunnel" });
     await open();
     expect(screen.getByTestId("apps-note")).toHaveTextContent("OpenVPN and IKEv2");
   });
@@ -181,4 +190,25 @@ describe("Statistics", () => {
     expect(screen.queryByTestId("stats-all-time-total-paths")).not.toBeInTheDocument();
     expect(screen.getByTestId("stats-all-time-total")).toBeInTheDocument();
   });
+});
+
+it("labels the kernel-tunnel engine as IKEv2", () => {
+  expect(engineDisplayName("kernel-tunnel", (key) => key)).toBe("engine_ikev2");
+});
+
+it("returns service engine names for IKEv2, OpenVPN and OpenConnect in the mock", async () => {
+  const { added } = await mockBackend.importProfiles("ikev2://vpn.example.com\nopenvpn://vpn.example.com");
+  const openConnect = await mockBackend.addCustomProfile({
+    kind: "openconnect",
+    host: "vpn.example.com",
+    port: 443,
+    protocol: "anyconnect",
+  });
+  try {
+    expect(added).toHaveLength(2);
+    expect([...added, openConnect].map((id) => mockBackend.profiles.find((p) => p.id === id)?.engine))
+      .toEqual(["kernel-tunnel", "sing-box", "sing-box"]);
+  } finally {
+    for (const id of [...added, openConnect]) await mockBackend.removeProfile(id);
+  }
 });

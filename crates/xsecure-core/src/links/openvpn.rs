@@ -7,7 +7,7 @@
 //! denylist). Inline blocks are limited to [`INLINE_BLOCK_TAGS`]. Nothing in the file is ever
 //! executed or used as a path.
 
-use crate::links::{LinkError, Res, default_name};
+use crate::links::{LinkError, Res, b64_decode, default_name};
 use crate::profile::{OpenVpnProto, Profile, Protocol};
 use crate::singbox::BuildError;
 use serde_json::{Map, Value, json};
@@ -213,6 +213,21 @@ pub fn parse_openvpn_conf(text: &str, fallback_name: &str) -> Res<Profile> {
     })
 }
 
+/// Read a portable OpenVPN profile, checking its config against the same allowlist as a file.
+pub(super) fn parse_exported_profile(payload: &str) -> Res<Profile> {
+    let profile: Profile =
+        serde_json::from_str(&b64_decode(payload)?).map_err(|_| LinkError::BadValue("openvpn profile"))?;
+    let Protocol::OpenVpn { ovpn_config, .. } = &profile.protocol else {
+        return Err(LinkError::BadValue("openvpn profile"));
+    };
+    // Keep the original text, including line endings, and report a safe error for invalid input.
+    let parsed = parse_openvpn_conf(ovpn_config, &profile.name).map_err(|_| LinkError::BadValue("openvpn config"))?;
+    if profile.server != parsed.server || profile.port != parsed.port {
+        return Err(LinkError::BadValue("openvpn profile address"));
+    }
+    Ok(profile)
+}
+
 /// Translate a stored profile into a sing-box `openvpn-client` endpoint. Everything is passed
 /// inline, so no key or certificate file is written.
 pub fn openvpn_endpoint(profile: &Profile, tag: &str) -> Result<Value, BuildError> {
@@ -307,6 +322,9 @@ pub fn openvpn_endpoint(profile: &Profile, tag: &str) -> Result<Value, BuildErro
     }
 
     let mut e = json!({"type": "openvpn-client", "tag": tag, "servers": servers, "tls": tls});
+    if has("route-nopull") {
+        e["route_no_pull"] = json!(true);
+    }
 
     let mut ciphers: Vec<String> = arg("data-ciphers")
         .or(arg("ncp-ciphers"))

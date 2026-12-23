@@ -56,11 +56,7 @@ export function engineDisplayName(engine: string | null | undefined, t: (k: stri
       return t("engine_psiphon");
     case "xsecure-awg":
       return t("engine_xsecure_awg");
-    case "openconnect":
-      return t("engine_openconnect");
-    case "openvpn":
-      return t("engine_openvpn");
-    case "ikev2":
+    case "kernel-tunnel":
       return t("engine_ikev2");
     case "":
       return "";

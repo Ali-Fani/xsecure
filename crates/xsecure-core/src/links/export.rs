@@ -3,11 +3,11 @@
 //! Share-link exporter: canonical `scheme://...#name` or v2rayN `vmess://` base64 JSON.
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
-use crate::profile::{IkeV2AuthMethod, OpenVpnProto, Profile, Protocol, Security, TlsFragment, Transport};
+use crate::profile::{IkeV2AuthMethod, Profile, Protocol, Security, TlsFragment, Transport};
 
 // Encode everything outside RFC 3986 unreserved characters for userinfo / query / fragments.
 const PART: &AsciiSet = &CONTROLS
@@ -458,15 +458,9 @@ pub fn to_link(profile: &Profile) -> String {
             let auth = userpass(username, password);
             build_url("openconnect", auth.as_deref(), profile, &q)
         }
-        Protocol::OpenVpn { proto, username, password, prefer_dco, .. } => {
-            if *proto != OpenVpnProto::Udp {
-                q.push(("proto".into(), proto.as_str().into()));
-            }
-            if !*prefer_dco {
-                q.push(("dco".into(), "0".into()));
-            }
-            let auth = userpass(username, password);
-            build_url("openvpn", auth.as_deref(), profile, &q)
+        Protocol::OpenVpn { .. } => {
+            // A hostless link makes older importers reject it instead of dropping the config.
+            format!("openvpn:///{}", URL_SAFE_NO_PAD.encode(json!(profile).to_string()))
         }
         Protocol::IkeV2 { username, password, remote_id, ca_cert_pem, auth_method } => {
             push_opt(&mut q, "remote_id", remote_id);

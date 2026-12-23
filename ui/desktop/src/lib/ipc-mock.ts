@@ -205,7 +205,7 @@ const MOCK_QUALITY: Record<string, ServerQuality> = {
 /** Stand-in for the service's eligibility rules: only sing-box's own outbounds can be chained. */
 function chainable(p: ProfileSummary): boolean {
   return (
-    (!p.engine || ["sing-box", "openvpn", "openconnect"].includes(p.engine)) &&
+    (!p.engine || p.engine === "sing-box") &&
     !["ikev2", "tor", "psiphon", "amneziawg", "awg", "shadowtls"].includes(p.protocol)
   );
 }
@@ -285,7 +285,7 @@ export class MockIpcBackend {
       name: "Tor (obfs4)",
       server: "127.0.0.1",
       port: 9050,
-      protocol: "socks",
+      protocol: "tor",
       group: "Privacy",
       engine: "tor",
       tcp_only: true,
@@ -557,7 +557,7 @@ export class MockIpcBackend {
     this.emitStatus();
   }
 
-  /** Preview helper: any unusual status, e.g. `{ engine: "openvpn" }`. */
+  /** Preview helper: any unusual status, e.g. `{ engine: "kernel-tunnel" }`. */
   simulateStatus(patch: Partial<Status>): void {
     this.status = { ...this.status, ...patch };
     this.emitStatus();
@@ -726,7 +726,7 @@ export class MockIpcBackend {
     const errors: string[] = [];
     for (const line of lines) {
       if (
-        /^(vless|vmess|trojan|ss|hysteria2|hy2|awg|wg|ikev2):\/\//i.test(line) ||
+        /^(vless|vmess|trojan|ss|hysteria2|hy2|awg|wg|ikev2|openvpn|openconnect):\/\//i.test(line) ||
         line.includes("[Interface]")
       ) {
         const id = `imp-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
@@ -738,7 +738,7 @@ export class MockIpcBackend {
           port: 443,
           protocol: proto,
           group: "Imported",
-          engine: proto === "awg" ? "xsecure-awg" : proto === "ikev2" ? "ikev2" : "sing-box",
+          engine: proto === "awg" ? "xsecure-awg" : proto === "ikev2" ? "kernel-tunnel" : "sing-box",
         });
         added.push(id);
       } else {
@@ -756,7 +756,7 @@ export class MockIpcBackend {
         name: params.name?.trim() || (params.use_bridges ? "Tor (obfs4)" : "Tor (Direct)"),
         server: "127.0.0.1",
         port: 9050,
-        protocol: "socks",
+        protocol: "tor",
         group: "Privacy",
         engine: "tor",
         tcp_only: true,
@@ -767,7 +767,7 @@ export class MockIpcBackend {
         name: params.name?.trim() || `Psiphon (${params.region || "Auto"})`,
         server: "127.0.0.1",
         port: 1081,
-        protocol: "socks",
+        protocol: "psiphon",
         group: "Privacy",
         engine: "psiphon",
         tcp_only: true,
@@ -778,9 +778,9 @@ export class MockIpcBackend {
         name: params.name?.trim() || params.host,
         server: params.host,
         port: params.port,
-        protocol: params.protocol,
+        protocol: "openconnect",
         group: "Enterprise",
-        engine: "openconnect",
+        engine: "sing-box",
       });
     }
     return id;

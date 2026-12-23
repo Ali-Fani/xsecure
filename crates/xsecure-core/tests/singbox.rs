@@ -856,11 +856,12 @@ fn amneziawg_and_openconnect_sidecar_singbox_checks() {
     assert_eq!(cfg_oc["endpoints"][0]["server"], "https://vpn.example.com:443");
 
     let ovpn = xsecure_core::parse_openvpn_conf(
-        &format!("client\nremote vpn.example.com 1194\nauth SHA256\nverify-x509-name vpn.example.com name\nauth-user-pass\n<auth-user-pass>\nalice\npw\n</auth-user-pass>\n<ca>\n{TEST_CA}\n</ca>\n"),
+        &format!("client\nremote vpn.example.com 1194\nroute-nopull\nauth SHA256\nverify-x509-name vpn.example.com name\nauth-user-pass\n<auth-user-pass>\nalice\npw\n</auth-user-pass>\n<ca>\n{TEST_CA}\n</ca>\n"),
         "ovpn",
     )
     .unwrap();
     let cfg_ovpn = build_config(&ovpn, &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap();
+    assert_eq!(cfg_ovpn["endpoints"][0]["route_no_pull"], true);
     check_refs("openvpn_endpoint", &cfg_ovpn);
     assert_eq!(cfg_ovpn["endpoints"][0]["type"], "openvpn-client");
 

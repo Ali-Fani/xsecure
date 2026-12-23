@@ -10,7 +10,7 @@ export type ClipboardClassification =
   | { kind: "unrecognized" };
 
 const SHARE_LINK_RE =
-  /^\s*(vless|vmess|trojan|ss|hysteria2|hy2|tuic|naive|wg|awg|openconnect|tor):\/\//im;
+  /^\s*(vless|vmess|trojan|ss|hysteria2|hy2|tuic|naive|wg|awg|openconnect|openvpn|tor):\/\//im;
 const INTERFACE_RE = /^\s*\[Interface\]\s*$/im;
 const BASE64_RE = /^[A-Za-z0-9+/_-]{16,}={0,2}$/;
 
