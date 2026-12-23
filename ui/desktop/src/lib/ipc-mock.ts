@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import { supportsChaining } from "./chain";
 import { AUTO_PROFILE_ID } from "./ipc-types";
 import type {
   AppUsage,
@@ -775,7 +776,27 @@ export class MockIpcBackend {
   }
 
   async removeProfile(id: string): Promise<void> {
-    this.profiles = this.profiles.filter((p) => p.id !== id);
+    this.profiles = this.profiles
+      .filter((p) => p.id !== id)
+      .map((p) => (p.via === id ? { ...p, via: undefined } : p));
+  }
+
+  async setProfileVia(id: string, via: string | null): Promise<{ id: string }> {
+    const target = this.profiles.find((p) => p.id === id);
+    if (!target) throw new Error("unknown profile");
+    if (via !== null) {
+      const hop = this.profiles.find((p) => p.id === via);
+      if (!hop) throw new Error("unknown profile");
+      if (hop.id === id) throw new Error("A server cannot connect through itself.");
+      if (hop.via || this.profiles.some((p) => p.via === id)) {
+        throw new Error("Only two hops are supported.");
+      }
+      if (!supportsChaining(target) || !supportsChaining(hop)) {
+        throw new Error("This kind of server cannot be chained.");
+      }
+    }
+    this.profiles = this.profiles.map((p) => (p.id === id ? { ...p, via: via ?? undefined } : p));
+    return { id };
   }
 
   async exportProfile(id: string): Promise<string> {

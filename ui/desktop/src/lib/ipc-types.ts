@@ -90,6 +90,8 @@ export interface ProfileSummary {
   group?: string | null;
   engine?: string | null;
   tcp_only?: boolean;
+  /** Id of the first-hop server this one is reached through. */
+  via?: string;
 }
 
 /** A server's full settings as the service stores them; `protocol` is `{ "<Kind>": {…} }`. */

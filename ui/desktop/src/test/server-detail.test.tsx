@@ -34,7 +34,7 @@ describe("server details dialog", () => {
     const onClose = vi.fn();
     render(
       <I18nProvider>
-        <ServerDetailModal profileId="p1" onClose={onClose} onSaved={vi.fn()} />
+        <ServerDetailModal profileId="p1" profiles={[]} onClose={onClose} onSaved={vi.fn()} />
       </I18nProvider>
     );
 

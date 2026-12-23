@@ -362,6 +362,7 @@ export function ServersListTab({
             const engineLabel = engineDisplayName(p.engine, t);
             const failed = ping && (ping.error || ping.ms == null);
             const report = qualityOf(p.id);
+            const viaName = profiles.find((x) => x.id === p.via)?.name;
             const uncheckedReason = byId.get(p.id)?.error;
 
             return (
@@ -438,6 +439,13 @@ export function ServersListTab({
                           {engineLabel}
                         </Badge>
                       )}
+                      {viaName && (
+                        <Badge variant="outline" className="max-w-[220px] text-[10px]">
+                          <span className="truncate">
+                            {t("via_badge")} <bdi>{viaName}</bdi>
+                          </span>
+                        </Badge>
+                      )}
                       {p.tcp_only && (
                         <Badge variant="warning" className="text-[10px]">
                           {t("tcp_only_badge")}
@@ -505,6 +513,7 @@ export function ServersListTab({
       />
       <ServerDetailModal
         profileId={editId}
+        profiles={profiles}
         onClose={() => setEditId(null)}
         onSaved={async () => {
           await refreshProfiles();

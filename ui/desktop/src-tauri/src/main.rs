@@ -381,6 +381,15 @@ async fn ipc_profiles_update(
 }
 
 #[tauri::command]
+async fn ipc_profiles_set_via(
+    bridge: State<'_, Arc<IpcBridge>>,
+    id: String,
+    via: Option<String>,
+) -> Result<Value, String> {
+    call_bridge(&bridge, "profiles.set_via", json!({ "id": id, "via": via })).await
+}
+
+#[tauri::command]
 async fn ipc_profiles_ping(
     bridge: State<'_, Arc<IpcBridge>>,
     ids: Vec<String>,
@@ -857,6 +866,7 @@ fn main() {
             ipc_profiles_export,
             ipc_profiles_get,
             ipc_profiles_update,
+            ipc_profiles_set_via,
             ipc_profiles_ping,
             ipc_profiles_urltest,
             ipc_quality_start,

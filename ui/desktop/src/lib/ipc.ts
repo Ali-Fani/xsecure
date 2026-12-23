@@ -151,6 +151,15 @@ export const ipc = {
     return mockBackend.updateProfile(id, profile, asCopy);
   },
 
+  /** Sets (or with null, clears) the first hop a server is reached through. */
+  async setProfileVia(id: string, via: string | null): Promise<void> {
+    if (isTauriRuntime()) {
+      await tauriInvoke("ipc_profiles_set_via", { id, via });
+      return;
+    }
+    await mockBackend.setProfileVia(id, via);
+  },
+
   async pingProfiles(ids: string[]): Promise<PingEntry[]> {
     if (isTauriRuntime()) return tauriInvoke<PingEntry[]>("ipc_profiles_ping", { ids });
     return mockBackend.pingProfiles(ids);
