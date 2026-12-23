@@ -576,6 +576,28 @@ fn ks_allow(sh: &Shared, extra_bins: &[PathBuf], luid: Option<u64>, allow_lan: b
     }
 }
 
+/// Replaces the kill-switch policy. After an error the previous policy is still in force.
+fn ks_set(sh: &Shared, extra_bins: &[PathBuf], luid: Option<u64>, allow_lan: bool) -> Result<(), String> {
+    match sh.firewall.enable(&ks_allow(sh, extra_bins, luid, allow_lan)) {
+        Ok(()) => {
+            sh.ks_active.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        Err(e) => {
+            log_error!("kill switch update failed: {e}");
+            Err("kill switch update failed".to_string())
+        }
+    }
+}
+
+/// Exactly what a running engine needs, so permissions of an earlier one end here.
+fn ks_set_running(sh: &Shared, mode: ipc::Mode, tun_name: &str, extra_bins: &[PathBuf], allow_lan: bool) -> Result<(), String> {
+    match mode {
+        ipc::Mode::Tun => ks_enable_tun(sh, tun_name, extra_bins, allow_lan),
+        ipc::Mode::SystemProxy => ks_set(sh, extra_bins, None, allow_lan),
+    }
+}
+
 /// Opens the kill switch for the running TUN engine: waits (up to 5 s) for the adapter to appear,
 /// then allows its LUID. On failure the engine-only rules stay, i.e. traffic remains blocked.
 fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: bool) -> Result<(), String> {
@@ -591,19 +613,10 @@ fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: boo
         Some(l) => l,
         None => {
             log_warn!("kill switch: tunnel adapter '{name}' did not appear within 5 s");
-            return Err("tunnel adapter not found".to_string());
+            return Err("kill switch: tunnel adapter not found".to_string());
         }
     };
-    match sh.firewall.enable(&ks_allow(sh, extra_bins, Some(luid), allow_lan)) {
-        Ok(()) => {
-            sh.ks_active.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-        Err(e) => {
-            log_error!("kill switch update failed: {e}");
-            Err("kill switch update failed".to_string())
-        }
-    }
+    ks_set(sh, extra_bins, Some(luid), allow_lan)
 }
 
 /// Every session kind that a connect or in-place restart must tear down first. Dropping them stops them.
@@ -762,14 +775,16 @@ fn monitor(sh: &Shared) {
             2 => {
                 sh.usage.reset_raw_baseline();
                 let mut detail = warn.clone().unwrap_or_default();
+                let mut blocked = false;
                 if ks
                     && mode == Some(ipc::Mode::Tun)
                     && let Err(e) = ks_enable_tun(sh, &tun_name, &sidecar_bins, allow_lan)
                 {
+                    blocked = true;
                     detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
                 }
                 log_info!("engine running again after a restart");
-                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn, tcp_only, engine, false);
+                sh.set_status_ex(ipc::State::Running, detail, mode, mixed_port, active_profile_id, warn, tcp_only, engine, blocked);
             }
             _ => {}
         }
@@ -965,6 +980,7 @@ fn auto_settle(sh: &Shared, my_gen: u64, cancel: &Arc<AtomicBool>, keep: Option<
         log_warn!("auto: could not move to the best server: {}", sh.scrub(&e));
     }
     // An engine restart while probing may have gone unseen by the monitor (it waits for `connect_op`).
+    let mut ks_warning = None;
     let restarted = inner.sup.as_ref().filter(|s| s.pid() != pid && s.state() == EngineState::Running);
     if let Some(sup) = restarted {
         sh.usage.reset_raw_baseline();
@@ -973,7 +989,9 @@ fn auto_settle(sh: &Shared, my_gen: u64, cancel: &Arc<AtomicBool>, keep: Option<
             && inner.mode == Some(ipc::Mode::Tun)
             && sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon
         {
-            let _ = ks_enable_tun(sh, sup.tun_name(), &inner.sidecar_bins, settings.allow_lan);
+            ks_warning = ks_enable_tun(sh, sup.tun_name(), &inner.sidecar_bins, settings.allow_lan)
+                .err()
+                .map(|e| format!("{e}; {KS_BLOCKING}"));
         }
     }
     let mut auto = lock_or_recover(&sh.auto);
@@ -991,7 +1009,8 @@ fn auto_settle(sh: &Shared, my_gen: u64, cancel: &Arc<AtomicBool>, keep: Option<
     } else {
         log_info!("auto: using {resolved}");
     }
-    Ok(best.is_none().then(|| NO_REPLY.to_string()))
+    let warnings: Vec<String> = ks_warning.into_iter().chain(best.is_none().then(|| NO_REPLY.to_string())).collect();
+    Ok((!warnings.is_empty()).then(|| warnings.join(" | ")))
 }
 
 /// While an Auto connection runs: probes on schedule and switches when the rules say so.
@@ -2502,7 +2521,7 @@ fn running_status(inner: &Inner, mode: ipc::Mode) -> ipc::Status {
 /// - Fast path (`< 50 ms`, zero TUN drop): if the requested profile is in the running `selector`
 ///   group, switch via Clash API `PUT /proxies/proxy` (+ optional `DELETE /connections` flush).
 /// - Sidecar / cross-engine path: emit `State::Switching` (keeping `active_profile_id = old_id`),
-///   pre-start & health-check any new sidecar on a fresh loopback port while holding the WFP Kill
+///   permit the new helper in the kill switch, pre-start & health-check any new sidecar on a fresh loopback port while holding the WFP Kill
 ///   Switch closed, swap cleanly, and roll back to the previous active profile on failure.
 ///
 /// `__auto__` enters automatic selection over all servers; a real id leaves it.
@@ -2685,6 +2704,44 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         }
     };
 
+    // Permit the new helper BEFORE it starts, next to everything the running connection needs. Any
+    // failure from here until the swap goes back to exactly the old policy.
+    let (new_tcp_only, new_engine, new_sidecar_bins) = target_meta(sh, &new_target);
+    let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon && settings.kill_switch;
+    let old_tun = if old_mode == ipc::Mode::Tun {
+        lock_or_recover(&sh.inner).sup.as_ref().map(|s| s.tun_name().to_string())
+    } else {
+        None
+    };
+    let old_luid = old_tun.as_deref().and_then(netif::tun_luid_named);
+    let restore_policy = |detail: String| {
+        match ks.then(|| ks_set(sh, &old_sidecar_bins, old_luid, settings.allow_lan)) {
+            Some(Err(e)) => format!("{detail} | {e}"),
+            _ => detail,
+        }
+    };
+    if ks {
+        let mut union_bins = old_sidecar_bins.clone();
+        for b in &new_sidecar_bins {
+            if !union_bins.contains(b) {
+                union_bins.push(b.clone());
+            }
+        }
+        let permitted = if old_tun.is_some() && old_luid.is_none() {
+            // Without the adapter the new policy would cut off the working tunnel.
+            Err("kill switch: tunnel adapter not found".to_string())
+        } else {
+            ks_set(sh, &union_bins, old_luid, settings.allow_lan)
+        };
+        if let Err(e) = permitted {
+            log_warn!("server.switch refused for {}: {e}; keeping {old_id}", p.profile_id);
+            if !superseded() {
+                keep_old(e.clone());
+            }
+            return Err(e);
+        }
+    }
+
     // Make-before-break: if the target is a sidecar, start and verify it on a fresh loopback port
     // in its own folder BEFORE touching the currently running engine!
     let sidecar_prof = match &new_target {
@@ -2695,7 +2752,7 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         match Supervisor::prestart_sidecar(new_prof, &sh.engine_dir, &sh.run_dir, &cancel) {
             Ok(pair) => Some(pair),
             Err(e) => {
-                let scrubbed = sh.scrub(&e);
+                let scrubbed = restore_policy(sh.scrub(&e));
                 log_warn!("server.switch prestart failed for {}: {scrubbed}; keeping {old_id}", p.profile_id);
                 if !superseded() {
                     keep_old(scrubbed.clone());
@@ -2707,24 +2764,13 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         None
     };
 
-    // Hold WFP kill switch closed during swap (do NOT disable it).
-    let (new_tcp_only, new_engine, new_sidecar_bins) = target_meta(sh, &new_target);
-    let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon && settings.kill_switch;
-    if ks {
-        let mut union_bins = old_sidecar_bins.clone();
-        for b in &new_sidecar_bins {
-            if !union_bins.contains(b) {
-                union_bins.push(b.clone());
-            }
-        }
-        let _ = sh.firewall.enable(&ks_allow(sh, &union_bins, None, settings.allow_lan));
-        sh.ks_active.store(true, Ordering::SeqCst);
-    }
-
+    // The kill switch stays closed during the swap; it is never disabled.
     let old_sessions = {
         let mut inner = lock_or_recover(&sh.inner);
         if superseded() {
-            return Err("connection cancelled".into());
+            drop(inner);
+            drop(prestarted);
+            return Err(restore_policy("connection cancelled".into()));
         }
         // Stop probes still running against the engine that is about to go.
         if let Some(c) = prev_cancel {
@@ -2736,9 +2782,17 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
 
     let start_id = new_auto.as_ref().and_then(|a| a.resolved.as_ref()).map_or_else(|| p.profile_id.clone(), |r| r.id.clone());
     let live_auto = new_auto.as_ref().is_some_and(|a| a.live);
-    match Supervisor::start_with_sidecar(&new_target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, prestarted) {
+    // An engine the kill switch does not let through is a failed switch: it is stopped here and the
+    // previous server comes back below.
+    let started = Supervisor::start_with_sidecar(&new_target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, prestarted)
+        .and_then(|sup| {
+            if ks {
+                ks_set_running(sh, old_mode, sup.tun_name(), &new_sidecar_bins, settings.allow_lan)?;
+            }
+            Ok(sup)
+        });
+    match started {
         Ok(new_sup) => {
-            let tun_name = new_sup.tun_name().to_string();
             let mixed_port = new_sup.mixed_port();
             let new_params = ipc::ConnectParams {
                 profile_id: p.profile_id.clone(),
@@ -2765,9 +2819,6 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                 inner.engine = new_engine;
                 inner.sidecar_bins = new_sidecar_bins.clone();
                 let _ = inner.store.set_last_connection(p.profile_id.clone(), old_mode, None);
-            }
-            if ks && old_mode == ipc::Mode::Tun {
-                let _ = ks_enable_tun(sh, &tun_name, &new_sidecar_bins, settings.allow_lan);
             }
             let warning = if live_auto { auto_settle(sh, my_gen, &cancel, None)? } else { None };
             let st = {
@@ -2822,8 +2873,13 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                         sh.usage.on_switch(&id, &profile_display_name(&inner.store, &id), false, now_unix());
                     }
                 }
-                if ks && old_mode == ipc::Mode::Tun {
-                    let _ = ks_enable_tun(sh, &tun_name, &old_sidecar_bins, settings.allow_lan);
+                let (mut scrubbed, mut blocked) = (scrubbed, false);
+                if ks
+                    && let Err(e) = ks_set_running(sh, old_mode, &tun_name, &old_sidecar_bins, settings.allow_lan)
+                {
+                    // Only a TUN needs the update to pass traffic; the proxy's engine is already permitted.
+                    blocked = old_mode == ipc::Mode::Tun;
+                    scrubbed = if blocked { format!("{scrubbed} | {e}; {KS_BLOCKING}") } else { format!("{scrubbed} | {e}") };
                 }
                 sh.set_status_ex(
                     ipc::State::Running,
@@ -2834,7 +2890,7 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                     old_warning,
                     old_tcp_only,
                     old_engine,
-                    false,
+                    blocked,
                 );
                 return Err(scrubbed);
             }
@@ -2855,8 +2911,13 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                 *lock_or_recover(&sh.auto) = None;
                 sh.usage.end_session();
             }
-            sh.set_status_ex(ipc::State::Failed, scrubbed.clone(), None, None, None, None, false, None, ks);
-            Err(scrubbed)
+            // Nothing runs any more: still blocked, and no helper keeps its permission.
+            let detail = match ks.then(|| ks_set(sh, &[], None, settings.allow_lan)) {
+                Some(Err(e)) => format!("{scrubbed} | {e}"),
+                _ => scrubbed,
+            };
+            sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, ks);
+            Err(detail)
         }
     }
 }
@@ -2913,12 +2974,13 @@ fn start_engine_lifecycle(
 
     let (tcp_only, engine, sidecar_bins) = target_meta(sh, &target);
     let ks = sh.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon && settings.kill_switch;
-    if ks && enable_ks_before {
+    // A restart in place may bring helpers the current policy does not know, and the proxy mode has
+    // no later update that would narrow it.
+    if ks && (enable_ks_before || !sidecar_bins.is_empty() || p.mode == ipc::Mode::SystemProxy) {
         // Up BEFORE the engine starts, allowing only the engine (and sidecar) exes; fail closed if it cannot be raised.
-        match sh.firewall.enable(&ks_allow(sh, &sidecar_bins, None, settings.allow_lan)) {
-            Ok(()) => sh.ks_active.store(true, Ordering::SeqCst),
-            Err(e) => {
-                log_error!("kill switch enable failed: {e}");
+        match ks_set(sh, &sidecar_bins, None, settings.allow_lan) {
+            Ok(()) => {}
+            Err(_) => {
                 let detail = "kill switch could not be enabled; not connecting".to_string();
                 let mut inner = lock_or_recover(&sh.inner);
                 if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
@@ -2931,7 +2993,9 @@ fn start_engine_lifecycle(
                     sh.usage.end_session();
                 }
                 drop(inner);
-                sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, false);
+                // An earlier policy that could not be replaced still blocks.
+                let blocked = sh.ks_active.load(Ordering::SeqCst);
+                sh.set_status_ex(ipc::State::Failed, detail.clone(), None, None, None, None, false, None, blocked);
                 return Err(detail);
             }
         }
@@ -3052,10 +3116,12 @@ fn start_engine_lifecycle(
                 let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode, group);
             }
 
+            let mut blocked = false;
             if ks
                 && p.mode == ipc::Mode::Tun
                 && let Err(e) = ks_enable_tun(sh, &tun_name, &sidecar_bins, settings.allow_lan)
             {
+                blocked = true;
                 detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
             }
             // Probe after the kill switch is in place; `running` is reported only once chosen.
@@ -3087,7 +3153,7 @@ fn start_engine_lifecycle(
                 warning,
                 tcp_only,
                 engine,
-                false,
+                blocked,
             );
             Ok(())
         }
@@ -3270,9 +3336,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
         let r = if tun {
             ks_enable_tun(sh, &tun_name, &sidecar_bins, p.allow_lan)
         } else {
-            sh.firewall.enable(&ks_allow(sh, &sidecar_bins, None, p.allow_lan))
-                .map(|()| sh.ks_active.store(true, Ordering::SeqCst))
-                .map_err(|_| "kill switch enable failed".to_string())
+            ks_set(sh, &sidecar_bins, None, p.allow_lan)
         };
         r.map_err(|e| format!("{e}; setting saved"))?;
     }

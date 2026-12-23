@@ -31,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Psiphon: removed placeholder IDs; settings are read from `psiphon-network.json` in the engine folder.
 - With an entry server set, Auto and the URL test no longer log in to every OpenVPN and OpenConnect server, and a VPN entry is dialed once per test.
 - Switching between Xray, Tor, Psiphon or AmneziaWG servers no longer leaves plain-text configs on disk or deletes the files of the one still running.
+- Kill switch: a new server's helper program is permitted before it starts and only while needed. If the firewall cannot be updated, the switch is refused, the previous server stays connected and the reason is shown.
 
 ## [0.2.0-beta.1] - 2026-12-23
 

@@ -2411,3 +2411,167 @@ fn service_start_removes_leftover_engine_folders() {
     assert_eq!(engine_folders(&state), Vec::<PathBuf>::new());
     assert!(run.join("cache.db").exists());
 }
+
+/// Stands in for WFP: records each policy and fails on request, without touching the machine.
+#[derive(Default)]
+struct FakeFirewall {
+    run: std::sync::Mutex<PathBuf>,
+    /// `(allowed exe names, xray configs present at that moment)` per successful update.
+    updates: std::sync::Mutex<Vec<(Vec<String>, usize)>>,
+    /// Update numbers (1-based, counting failures) that fail.
+    fail: std::sync::Mutex<Vec<usize>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeFirewall {
+    fn policy(&self) -> Vec<String> {
+        self.updates.lock().unwrap().last().unwrap().0.clone()
+    }
+
+    /// Makes the `n`th update from now fail.
+    fn fail_next(&self, n: usize) {
+        self.fail.lock().unwrap().push(self.calls.load(std::sync::atomic::Ordering::SeqCst) + n);
+    }
+}
+
+impl xsecure_service::platform::killswitch::Firewall for FakeFirewall {
+    fn enable(&self, allow: &xsecure_service::killswitch::Allow) -> std::io::Result<()> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.fail.lock().unwrap().contains(&n) {
+            return Err(std::io::Error::other("injected"));
+        }
+        let mut names: Vec<String> =
+            allow.app_paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let configs = xray_configs(&self.run.lock().unwrap());
+        self.updates.lock().unwrap().push((names, configs.len()));
+        Ok(())
+    }
+
+    fn disable(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn firewall_rig() -> (AutoRig, std::sync::Arc<FakeFirewall>) {
+    let fw = std::sync::Arc::new(FakeFirewall::default());
+    let mut rig = AutoRig::with_config(|c| c.with_probe_url(&http_204()).with_firewall(fw.clone()));
+    *fw.run.lock().unwrap() = rig.state.clone();
+    let mut settings = rig.c.call("settings.get", json!({})).unwrap();
+    settings["kill_switch"] = json!(true);
+    rig.c.call("settings.set", settings).unwrap();
+    (rig, fw)
+}
+
+#[test]
+fn kill_switch_permits_a_staged_sidecar_before_it_starts() {
+    if !e2e_or_skip() || xray_missing() {
+        return;
+    }
+    watchdog(60);
+    let (mut rig, fw) = firewall_rig();
+    let native = add_server(&mut rig.c, 9);
+    let xray = import_all(&mut rig.c, &format!("{XRAY_LOCAL}:9?type=xhttp#x")).remove(0);
+    rig.connect(&native);
+    assert_eq!(fw.policy(), ["sing-box.exe"]);
+    let before = fw.updates.lock().unwrap().len();
+    rig.switch(&xray);
+    let updates = fw.updates.lock().unwrap()[before..].to_vec();
+    assert_eq!(updates[0], (vec!["sing-box.exe".to_string(), "xray.exe".to_string()], 0), "permit comes first");
+    assert_eq!(fw.policy(), ["sing-box.exe", "xray.exe"]);
+    // Going back must take the permission away again.
+    rig.switch(&native);
+    assert_eq!(fw.policy(), ["sing-box.exe"]);
+    rig.finish();
+}
+
+#[test]
+fn failed_kill_switch_update_keeps_the_working_connection() {
+    if !e2e_or_skip() || xray_missing() {
+        return;
+    }
+    watchdog(60);
+    let (mut rig, fw) = firewall_rig();
+    let native = add_server(&mut rig.c, 9);
+    let xray = import_all(&mut rig.c, &format!("{XRAY_LOCAL}:9?type=xhttp#x")).remove(0);
+    let bad = import_all(&mut rig.c, XRAY_REFUSED).remove(0);
+    rig.connect(&native);
+    let instance = clash_secret(&rig.state);
+    let switch = |rig: &mut AutoRig, id: &str| {
+        rig.c.call("server.switch", json!({ "profile_id": id, "flush_connections": true }))
+    };
+    // The permit itself is refused: nothing was started or stopped.
+    fw.fail_next(1);
+    let err = switch(&mut rig, &xray).unwrap_err();
+    assert!(err.contains("kill switch"), "{err}");
+    let st = rig.c.call("status", json!({})).unwrap();
+    assert_manual(&st, &native);
+    assert_eq!(st["state"], "running");
+    assert!(st["detail"].as_str().unwrap().contains("kill switch"), "{st}");
+    assert_eq!(clash_secret(&rig.state), instance);
+    assert_eq!(xray_configs(&rig.state), Vec::<PathBuf>::new());
+    assert_eq!(fw.policy(), ["sing-box.exe"]);
+
+    // The sidecar does not start: the extra permission is taken back.
+    switch(&mut rig, &bad).unwrap_err();
+    assert_eq!(clash_secret(&rig.state), instance);
+    assert_eq!(fw.policy(), ["sing-box.exe"]);
+
+    // The final update fails after the swap: the previous server comes back.
+    fw.fail_next(2);
+    let err = switch(&mut rig, &xray).unwrap_err();
+    assert!(err.contains("kill switch"), "{err}");
+    let st = rig.c.call("status", json!({})).unwrap();
+    assert_manual(&st, &native);
+    assert_eq!(st["state"], "running", "{st}");
+    assert_eq!(fw.policy(), ["sing-box.exe"]);
+    assert_eq!(xray_configs(&rig.state), Vec::<PathBuf>::new());
+    rig.finish();
+}
+
+#[test]
+fn engine_output_and_import_errors_do_not_leak_input() {
+    if !e2e_or_skip() || xray_missing() {
+        return;
+    }
+    watchdog(60);
+    const UUID: &str = "CANARY-SECRET-UUID-THAT-IS-LONGER-THAN-30-CHARS";
+    // Its own process-wide log is shared with other tests under `cargo test`; the canary is unique.
+    xsecure_service::log::init(&tmp("logs"), true);
+    let mut rig = AutoRig::new();
+    let id = import_all(&mut rig.c, &format!("vless://{UUID}@127.0.0.1:9?type=xhttp#x")).remove(0);
+    let good = add_server(&mut rig.c, 9);
+    let err = rig.c.call("connect", json!({ "profile_id": id, "mode": "system_proxy" })).unwrap_err();
+    assert!(!err.contains("CANARY"), "{err}");
+    assert!(err.contains("server settings"), "the reason is still useful: {err}");
+    rig.connect(&good);
+    let err = rig.c.call("server.switch", json!({ "profile_id": id, "flush_connections": true })).unwrap_err();
+    assert!(!err.contains("CANARY"), "{err}");
+
+    let vmess = "vmess://IkNBTkFSWS1WTUVTUy1TRUNSRVQi"; // base64 of a JSON string, not an object
+    let bad = [
+        "CANARYpassword-without-scheme",
+        "CANARYscheme://secret",
+        vmess,
+        "client\ndev tun\nremote vpn.example 1194\nCANARYpassword hunter2\n",
+        "{\"outer\": CANARY}",
+    ];
+    for text in bad {
+        let r = rig.c.call("profiles.import", json!({ "text": text })).unwrap();
+        assert!(!r["errors"].as_array().unwrap().is_empty(), "{text}: {r}");
+        assert!(!r.to_string().to_lowercase().contains("canary"), "{r}");
+    }
+    let mut settings = rig.c.call("settings.get", json!({})).unwrap();
+    settings["remote_dns"] = json!("https://user:CANARYpw@dns.example/x y");
+    let err = rig.c.call("settings.set", settings).unwrap_err();
+    assert!(!err.contains("CANARY"), "{err}");
+
+    let status = rig.c.call("status", json!({})).unwrap().to_string();
+    let logs = rig.c.call("logs.tail", json!({ "limit": 500 })).unwrap();
+    assert!(logs.as_array().is_some_and(|l| !l.is_empty()));
+    let events = serde_json::to_string(&rig.c.events).unwrap();
+    for (what, text) in [("status", status), ("logs", logs.to_string()), ("events", events)] {
+        assert!(!text.contains("CANARY"), "{what}: {text}");
+    }
+    rig.finish();
+}
