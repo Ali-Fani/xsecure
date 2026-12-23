@@ -2,8 +2,11 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { DirectionProvider } from "@radix-ui/react-direction";
-import en from "./en.json";
-import fa from "./fa.json";
+import { mergeStrings, providerStrings } from "@/providers/strings";
+import baseEn from "./en.json";
+import baseFa from "./fa.json";
+
+const { en, fa } = mergeStrings({ en: baseEn, fa: baseFa }, providerStrings);
 
 export type Language = "en" | "fa";
 export type TranslationKey = keyof typeof en;

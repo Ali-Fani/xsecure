@@ -3,36 +3,22 @@
 // Which settings each protocol has, and how to edit them. Settings not listed here are kept
 // untouched when a server is saved. Keys match the service's JSON (crates/xsecure-core/src/profile.rs).
 
-export type FieldType =
-  | "text"
-  | "secret"
-  | "multiline"
-  | "secretMultiline"
-  | "number"
-  | "bool"
-  | "list"
-  | "numbers"
-  | "select"
-  | "security"
-  | "transport";
+import { PROVIDERS } from "@/providers";
+import {
+  bool,
+  list,
+  login,
+  num,
+  secret,
+  security,
+  text,
+  transport,
+  type Field,
+} from "@/providers/fields";
+import type { ProviderUi } from "@/providers/types";
 
-export interface Field {
-  /** Key inside the protocol object; dots reach into nested objects (`awg.jc`). */
-  key: string;
-  type: FieldType;
-  /** Always a string: blank stays "" instead of becoming null. */
-  required?: boolean;
-  options?: string[];
-}
+export type { Field, FieldType } from "@/providers/fields";
 
-const text = (key: string, required = false): Field => ({ key, type: "text", required });
-const secret = (key: string, required = false): Field => ({ key, type: "secret", required });
-const num = (key: string): Field => ({ key, type: "number" });
-const bool = (key: string): Field => ({ key, type: "bool" });
-const list = (key: string): Field => ({ key, type: "list" });
-const security: Field = { key: "security", type: "security" };
-const transport: Field = { key: "transport", type: "transport" };
-const login = [text("username"), secret("password")];
 const wireguard = [
   secret("private_key", true),
   text("peer_public_key", true),
@@ -41,7 +27,7 @@ const wireguard = [
   num("mtu"),
 ];
 
-export const PROTOCOL_FIELDS: Record<string, Field[]> = {
+const BASE_PROTOCOL_FIELDS: Record<string, Field[]> = {
   Vless: [secret("uuid", true), text("flow"), secret("encryption"), security, transport, bool("mux")],
   Vmess: [secret("uuid", true), num("alter_id"), text("cipher", true), security, transport, bool("mux")],
   Trojan: [secret("password", true), security, transport, bool("mux")],
@@ -56,30 +42,36 @@ export const PROTOCOL_FIELDS: Record<string, Field[]> = {
   Naive: [...login, bool("quic"), text("sni"), bool("insecure")],
   Socks: login,
   Http: [...login, { key: "tls", type: "security" }],
-  Tor: [list("bridges"), text("transport")],
-  Psiphon: [text("region"), text("sponsor_id"), text("propagation_channel_id")],
   AmneziaWg: [
     ...wireguard,
     ...["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"].map((k) => num(`awg.${k}`)),
     list("awg.dns"),
-  ],
-  OpenConnect: [
-    {
-      key: "protocol",
-      type: "select",
-      options: ["any_connect", "global_protect", "fortinet", "pulse", "nc", "f5", "array"],
-    },
-    ...login,
-    text("authgroup"),
-    text("servercert"),
   ],
   OpenVpn: [
     { key: "proto", type: "select", options: ["udp", "tcp"] },
     ...login,
     { key: "ovpn_config", type: "secretMultiline", required: true },
   ],
-  IkeV2: login,
 };
+
+export function mergeProtocolFields(
+  base: Record<string, Field[]>,
+  providers: readonly Pick<ProviderUi, "profileFields">[]
+): Record<string, Field[]> {
+  const merged: Record<string, Field[]> = { ...base };
+  for (const provider of providers) {
+    if (!provider.profileFields) continue;
+    for (const [key, fields] of Object.entries(provider.profileFields)) {
+      if (Object.hasOwn(merged, key)) {
+        throw new Error(`Duplicate protocol field definition: ${key}`);
+      }
+      merged[key] = fields;
+    }
+  }
+  return merged;
+}
+
+export const PROTOCOL_FIELDS: Record<string, Field[]> = mergeProtocolFields(BASE_PROTOCOL_FIELDS, PROVIDERS);
 
 /** Variants of `security` / `transport`: a bare string, or `{ Name: { …fields } }`. */
 export const VARIANTS: Record<"security" | "transport", Record<string, Field[]>> = {

@@ -1,31 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 import { useRef, useState } from "react";
-import { ClipboardPaste, FileUp, KeyRound, Loader2, Lock, Network, Plus, ShieldCheck, Waves } from "lucide-react";
+import { ClipboardPaste, FileUp, KeyRound, Loader2, Plus, type LucideIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Switch } from "@/components/ui/switch";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { useI18n } from "@/i18n";
 import { ipc } from "@/lib/ipc";
-import {
-  IKEV2_AUTH_METHODS,
-  buildIkeV2Link,
-  formatIkeV2Host,
-  type IkeV2AuthMethod,
-} from "@/lib/ikev2-link";
+import { ADD_FORMS, type Draft, type ProviderId, type RegisteredAddForm } from "@/providers";
 
-type Kind = "wireguard" | "tor" | "psiphon" | "openconnect" | "ikev2" | "links";
+type Kind = "wireguard" | ProviderId | "links";
 
 const HAS_CONTROL = /[\u0000-\u001f\u007f"\\]/;
 
@@ -41,44 +28,45 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
   const { t } = useI18n();
   const [kind, setKind] = useState<Kind>("wireguard");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const [text, setText] = useState("");
   const [name, setName] = useState("");
-  const [torBridgesMode, setTorBridgesMode] = useState(false);
-  const [torBridges, setTorBridges] = useState("");
-  const [psiphonRegion, setPsiphonRegion] = useState("");
-  const [ocHost, setOcHost] = useState("");
-  const [ocPort, setOcPort] = useState("443");
-  const [ocProtocol, setOcProtocol] = useState("anyconnect");
-  const [ocUser, setOcUser] = useState("");
-  const [ocPass, setOcPass] = useState("");
-  const [ocAuthGroup, setOcAuthGroup] = useState("");
-  const [ocCert, setOcCert] = useState("");
-  const [ikeHost, setIkeHost] = useState("");
-  const [ikeAuth, setIkeAuth] = useState<IkeV2AuthMethod>("eap-mschapv2");
-  const [ikeUser, setIkeUser] = useState("");
-  const [ikePass, setIkePass] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, Draft>>(() =>
+    Object.fromEntries(ADD_FORMS.map((form) => [form.id, { ...form.initial }]))
+  );
 
-  // Psiphon is hidden until there is a network file to ship (Psiphon Inc. credentials or our own server).
-  const showPsiphon: boolean = false;
+  const patchDraft = (id: ProviderId, change: Draft) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] ?? {}), ...change },
+    }));
+  };
 
-  const allTiles: { id: Kind; label: string; desc: string; icon: typeof Network }[] = [
+  const tiles: { id: Kind; label: string; desc: string; icon: LucideIcon }[] = [
     { id: "wireguard", label: t("addvpn_wg"), desc: t("addvpn_wg_desc"), icon: KeyRound },
-    { id: "tor", label: t("tor_kind_tor"), desc: t("addvpn_tor_desc"), icon: Waves },
-    { id: "psiphon", label: t("tor_kind_psiphon"), desc: t("addvpn_psiphon_desc"), icon: ShieldCheck },
-    { id: "openconnect", label: t("tor_kind_openconnect"), desc: t("addvpn_oc_desc"), icon: Network },
-    { id: "ikev2", label: t("engine_ikev2"), desc: t("addvpn_ikev2_desc"), icon: Lock },
+    ...ADD_FORMS.map((form) => ({
+      id: form.id as Kind,
+      label: t(form.labelKey),
+      desc: t(form.descKey),
+      icon: form.icon,
+    })),
     { id: "links", label: t("addvpn_links"), desc: t("addvpn_links_desc"), icon: Plus },
   ];
-  const tiles = allTiles.filter((tile) => showPsiphon || tile.id !== "psiphon");
+
+  const activeForm = ADD_FORMS.find((form) => form.id === kind);
+  const ActiveFields = activeForm?.Fields;
 
   const importText = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       if (await onImportText(text)) setText("");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -86,10 +74,13 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
   const readFile = async (file: File | undefined) => {
     if (!file) return;
     const content = await file.text();
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await onImportText(content);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -99,111 +90,44 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
     if (clip) setText(clip);
   };
 
-  const addCustom = async () => {
-    try {
-      setBusy(true);
-      let id: string;
-      const label = name.trim();
-      if (label && HAS_CONTROL.test(label)) {
-        toast.error(t("tor_err_bad_name"));
-        return;
-      }
-      if (kind === "tor") {
-        const lines = torBridges
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        if (torBridgesMode && lines.length === 0) {
-          toast.error(t("tor_err_no_bridges"));
-          return;
-        }
-        if (torBridgesMode && lines.some((l) => HAS_CONTROL.test(l))) {
-          toast.error(t("tor_err_bad_bridge"));
-          return;
-        }
-        id = await ipc.addCustomProfile({
-          kind: "tor",
-          name: label || undefined,
-          use_bridges: torBridgesMode,
-          bridges: torBridgesMode ? lines : [],
-        });
-      } else if (kind === "psiphon") {
-        const reg = psiphonRegion.trim().toUpperCase();
-        if (reg && reg !== "AUTO" && !/^[A-Z]{2}$/.test(reg)) {
-          toast.error(t("psiphon_err_region"));
-          return;
-        }
-        id = await ipc.addCustomProfile({
-          kind: "psiphon",
-          name: label || undefined,
-          region: reg === "AUTO" || !reg ? undefined : reg,
-        });
-      } else {
-        const host = ocHost.trim();
-        const port = Number(ocPort);
-        if (!host || /[\s"'/@]/.test(host) || host.startsWith("-")) {
-          toast.error(t("oc_err_bad_host"));
-          return;
-        }
-        if (!Number.isInteger(port) || port < 1 || port > 65535) {
-          toast.error(t("oc_err_bad_port"));
-          return;
-        }
-        id = await ipc.addCustomProfile({
-          kind: "openconnect",
-          name: label || undefined,
-          host,
-          port,
-          protocol: ocProtocol,
-          username: ocUser.trim() || undefined,
-          password: ocPass || undefined,
-          authgroup: ocAuthGroup.trim() || undefined,
-          servercert: ocCert.trim() || undefined,
-        });
-      }
-      setName("");
-      setTorBridges("");
-      setOcPass("");
-      await onCustomAdded(id);
-    } catch (e) {
-      toast.error(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const addIkeV2 = async () => {
+  const submitForm = async (form: RegisteredAddForm) => {
+    if (busyRef.current) return;
     const label = name.trim();
-    const username = ikeUser.trim();
     if (label && HAS_CONTROL.test(label)) {
       toast.error(t("tor_err_bad_name"));
       return;
     }
-    if (!formatIkeV2Host(ikeHost)) {
-      toast.error(t("oc_err_bad_host"));
+    const submission = form.prepare(drafts[form.id] ?? form.initial, label);
+    if ("error" in submission) {
+      toast.error(t(submission.error));
       return;
     }
-    if (!username || !ikePass) {
-      toast.error(t("ikev2_err_credentials"));
-      return;
-    }
+    busyRef.current = true;
     setBusy(true);
     try {
-      const link = buildIkeV2Link({
-        host: ikeHost,
-        username,
-        password: ikePass,
-        auth: ikeAuth,
-        name: label || undefined,
-      });
-      // onImportText reports success, duplicates and errors itself.
-      if (await onImportText(link)) {
+      if ("custom" in submission) {
+        const id = await ipc.addCustomProfile(submission.custom);
         setName("");
-        setIkePass("");
+        setDrafts((prev) => ({
+          ...prev,
+          ...(prev.tor ? { tor: { ...prev.tor, bridges: "" } } : {}),
+          ...(prev.openconnect ? { openconnect: { ...prev.openconnect, password: "" } } : {}),
+        }));
+        await onCustomAdded(id);
+      } else {
+        // onImportText reports success, duplicates and errors itself.
+        if (await onImportText(submission.link)) {
+          setName("");
+          setDrafts((prev) => ({
+            ...prev,
+            ...(prev.ikev2 ? { ikev2: { ...prev.ikev2, password: "" } } : {}),
+          }));
+        }
       }
     } catch (e) {
       toast.error(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -296,165 +220,26 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
             </div>
           )}
 
-          {(kind === "tor" || kind === "psiphon" || kind === "openconnect" || kind === "ikev2") && (
+          {activeForm && ActiveFields && (
             <div className="space-y-3 max-w-2xl">
               <div className="space-y-1.5">
                 <Label>{t("tor_name_label")}</Label>
                 <Input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={
-                    kind === "tor"
-                      ? t("tor_name_placeholder")
-                      : kind === "psiphon"
-                      ? t("psiphon_name_placeholder")
-                      : kind === "openconnect"
-                      ? t("oc_name_placeholder")
-                      : t("ikev2_name_placeholder")
-                  }
+                  placeholder={t(activeForm.nameKey)}
                 />
               </div>
 
-              {kind === "tor" && (
-                <>
-                  <div className="flex items-center justify-between rounded-lg border px-3 py-2">
-                    <Label>{t("tor_mode_bridges")}</Label>
-                    <Switch checked={torBridgesMode} onCheckedChange={setTorBridgesMode} />
-                  </div>
-                  {torBridgesMode && (
-                    <div className="space-y-1.5">
-                      <Label>{t("tor_bridges_label")}</Label>
-                      <Textarea
-                        value={torBridges}
-                        onChange={(e) => setTorBridges(e.target.value)}
-                        placeholder={t("tor_bridges_placeholder")}
-                        className="font-mono text-xs"
-                      />
-                    </div>
-                  )}
-                </>
-              )}
-
-              {kind === "psiphon" && (
-                <div className="space-y-1.5">
-                  <Label>{t("psiphon_region_label")}</Label>
-                  <Input
-                    value={psiphonRegion}
-                    onChange={(e) => setPsiphonRegion(e.target.value)}
-                    placeholder={t("psiphon_region_placeholder")}
-                  />
-                </div>
-              )}
-
-              {kind === "openconnect" && (
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5 sm:col-span-2">
-                    <Label>{t("oc_host_label")}</Label>
-                    <Input
-                      value={ocHost}
-                      onChange={(e) => setOcHost(e.target.value)}
-                      placeholder={t("oc_host_placeholder")}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("oc_port_label")}</Label>
-                    <Input value={ocPort} onChange={(e) => setOcPort(e.target.value)} />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("oc_protocol_label")}</Label>
-                    <Select value={ocProtocol} onValueChange={setOcProtocol}>
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="anyconnect">AnyConnect</SelectItem>
-                        <SelectItem value="gp">GlobalProtect</SelectItem>
-                        <SelectItem value="fortinet">Fortinet</SelectItem>
-                        <SelectItem value="pulse">Pulse</SelectItem>
-                        <SelectItem value="nc">Juniper NC</SelectItem>
-                        <SelectItem value="f5">F5</SelectItem>
-                        <SelectItem value="array">Array</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("oc_user_label")}</Label>
-                    <Input
-                      value={ocUser}
-                      onChange={(e) => setOcUser(e.target.value)}
-                      placeholder={t("oc_user_placeholder")}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("oc_pass_label")}</Label>
-                    <Input type="password" value={ocPass} onChange={(e) => setOcPass(e.target.value)} />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("oc_authgroup_label")}</Label>
-                    <Input
-                      value={ocAuthGroup}
-                      onChange={(e) => setOcAuthGroup(e.target.value)}
-                      placeholder={t("oc_authgroup_placeholder")}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("oc_servercert_label")}</Label>
-                    <Input
-                      value={ocCert}
-                      onChange={(e) => setOcCert(e.target.value)}
-                      placeholder={t("oc_servercert_placeholder")}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {kind === "ikev2" && (
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="ikev2-host">{t("oc_host_label")}</Label>
-                    <Input
-                      id="ikev2-host"
-                      value={ikeHost}
-                      onChange={(e) => setIkeHost(e.target.value)}
-                      placeholder={t("oc_host_placeholder")}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="ikev2-user">{t("ikev2_user_label")}</Label>
-                    <Input id="ikev2-user" value={ikeUser} onChange={(e) => setIkeUser(e.target.value)} />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="ikev2-pass">{t("ikev2_pass_label")}</Label>
-                    <Input
-                      id="ikev2-pass"
-                      type="password"
-                      value={ikePass}
-                      onChange={(e) => setIkePass(e.target.value)}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>{t("ikev2_auth_label")}</Label>
-                    <Select value={ikeAuth} onValueChange={(v) => setIkeAuth(v as IkeV2AuthMethod)}>
-                      <SelectTrigger data-testid="ikev2-auth">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {IKEV2_AUTH_METHODS.map((m) => (
-                          <SelectItem key={m.value} value={m.value}>
-                            {m.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <p className="text-xs text-muted-foreground sm:col-span-2">{t("ikev2_hint")}</p>
-                </div>
-              )}
+              <ActiveFields
+                draft={drafts[activeForm.id] ?? activeForm.initial}
+                patch={(change) => patchDraft(activeForm.id, change)}
+              />
 
               <Button
                 data-testid="addvpn-submit"
                 disabled={busy}
-                onClick={() => void (kind === "ikev2" ? addIkeV2() : addCustom())}
+                onClick={() => void submitForm(activeForm)}
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
                 {t("btn_add")}
