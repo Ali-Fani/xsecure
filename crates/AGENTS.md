@@ -1,14 +1,14 @@
 # Rust Workspace Guide (`crates/`)
 
-Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All files here are `GPL-2.0-or-later` (`edition = "2024"`, `rust-version = "1.85"`). Keep `Cargo.lock` untouched and pass `--locked`.
+Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. Files here are `GPL-2.0-or-later` (`xsecure-ipc` and `xsecure-client`: `MIT OR GPL-2.0-or-later`) (`edition = "2024"`, `rust-version = "1.85"`). Keep `Cargo.lock` untouched and pass `--locked`.
 
 ## Crate & Module Map
 
 ### `crates/xsecure-core` (pure model, zero OS calls)
 - `src/lib.rs`: Public re-exports.
 - `src/profile.rs`: `Profile`, `Protocol` (`Vless`, `Vmess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `Hysteria`, `Tuic`, `WireGuard`, `Ssh`, `AnyTls`, `ShadowTls`, `Naive`, `Socks`, `Http`, `XhttpVless`, `Tor`, `Psiphon`, `AmneziaWg`, `OpenConnect`, `OpenVpn`, `IkeV2`), `Security`, `Transport` (`Tcp`, `Ws`, `Grpc`, `Http2`, `HttpUpgrade`, `Quic`), `mux: bool`.
-- `src/protocols/`: one driver per `Protocol` variant (link parse/export, edit checks, facts, sing-box outbound, upstream hosts). `Profile`, `links` and `singbox` dispatch through it; add a protocol here.
-- `src/protocol.rs`: Maps `Protocol` -> `SidecarKind` / `EngineKind` / `ProtocolKind` (`SingBox` / `Sidecar` / `KernelTunnel`).
+- `src/protocols/`: one `Driver` per `Protocol` variant (link parse/export, edit checks, facts, sing-box outbound, upstream hosts, chain entry/exit). `Profile`, `links` and `singbox` dispatch through it. To add one, follow `.claude/skills/add-provider`. `expected.json` records pre-port behaviour; never rewrite it.
+- `src/protocol.rs`: The `SidecarKind` / `EngineKind` / `ProtocolKind` (`SingBox` / `Sidecar` / `KernelTunnel`) enums. Which one a profile uses is in its driver's facts.
 - `src/links/{mod,vmess,wireguard,tor,amnezia,export}.rs`: Share-link parsers (`parse_link`, `parse_many`), WG/AWG `.conf` parser (`parse_wireguard_conf`), canonical exporter (`to_link`).
 - `src/sidecar/{mod,xray,tor,psiphon,awg}.rs`: Pure sidecar config builders (`SidecarFiles`).
 - `src/split_tunnel.rs`: `SplitMode` (`Off`, `Include`, `Exclude`), `SplitTunnel`, `AppMatch`, `DomainMatch`, `RouteMatch`, `match_host`.
@@ -31,7 +31,7 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 - `src/subscriptions.rs`: WinHTTP fetcher with named-proxy support (`FetchOptions.proxy`) + pre-connect bounded DNS SSRF guard (`verify_resolved_host`).
 - `src/supervisor.rs`: `Target` (`Single(Box<Profile>)` | `Group(Vec<Profile>)`), `StartOptions`, cancellation (`AtomicBool`), `open_verified_exe` (`FILE_SHARE_READ` anti-TOCTOU handle lock), suspended spawn + kill-on-close Job Object, IPv4-only TUN retry, clash API client, restart backoff watcher. Keep `Supervisor::start` intact for existing tests.
 - `src/ipc_server.rs`: Named-pipe accept loop + dispatcher.
-- `tests/`: `ipc_e2e.rs`, `killswitch.rs`, `store.rs`, `subscriptions.rs`, `supervisor_e2e.rs`, `tun_e2e.rs`.
+- `tests/`: `ipc_e2e.rs`, `killswitch.rs`, `store.rs`, `subscriptions.rs`, `supervisor_e2e.rs`, `tun_e2e.rs`, `phase1_e2e.rs`, `state_upgrade.rs`.
 
 ### `crates/xsecure-ipquality` (server IP quality scoring; not yet wired into the service or IPC)
 - `src/{types,profiles,scorer,cache,evaluator}.rs`: serde report types, four presets, pure scoring, TTL caches, `Evaluator`.
@@ -41,6 +41,9 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 - Used by the service: `xsecure-service/src/quality.rs` runs checks in the background (`quality.start` / `quality.status` / `quality.cancel`) through temporary authenticated loopback inbounds from `build_probe_config`, or through a temporary Xray sidecar for Xray profiles; datasets live in `<state>/ipdb`.
 - Opt-in re-export: `xsecure-core` feature `ip-quality`. Live check: `tests/live.rs` (ignored by default).
 - Wiring caveat: probes follow the engine's routing rules, so the service must give them an inbound that always uses the server under test.
+
+### `crates/xsecure-client`
+- `src/{lib,transport,trust}.rs`: pipe client and server identity check, used by the UI, CLI and native host.
 
 ### `crates/xsecure-native-host`
 - `src/lib.rs`, `src/main.rs`: Chrome/Edge/Firefox native-messaging host bridging stdio (4-byte LE framing, 64 KiB inbound / 1 MiB outbound caps) to `\\.\pipe\xsecure` via `PeekNamedPipe` with strict caller origin + method allowlist and `connections.list` / event scrubbing.

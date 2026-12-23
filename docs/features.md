@@ -25,7 +25,9 @@ Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.m
 | Windows RAS (built in) | Kernel tunnel | **v1** | IKEv2 |
 | Windscribe split-tunnel driver (signed, unmodified) | Driver for kind C | **v1** | App include and exclude for OpenVPN and IKEv2 |
 | Mullvad split-tunnel driver ≥ 1.3 (signed, unmodified) | Driver for kind C | **v1** | Fallback: app exclude only |
-| DNS tunnels (DNSTT and similar) | SOCKS sidecar | Later | |
+| DNS tunnels (DNSTT and similar) | SOCKS sidecar | Planned | |
+
+Planned providers, none available yet: Cloudflare WARP, VPN Gate, Aether, DNSTT ([ADR 0012](adr/0012-provider-layer.md)).
 
 ## Protocols
 
@@ -79,7 +81,8 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | Kill switch (WFP filters in the service, blocking everything except the active tunnel adapter, the engine binaries and excluded apps, while connected or connecting) | v1 |
 | Boot-time firewall (block until connected) | v1.x |
 | Auto-connect at boot / on untrusted Wi-Fi | v1 / Later |
-| Chained proxies (A → B) | Later |
+| Two-hop chaining (one entry server for manual connections, Auto and URL test), sing-box and Xray servers | v1 |
+| Chaining with IKEv2, Tor, Psiphon or AmneziaWG; longer chains | Later |
 | TLS fragment / anti-censorship tweaks | v1.x, Xray `fragment`, for profiles that need it |
 
 ## Split tunneling (headline feature, [ADR 0005](adr/0005-split-tunneling-model.md))
@@ -110,7 +113,7 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | FakeIP mode | v1.x |
 | DNS resolver scanner | Later |
 
-## App and UX (WinUI 3)
+## App and UX (desktop)
 
 | Feature | Scope |
 |---|---|

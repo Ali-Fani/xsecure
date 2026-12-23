@@ -18,6 +18,7 @@ Without the environment variables below, tests that need an engine or the servic
 | `XSECURE_SINGBOX` | Path to `sing-box.exe` (`engines\bin\sing-box.exe`). Enables the generated-config checks in `xsecure-core/tests/singbox.rs`. |
 | `XSECURE_E2E=1` | Enables the end-to-end tests that start the service or engines: `ipc_e2e`, `supervisor_e2e`, `tun_e2e`, `killswitch`. |
 | `XSECURE_ENGINE_DIR` | Engine directory the e2e tests start from. |
+| `UPDATE_GOLDEN=1` | Rewrites `xsecure-core/tests/golden/`. Only for an intended behaviour change; read the diff. |
 | `XSECURE_NET=1` | Enables live-network subscription tests (`xsecure-service/tests/subscriptions.rs`). |
 | `XSECURE_LOG=debug` | Service log level (not a test switch). See [known-issues.md](known-issues.md). |
 
@@ -55,6 +56,10 @@ $env:UPDATE_SCHEMA="1"; cargo test -p xsecure-ipc --locked; Remove-Item Env:UPDA
 ## Other components
 
 ```powershell
+# Desktop app
+cargo test --manifest-path ui\desktop\src-tauri\Cargo.toml --locked
+cd ui\desktop; npm run typecheck; npm test; npm run build; cd ..\..
+
 # WinUI app
 dotnet build ui\windows\Xsecure.App\Xsecure.App.csproj -c Debug
 dotnet build ui\windows\Xsecure.App\Xsecure.App.csproj -p:Platform=x64 -c Release

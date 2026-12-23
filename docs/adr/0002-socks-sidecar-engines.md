@@ -7,6 +7,8 @@
 
 The OpenConnect sidecar (`openconnect --script-tun` + tunsocks) was removed: `--script-tun` does not work on Windows. sing-box now speaks OpenConnect itself.
 
+Engines are now described by the `SidecarEngine` trait in `crates/xsecure-service/src/engines/` ([ADR 0012](0012-provider-layer.md)), which replaces the trait sketched below.
+
 ## Context
 
 Some protocols are only implemented by their own engine, but each of these engines can expose a **local SOCKS5 proxy**:

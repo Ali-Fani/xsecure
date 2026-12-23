@@ -24,9 +24,9 @@ One upstream packet that skips the entry is a leak of the user's address. If you
 
 | What | Where |
 |---|---|
-| Eligibility and reasons | `validate_chain_hop(profile, entry)` and `validate_chain(exit, entry)` in `crates/xsecure-core/src/singbox/mod.rs` |
-| UDP rules | `Facts::udp`, `udp_needs_udp_path` and `dial` (each driver in `crates/xsecure-core/src/protocols/`), `chain_supports_udp`, the `needs_udp` check |
-| sing-box native exit | `configure_chain_exit` (`detour`, resolver for endpoints, per-protocol quirks) |
+| Eligibility and reasons | `Facts::entry` / `Facts::exit` (`Hop`, with the refusal text) in each driver in `crates/xsecure-core/src/protocols/`; `validate_chain_hop` and `validate_chain` in `singbox/mod.rs` |
+| UDP rules | `Facts::udp`, `udp_needs_udp_path` and `dial` in the driver; `chain_supports_udp`, the `needs_udp` check |
+| sing-box native exit | `configure_chain_exit` (`detour`, resolver for endpoints); per-protocol quirks in `Driver::behind_entry` |
 | Selector/Auto/URL-test members | `group_member`, `build_group_members` |
 | Hosts that bypass the tunnel | `direct_hosts`, `Driver::upstream_hosts`: these must be the ENTRY's hosts |
 | Sidecar processes and entry bridge | `xray_members`, `add_entry_bridge`, `require_xray_entry` in `crates/xsecure-service/src/supervisor.rs` |
@@ -39,7 +39,7 @@ The UI holds **no** eligibility rules: it shows whatever `chain.get` returns. A 
 ## 3. Steps
 
 1. Write the failing test first: a row in the eligibility unit tests, and a loopback e2e in `crates/xsecure-service/tests/ipc_e2e.rs`.
-2. Remove the refusal in `validate_chain_hop`, only for the direction you are adding.
+2. Change the driver's `Hop::Disabled` to `Native` or `XrayBridge`, only for the direction you are adding.
 3. Exit, native: set `detour` in `configure_chain_exit`. Exit, sidecar: point its upstream proxy setting at the loopback entry bridge, with credentials.
 4. Entry, sidecar: start it even when it is not the selected server, expose its authenticated loopback SOCKS port, and `detour` to that.
 5. Make sure a failed entry fails the connection. Never fall back to connecting directly.
