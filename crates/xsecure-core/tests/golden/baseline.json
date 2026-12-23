@@ -10320,7 +10320,7 @@
   },
   "empty": {"errors":[],"profiles":[]},
   "mixed_garbage": {
-   "errors": ["unknown link scheme: \"nope\"","missing uuid","unknown link scheme: \"just words\""],
+   "errors": ["unknown link scheme","missing uuid","unknown link scheme"],
    "profiles": [
     {
      "name": "ok",

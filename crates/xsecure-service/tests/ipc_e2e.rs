@@ -1609,7 +1609,7 @@ impl AutoRig {
     }
 
     fn with_config(state: PathBuf, customize: impl FnOnce(Config) -> Config) -> Self {
-        let pipe = format!(r"\.\pipe\xsecure-test-{}", new_id());
+        let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
         let config = customize(Config::privileged(pipe.clone(), true, engine_dir()));
         let server = Server::new(Store::open(state.clone()).unwrap(), config).unwrap();
         let handle = server.handle();
@@ -2455,7 +2455,7 @@ impl xsecure_service::platform::killswitch::Firewall for FakeFirewall {
 
 fn firewall_rig() -> (AutoRig, std::sync::Arc<FakeFirewall>) {
     let fw = std::sync::Arc::new(FakeFirewall::default());
-    let mut rig = AutoRig::with_config(|c| c.with_probe_url(&http_204()).with_firewall(fw.clone()));
+    let mut rig = AutoRig::with_config(tmp("state"), |c| c.with_probe_url(&http_204()).with_firewall(fw.clone()));
     *fw.run.lock().unwrap() = rig.state.clone();
     let mut settings = rig.c.call("settings.get", json!({})).unwrap();
     settings["kill_switch"] = json!(true);

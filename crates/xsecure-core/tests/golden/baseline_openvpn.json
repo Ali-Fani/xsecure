@@ -59,24 +59,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://alice:synthetic-pw@ovpn-auth.example.test:1194#ovpn-auth",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1hdXRoIiwicG9ydCI6MTE5NCwicHJvdG9jb2wiOnsiT3BlblZwbiI6eyJvdnBuX2NvbmZpZyI6ImNsaWVudFxuZGV2IHR1blxucmVtb3RlIG92cG4tYXV0aC5leGFtcGxlLnRlc3QgMTE5NFxuYXV0aC11c2VyLXBhc3NcbjxjYT5cbi0tLS0tQkVHSU4gQ0VSVElGSUNBVEUtLS0tLVxuYzNsdWRHaGxkR2xqTFdOaFxuLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLVxuPC9jYT4iLCJwYXNzd29yZCI6InN5bnRoZXRpYy1wdyIsInByZWZlcl9kY28iOnRydWUsInByb3RvIjoidWRwIiwidXNlcm5hbWUiOiJhbGljZSJ9fSwic2VydmVyIjoib3Zwbi1hdXRoLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-auth",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-auth.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "password": "synthetic-pw",
-       "prefer_dco": true,
-       "proto": "udp",
-       "username": "alice"
-      }
-     },
-     "server": "ovpn-auth.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -89,22 +74,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-auth-missing.example.test:1194#ovpn-auth-missing",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1hdXRoLW1pc3NpbmciLCJwb3J0IjoxMTk0LCJwcm90b2NvbCI6eyJPcGVuVnBuIjp7Im92cG5fY29uZmlnIjoiY2xpZW50XG5kZXYgdHVuXG5yZW1vdGUgb3Zwbi1hdXRoLW1pc3NpbmcuZXhhbXBsZS50ZXN0IDExOTRcbmF1dGgtdXNlci1wYXNzXG48Y2E-XG4tLS0tLUJFR0lOIENFUlRJRklDQVRFLS0tLS1cbmMzbHVkR2hsZEdsakxXTmhcbi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS1cbjwvY2E-IiwicHJlZmVyX2RjbyI6dHJ1ZSwicHJvdG8iOiJ1ZHAifX0sInNlcnZlciI6Im92cG4tYXV0aC1taXNzaW5nLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-auth-missing",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-auth-missing.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-auth-missing.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -117,22 +89,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-disallowed.example.test:1194#ovpn-disallowed",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1kaXNhbGxvd2VkIiwicG9ydCI6MTE5NCwicHJvdG9jb2wiOnsiT3BlblZwbiI6eyJvdnBuX2NvbmZpZyI6ImNsaWVudFxuZGV2IHR1blxucmVtb3RlIG92cG4tZGlzYWxsb3dlZC5leGFtcGxlLnRlc3QgMTE5NFxudXAgL25vd2hlcmVcbjxjYT5cbi0tLS0tQkVHSU4gQ0VSVElGSUNBVEUtLS0tLVxuYzNsdWRHaGxkR2xqTFdOaFxuLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLVxuPC9jYT4iLCJwcmVmZXJfZGNvIjp0cnVlLCJwcm90byI6InVkcCJ9fSwic2VydmVyIjoib3Zwbi1kaXNhbGxvd2VkLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-disallowed",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-disallowed.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-disallowed.example.test"
-    }
-   },
+   "parse_link": {"error":"invalid openvpn config"},
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -194,22 +153,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://198.51.100.50:1194#ovpn-ip",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1pcCIsInBvcnQiOjExOTQsInByb3RvY29sIjp7Ik9wZW5WcG4iOnsib3Zwbl9jb25maWciOiJjbGllbnRcbmRldiB0dW5cbnJlbW90ZSAxOTguNTEuMTAwLjUwIDExOTRcbjxjYT5cbi0tLS0tQkVHSU4gQ0VSVElGSUNBVEUtLS0tLVxuYzNsdWRHaGxkR2xqTFdOaFxuLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLVxuPC9jYT4iLCJwcmVmZXJfZGNvIjp0cnVlLCJwcm90byI6InVkcCJ9fSwic2VydmVyIjoiMTk4LjUxLjEwMC41MCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-ip",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote 198.51.100.50 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "198.51.100.50"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -276,22 +222,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-mixed-remotes.example.test:1194#ovpn-mixed-remotes",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1taXhlZC1yZW1vdGVzIiwicG9ydCI6MTE5NCwicHJvdG9jb2wiOnsiT3BlblZwbiI6eyJvdnBuX2NvbmZpZyI6ImNsaWVudFxuZGV2IHR1blxucmVtb3RlIG92cG4tbWl4ZWQtcmVtb3Rlcy5leGFtcGxlLnRlc3QgMTE5NFxucmVtb3RlIDE5OC41MS4xMDAuNTEgNDQzIHRjcFxucmVtb3RlIGJhY2t1cC5leGFtcGxlLnRlc3QgMTE5NSB1ZHBcbjxjYT5cbi0tLS0tQkVHSU4gQ0VSVElGSUNBVEUtLS0tLVxuYzNsdWRHaGxkR2xqTFdOaFxuLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLVxuPC9jYT4iLCJwcmVmZXJfZGNvIjp0cnVlLCJwcm90byI6InVkcCJ9fSwic2VydmVyIjoib3Zwbi1taXhlZC1yZW1vdGVzLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-mixed-remotes",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-mixed-remotes.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-mixed-remotes.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -317,22 +250,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-no-ca.example.test:1194#ovpn-no-ca",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1uby1jYSIsInBvcnQiOjExOTQsInByb3RvY29sIjp7Ik9wZW5WcG4iOnsib3Zwbl9jb25maWciOiJjbGllbnRcbmRldiB0dW5cbnJlbW90ZSBvdnBuLW5vLWNhLmV4YW1wbGUudGVzdCAxMTk0IiwicHJlZmVyX2RjbyI6dHJ1ZSwicHJvdG8iOiJ1ZHAifX0sInNlcnZlciI6Im92cG4tbm8tY2EuZXhhbXBsZS50ZXN0In0",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-no-ca",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-no-ca.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-no-ca.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -395,22 +315,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-no-remote-line.example.test:1194#ovpn-no-remote-line",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1uby1yZW1vdGUtbGluZSIsInBvcnQiOjExOTQsInByb3RvY29sIjp7Ik9wZW5WcG4iOnsib3Zwbl9jb25maWciOiJjbGllbnRcbmRldiB0dW5cbjxjYT5cbi0tLS0tQkVHSU4gQ0VSVElGSUNBVEUtLS0tLVxuYzNsdWRHaGxkR2xqTFdOaFxuLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLVxuPC9jYT4iLCJwcmVmZXJfZGNvIjp0cnVlLCJwcm90byI6InVkcCJ9fSwic2VydmVyIjoib3Zwbi1uby1yZW1vdGUtbGluZS5leGFtcGxlLnRlc3QifQ",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-no-remote-line",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-no-remote-line.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-no-remote-line.example.test"
-    }
-   },
+   "parse_link": {"error":"invalid openvpn config"},
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -487,22 +394,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-options.example.test:1194?dco=0#ovpn-options",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1vcHRpb25zIiwicG9ydCI6MTE5NCwicHJvdG9jb2wiOnsiT3BlblZwbiI6eyJvdnBuX2NvbmZpZyI6ImNsaWVudFxuZGV2IHR1blxucmVtb3RlIG92cG4tb3B0aW9ucy5leGFtcGxlLnRlc3QgMTE5NFxuY2lwaGVyIEFFUy0yNTYtQ0JDXG5kYXRhLWNpcGhlcnMgYWVzLTI1Ni1nY206YWVzLTEyOC1nY21cbmF1dGggU0hBMjU2XG50dW4tbXR1IDE0MDBcbm1zc2ZpeCAxMzYwXG5mcmFnbWVudCAxMzAwXG5jb21wcmVzcyBsejRcbmNvbXAtbHpvXG5rZWVwYWxpdmUgMTAgNjBcbnJlbmVnLXNlYyAzNjAwXG50bHMtdmVyc2lvbi1taW4gMS4yXG52ZXJpZnkteDUwOS1uYW1lIFwiQz1DQSwgTz1TeW50aGV0aWNcIiBzdWJqZWN0XG5ibG9jay1vdXRzaWRlLWRuc1xudmVyYiAzXG48Y2E-XG4tLS0tLUJFR0lOIENFUlRJRklDQVRFLS0tLS1cbmMzbHVkR2hsZEdsakxXTmhcbi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS1cbjwvY2E-IiwicHJlZmVyX2RjbyI6ZmFsc2UsInByb3RvIjoidWRwIn19LCJzZXJ2ZXIiOiJvdnBuLW9wdGlvbnMuZXhhbXBsZS50ZXN0In0",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-options",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-options.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": false,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-options.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -538,6 +432,7 @@
      "endpoints": [
       {
        "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "route_no_pull": true,
        "servers": [{"network":"udp","server":"ovpn-route-nopull.example.test","server_port":1194}],
        "tag": "proxy",
        "tls": {
@@ -578,22 +473,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-route-nopull.example.test:1194#ovpn-route-nopull",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi1yb3V0ZS1ub3B1bGwiLCJwb3J0IjoxMTk0LCJwcm90b2NvbCI6eyJPcGVuVnBuIjp7Im92cG5fY29uZmlnIjoiY2xpZW50XG5kZXYgdHVuXG5yZW1vdGUgb3Zwbi1yb3V0ZS1ub3B1bGwuZXhhbXBsZS50ZXN0IDExOTRcbnJvdXRlLW5vcHVsbFxucmVkaXJlY3QtZ2F0ZXdheSBkZWYxXG48Y2E-XG4tLS0tLUJFR0lOIENFUlRJRklDQVRFLS0tLS1cbmMzbHVkR2hsZEdsakxXTmhcbi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS1cbjwvY2E-IiwicHJlZmVyX2RjbyI6dHJ1ZSwicHJvdG8iOiJ1ZHAifX0sInNlcnZlciI6Im92cG4tcm91dGUtbm9wdWxsLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-route-nopull",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-route-nopull.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-route-nopull.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -656,22 +538,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-tcp.example.test:443?proto=tcp#ovpn-tcp",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi10Y3AiLCJwb3J0Ijo0NDMsInByb3RvY29sIjp7Ik9wZW5WcG4iOnsib3Zwbl9jb25maWciOiJjbGllbnRcbmRldiB0dW5cbnByb3RvIHRjcFxucmVtb3RlIG92cG4tdGNwLmV4YW1wbGUudGVzdCA0NDNcbjxjYT5cbi0tLS0tQkVHSU4gQ0VSVElGSUNBVEUtLS0tLVxuYzNsdWRHaGxkR2xqTFdOaFxuLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLVxuPC9jYT4iLCJwcmVmZXJfZGNvIjp0cnVlLCJwcm90byI6InRjcCJ9fSwic2VydmVyIjoib3Zwbi10Y3AuZXhhbXBsZS50ZXN0In0",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-tcp",
-     "port": 443,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto tcp\nremote ovpn-tcp.example.test 443\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "tcp"
-      }
-     },
-     "server": "ovpn-tcp.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -737,22 +606,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-tls-auth.example.test:1194#ovpn-tls-auth",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi10bHMtYXV0aCIsInBvcnQiOjExOTQsInByb3RvY29sIjp7Ik9wZW5WcG4iOnsib3Zwbl9jb25maWciOiJjbGllbnRcbmRldiB0dW5cbnJlbW90ZSBvdnBuLXRscy1hdXRoLmV4YW1wbGUudGVzdCAxMTk0XG5rZXktZGlyZWN0aW9uIDFcbjx0bHMtYXV0aD5cbnN5bnRoZXRpYy1zdGF0aWMta2V5XG48L3Rscy1hdXRoPlxuPGNlcnQ-XG5zeW50aGV0aWMtY2VydFxuPC9jZXJ0PlxuPGtleT5cbnN5bnRoZXRpYy1rZXlcbjwva2V5PlxuPGNhPlxuLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tXG5jM2x1ZEdobGRHbGpMV05oXG4tLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tXG48L2NhPiIsInByZWZlcl9kY28iOnRydWUsInByb3RvIjoidWRwIn19LCJzZXJ2ZXIiOiJvdnBuLXRscy1hdXRoLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-tls-auth",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-tls-auth.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-tls-auth.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -816,22 +672,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-tls-crypt.example.test:1194#ovpn-tls-crypt",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi10bHMtY3J5cHQiLCJwb3J0IjoxMTk0LCJwcm90b2NvbCI6eyJPcGVuVnBuIjp7Im92cG5fY29uZmlnIjoiY2xpZW50XG5kZXYgdHVuXG5yZW1vdGUgb3Zwbi10bHMtY3J5cHQuZXhhbXBsZS50ZXN0IDExOTRcbjx0bHMtY3J5cHQ-XG5zeW50aGV0aWMtc3RhdGljLWtleVxuPC90bHMtY3J5cHQ-XG48Y2E-XG4tLS0tLUJFR0lOIENFUlRJRklDQVRFLS0tLS1cbmMzbHVkR2hsZEdsakxXTmhcbi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS1cbjwvY2E-IiwicHJlZmVyX2RjbyI6dHJ1ZSwicHJvdG8iOiJ1ZHAifX0sInNlcnZlciI6Im92cG4tdGxzLWNyeXB0LmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-tls-crypt",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-tls-crypt.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-tls-crypt.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -895,22 +738,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-tls-crypt-v2.example.test:1194#ovpn-tls-crypt-v2",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi10bHMtY3J5cHQtdjIiLCJwb3J0IjoxMTk0LCJwcm90b2NvbCI6eyJPcGVuVnBuIjp7Im92cG5fY29uZmlnIjoiY2xpZW50XG5kZXYgdHVuXG5yZW1vdGUgb3Zwbi10bHMtY3J5cHQtdjIuZXhhbXBsZS50ZXN0IDExOTRcbjx0bHMtY3J5cHQtdjI-XG5zeW50aGV0aWMtc3RhdGljLWtleVxuPC90bHMtY3J5cHQtdjI-XG48Y2E-XG4tLS0tLUJFR0lOIENFUlRJRklDQVRFLS0tLS1cbmMzbHVkR2hsZEdsakxXTmhcbi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS1cbjwvY2E-IiwicHJlZmVyX2RjbyI6dHJ1ZSwicHJvdG8iOiJ1ZHAifX0sInNlcnZlciI6Im92cG4tdGxzLWNyeXB0LXYyLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-tls-crypt-v2",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-tls-crypt-v2.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-tls-crypt-v2.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -973,22 +803,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-udp.example.test:1194#ovpn-udp",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi11ZHAiLCJwb3J0IjoxMTk0LCJwcm90b2NvbCI6eyJPcGVuVnBuIjp7Im92cG5fY29uZmlnIjoiY2xpZW50XG5kZXYgdHVuXG5wcm90byB1ZHBcbnJlbW90ZSBvdnBuLXVkcC5leGFtcGxlLnRlc3QgMTE5NFxucmVtb3RlLWNlcnQtdGxzIHNlcnZlclxuPGNhPlxuLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tXG5jM2x1ZEdobGRHbGpMV05oXG4tLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tXG48L2NhPiIsInByZWZlcl9kY28iOnRydWUsInByb3RvIjoidWRwIn19LCJzZXJ2ZXIiOiJvdnBuLXVkcC5leGFtcGxlLnRlc3QifQ",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-udp",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-udp.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-udp.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
@@ -1058,22 +875,9 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "openvpn://ovpn-zero-options.example.test:1194#ovpn-zero-options",
+   "link": "openvpn:///eyJuYW1lIjoib3Zwbi16ZXJvLW9wdGlvbnMiLCJwb3J0IjoxMTk0LCJwcm90b2NvbCI6eyJPcGVuVnBuIjp7Im92cG5fY29uZmlnIjoiY2xpZW50XG5kZXYgdHVuXG5yZW1vdGUgb3Zwbi16ZXJvLW9wdGlvbnMuZXhhbXBsZS50ZXN0IDExOTRcbm1zc2ZpeCAwXG5yZW5lZy1zZWMgMFxucGluZyA1XG5waW5nLXJlc3RhcnQgMzBcbm5jcC1jaXBoZXJzIEFFUy0xMjgtR0NNXG5wb3J0IDEzMDBcbnJlbW90ZSBzZWNvbmQuZXhhbXBsZS50ZXN0XG48Y2E-XG4tLS0tLUJFR0lOIENFUlRJRklDQVRFLS0tLS1cbmMzbHVkR2hsZEdsakxXTmhcbi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS1cbjwvY2E-IiwicHJlZmVyX2RjbyI6dHJ1ZSwicHJvdG8iOiJ1ZHAifX0sInNlcnZlciI6Im92cG4temVyby1vcHRpb25zLmV4YW1wbGUudGVzdCJ9",
    "logs_in_on_start": true,
-   "parse_link": {
-    "changed": {
-     "name": "ovpn-zero-options",
-     "port": 1194,
-     "protocol": {
-      "OpenVpn": {
-       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-zero-options.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-       "prefer_dco": true,
-       "proto": "udp"
-      }
-     },
-     "server": "ovpn-zero-options.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "openvpn",
    "sidecar_files": null,
    "supports_udp": true,
