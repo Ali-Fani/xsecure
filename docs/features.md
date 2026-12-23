@@ -174,5 +174,5 @@ Talks to the service through a native-messaging host (`xsecure-native-host.exe`)
   - **M3:** AmneziaWG sidecar, OpenVPN and OpenConnect in sing-box, IKEv2 kernel tunnel, and the Windscribe/Mullvad driver backends (after the VM spike in ADR 0006)
   - **M4:** Packaging, custom themed installer & release workflow — `licenses/` + `NOTICE`, `scripts/package.ps1`, WiX v5 MSI (`xsecure-x64.msi`) wrapped in a custom themed setup bootstrapper (`xsecure-setup.exe`), portable zip, and tag-triggered `.github/workflows/release.yml` ([ADR 0010](adr/0010-installer-and-release-packaging.md))
 - Installer decided: **WiX v5 MSI + custom themed setup bootstrapper** ([ADR 0010](adr/0010-installer-and-release-packaging.md)), rather than MSIX, so `LocalSystem` service registration and M3 kernel drivers (`ovpn-dco-win` and split-tunnel drivers) install cleanly in one step.
-- `tunsocks` (`russdill/tunsocks`) license verified as BSD-3-Clause (modified BSD / lwIP license, [ADR 0008](adr/0008-license-gpl-2.md)); `psiphon-tunnel-core` is verified as `GPL-3.0-or-later` (`ConsoleClient/main.go`).
+- `psiphon-tunnel-core` is verified as `GPL-3.0-or-later` (`ConsoleClient/main.go`).
 - License decided: GPL-2.0, so Windscribe code can be ported ([ADR 0008](adr/0008-license-gpl-2.md)). ZedSecure is AGPL-3.0, which is incompatible with GPL-2.0, so **we do not copy ZedSecure code**.
