@@ -214,7 +214,7 @@ pub fn parse_openvpn_conf(text: &str, fallback_name: &str) -> Res<Profile> {
 }
 
 /// Read a portable OpenVPN profile, checking its config against the same allowlist as a file.
-pub(super) fn parse_exported_profile(payload: &str) -> Res<Profile> {
+pub(crate) fn parse_exported_profile(payload: &str) -> Res<Profile> {
     let profile: Profile =
         serde_json::from_str(&b64_decode(payload)?).map_err(|_| LinkError::BadValue("openvpn profile"))?;
     let Protocol::OpenVpn { ovpn_config, .. } = &profile.protocol else {

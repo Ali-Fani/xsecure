@@ -18,7 +18,7 @@ fn field(v: &Value, k: &str) -> Option<String> {
     }
 }
 
-pub(super) fn parse(rest: &str) -> Res<Profile> {
+pub(crate) fn parse(rest: &str) -> Res<Profile> {
     let rest = rest.split_once('#').map_or(rest, |(a, _)| a);
     let json = b64_decode(rest)?;
     let v: Value = serde_json::from_str(&json).map_err(|e| LinkError::BadJson(e.to_string()))?;

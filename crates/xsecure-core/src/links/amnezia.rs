@@ -24,7 +24,7 @@ fn parse_q_u32(p: &Parts, key: &str, what: &'static str) -> Res<Option<u32>> {
 }
 
 /// Parse `awg://privkey@host:port?publickey=...&jc=...#name`.
-pub(super) fn parse_awg_link(s: &str) -> Res<Profile> {
+pub(crate) fn parse_awg_link(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let private_key = require(p.user.clone(), "private key")?;
     let key = |k: &str| p.q(k).map(|v| v.replace(' ', "+"));
@@ -91,7 +91,7 @@ fn extract_conf_text(raw: &str) -> Res<String> {
 }
 
 /// Parse AmneziaVPN `vpn://` URLs (uncompressed UTF-8 JSON with `containers` -> `last_config`).
-pub(super) fn parse_vpn_link(rest: &str) -> Res<Profile> {
+pub(crate) fn parse_vpn_link(rest: &str) -> Res<Profile> {
     let (payload, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
     let payload = payload.trim();
     if payload.is_empty() {
@@ -146,7 +146,7 @@ fn parse_openconnect_proto(raw: Option<&str>) -> Res<OpenConnectProto> {
 }
 
 /// Parse `openconnect://[user[:pass]@]host[:port][?protocol=...&authgroup=...&servercert=...]#name`.
-pub(super) fn parse_openconnect_link(s: &str) -> Res<Profile> {
+pub(crate) fn parse_openconnect_link(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, Some(443))?;
     validate_no_flag_field(&p.host, "openconnect server")?;
 

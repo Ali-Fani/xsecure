@@ -59,7 +59,7 @@ fn default_tor_name(transport: Option<&str>, has_bridges: bool) -> String {
     }
 }
 
-pub(super) fn parse_tor_url(s: &str) -> Res<Profile> {
+pub(crate) fn parse_tor_url(s: &str) -> Res<Profile> {
     let url = Url::parse(s).map_err(|e| LinkError::BadUrl(e.to_string()))?;
     let host = url.host_str().unwrap_or("");
     if !matches!(host, "" | "direct" | "bridges" | "tor.local") {

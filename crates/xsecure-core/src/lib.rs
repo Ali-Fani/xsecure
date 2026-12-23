@@ -9,7 +9,7 @@ pub mod carve;
 pub mod links;
 pub mod profile;
 pub mod protocol;
-#[allow(dead_code)] // Contract only until the protocol ports are wired.
+#[allow(dead_code)] // Parallel registry until the protocol ports are wired.
 mod protocols;
 pub mod sidecar;
 pub mod singbox;

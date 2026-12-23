@@ -15,11 +15,11 @@ use url::Url;
 
 use crate::profile::{IkeV2AuthMethod, OpenVpnProto, Profile, Protocol, Security, TlsFragment, Transport};
 
-mod amnezia;
-mod export;
-mod openvpn;
-mod tor;
-mod vmess;
+pub(crate) mod amnezia;
+pub(crate) mod export;
+pub(crate) mod openvpn;
+pub(crate) mod tor;
+pub(crate) mod vmess;
 mod wireguard;
 
 pub use export::to_link;
@@ -94,41 +94,41 @@ const URL_SAFE: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
-fn b64_decode(s: &str) -> Res<String> {
+pub(crate) fn b64_decode(s: &str) -> Res<String> {
     let s = s.trim();
     let bytes = STD.decode(s).or_else(|_| URL_SAFE.decode(s)).map_err(|_| LinkError::BadBase64)?;
     String::from_utf8(bytes).map_err(|_| LinkError::BadBase64)
 }
 
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
-fn non_empty(s: Option<String>) -> Option<String> {
+pub(crate) fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.is_empty())
 }
 
-fn truthy(v: Option<&str>) -> bool {
+pub(crate) fn truthy(v: Option<&str>) -> bool {
     matches!(v, Some("1" | "true"))
 }
 
-fn list(v: Option<&str>) -> Vec<String> {
+pub(crate) fn list(v: Option<&str>) -> Vec<String> {
     v.map(|v| v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect())
         .unwrap_or_default()
 }
 
-fn parse_port(s: &str) -> Res<u16> {
+pub(crate) fn parse_port(s: &str) -> Res<u16> {
     match s.parse::<u16>() {
         Ok(p) if p != 0 => Ok(p),
         _ => Err(LinkError::BadPort),
     }
 }
 
-fn default_name(host: &str, port: u16) -> String {
+pub(crate) fn default_name(host: &str, port: u16) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
-fn require(v: String, what: &'static str) -> Res<String> {
+pub(crate) fn require(v: String, what: &'static str) -> Res<String> {
     if v.is_empty() { Err(LinkError::Missing(what)) } else { Ok(v) }
 }
 
@@ -259,17 +259,17 @@ pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
 }
 
 /// Generic `scheme://[user[:pass]@]host[:port]?query#name` pieces.
-struct Parts {
-    user: String,
-    pass: Option<String>,
-    host: String,
-    port: u16,
+pub(crate) struct Parts {
+    pub(crate) user: String,
+    pub(crate) pass: Option<String>,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     q: HashMap<String, String>,
-    name: String,
+    pub(crate) name: String,
 }
 
 impl Parts {
-    fn parse(s: &str, default_port: Option<u16>) -> Res<Parts> {
+    pub(crate) fn parse(s: &str, default_port: Option<u16>) -> Res<Parts> {
         let url = Url::parse(s).map_err(|e| match e {
             url::ParseError::InvalidPort => LinkError::BadPort,
             e => LinkError::BadUrl(e.to_string()),
@@ -294,20 +294,20 @@ impl Parts {
         })
     }
 
-    fn q(&self, k: &str) -> Option<&str> {
+    pub(crate) fn q(&self, k: &str) -> Option<&str> {
         self.q.get(k).map(String::as_str).filter(|v| !v.is_empty())
     }
 
-    fn qs(&self, k: &str) -> Option<String> {
+    pub(crate) fn qs(&self, k: &str) -> Option<String> {
         self.q(k).map(String::from)
     }
 
-    fn profile(self, protocol: Protocol) -> Profile {
+    pub(crate) fn profile(self, protocol: Protocol) -> Profile {
         Profile { name: self.name, server: self.host, port: self.port, protocol }
     }
 }
 
-fn transport(
+pub(crate) fn transport(
     net: &str,
     path: Option<String>,
     host: Option<String>,
@@ -341,11 +341,11 @@ fn transport(
     })
 }
 
-fn query_transport(p: &Parts) -> Res<Transport> {
+pub(crate) fn query_transport(p: &Parts) -> Res<Transport> {
     transport(p.q("type").unwrap_or("tcp"), p.qs("path"), p.qs("host"), p.qs("serviceName"), p.qs("mode"), p.q("extra"))
 }
 
-fn query_security(p: &Parts, default: &str) -> Res<Security> {
+pub(crate) fn query_security(p: &Parts, default: &str) -> Res<Security> {
     match p.q("security").unwrap_or(default) {
         "none" => Ok(Security::None),
         "tls" => Ok(Security::Tls {
@@ -364,7 +364,7 @@ fn query_security(p: &Parts, default: &str) -> Res<Security> {
     }
 }
 
-pub(super) fn parse_fragment(raw: Option<&str>) -> Res<Option<TlsFragment>> {
+pub(crate) fn parse_fragment(raw: Option<&str>) -> Res<Option<TlsFragment>> {
     let Some(raw_untrimmed) = raw else {
         return Ok(None);
     };
@@ -386,7 +386,7 @@ pub(super) fn parse_fragment(raw: Option<&str>) -> Res<Option<TlsFragment>> {
     }))
 }
 
-fn vless(s: &str) -> Res<Profile> {
+pub(crate) fn vless(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let uuid = require(p.user.clone(), "uuid")?;
     let encryption = match p.qs("encryption") {
@@ -413,7 +413,7 @@ fn vless(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Vless { uuid, flow, encryption, security, transport, mux, fragment }))
 }
 
-fn trojan(s: &str) -> Res<Profile> {
+pub(crate) fn trojan(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let password = require(p.user.clone(), "password")?;
     let (security, transport, mux, fragment) = (
@@ -425,7 +425,7 @@ fn trojan(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Trojan { password, security, transport, mux, fragment }))
 }
 
-fn hysteria2(s: &str) -> Res<Profile> {
+pub(crate) fn hysteria2(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     // hy2://user:pass@ is also seen; the server expects "user:pass" as the password.
     let password = match &p.pass {
@@ -442,7 +442,7 @@ fn hysteria2(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Hysteria2 { password, sni, insecure, obfs_password }))
 }
 
-fn hysteria(s: &str) -> Res<Profile> {
+pub(crate) fn hysteria(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let parse_mbps = |k: &str, default: u32| -> Res<u32> {
         match p.q(k) {
@@ -464,7 +464,7 @@ fn hysteria(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Hysteria { auth, up_mbps, down_mbps, obfs, sni, alpn, insecure }))
 }
 
-fn tuic(s: &str) -> Res<Profile> {
+pub(crate) fn tuic(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let uuid = require(p.user.clone(), "uuid")?;
     let password = require(p.pass.clone().unwrap_or_default(), "password")?;
@@ -474,7 +474,7 @@ fn tuic(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Tuic { uuid, password, congestion_control, alpn, sni, insecure }))
 }
 
-fn wireguard_link(s: &str) -> Res<Profile> {
+pub(crate) fn wireguard_link(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let private_key = require(p.user.clone(), "private key")?;
     // '+' in base64 keys arrives as a space after query decoding.
@@ -496,21 +496,21 @@ fn wireguard_link(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::WireGuard { private_key, peer_public_key, pre_shared_key, local_addresses, mtu, reserved }))
 }
 
-fn ssh(s: &str) -> Res<Profile> {
+pub(crate) fn ssh(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, Some(22))?;
     let user = require(p.user.clone(), "user")?;
     let (password, private_key) = (non_empty(p.pass.clone()), p.qs("privateKey"));
     Ok(p.profile(Protocol::Ssh { user, password, private_key }))
 }
 
-fn anytls(s: &str) -> Res<Profile> {
+pub(crate) fn anytls(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let password = require(p.user.clone(), "password")?;
     let security = query_security(&p, "tls")?;
     Ok(p.profile(Protocol::AnyTls { password, security }))
 }
 
-fn shadowtls(s: &str) -> Res<Profile> {
+pub(crate) fn shadowtls(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let version = match p.q("version") {
         None => 3,
@@ -527,7 +527,7 @@ fn shadowtls(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::ShadowTls { version, password, security }))
 }
 
-fn naive(s: &str, quic: bool) -> Res<Profile> {
+pub(crate) fn naive(s: &str, quic: bool) -> Res<Profile> {
     let p = Parts::parse(s, Some(443))?;
     let username = non_empty(Some(p.user.clone()));
     let password = non_empty(p.pass.clone());
@@ -536,7 +536,7 @@ fn naive(s: &str, quic: bool) -> Res<Profile> {
     Ok(p.profile(Protocol::Naive { username, password, quic, sni, insecure }))
 }
 
-fn socks(s: &str) -> Res<Profile> {
+pub(crate) fn socks(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, None)?;
     let (username, password) = if p.pass.is_none() && !p.user.is_empty() {
         if let Ok(decoded) = b64_decode(&p.user)
@@ -552,7 +552,7 @@ fn socks(s: &str) -> Res<Profile> {
     Ok(p.profile(Protocol::Socks { username, password }))
 }
 
-fn http_proxy(s: &str, https: bool) -> Res<Profile> {
+pub(crate) fn http_proxy(s: &str, https: bool) -> Res<Profile> {
     let p = Parts::parse(s, Some(if https { 443 } else { 80 }))?;
     let username = non_empty(Some(p.user.clone()));
     let password = non_empty(p.pass.clone());
@@ -560,7 +560,7 @@ fn http_proxy(s: &str, https: bool) -> Res<Profile> {
     Ok(p.profile(Protocol::Http { username, password, tls }))
 }
 
-fn openvpn_link(s: &str) -> Res<Profile> {
+pub(crate) fn openvpn_link(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, Some(1194))?;
     let username = non_empty(Some(p.user.clone()));
     let password = non_empty(p.pass.clone());
@@ -584,7 +584,7 @@ fn openvpn_link(s: &str) -> Res<Profile> {
     }))
 }
 
-fn ikev2_link(s: &str) -> Res<Profile> {
+pub(crate) fn ikev2_link(s: &str) -> Res<Profile> {
     let p = Parts::parse(s, Some(500))?;
     let username = non_empty(Some(p.user.clone()));
     let password = non_empty(p.pass.clone());
@@ -624,7 +624,7 @@ fn parse_psiphon_region(raw: &str) -> Res<Option<String>> {
     }
 }
 
-fn psiphon(s: &str) -> Res<Profile> {
+pub(crate) fn psiphon(s: &str) -> Res<Profile> {
     let url = Url::parse(s).map_err(|e| LinkError::BadUrl(e.to_string()))?;
     let q: HashMap<String, String> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
 
@@ -665,7 +665,7 @@ fn psiphon(s: &str) -> Res<Profile> {
 }
 
 /// `[v6]:port` or `host:port`.
-fn host_port(hp: &str) -> Res<(String, u16)> {
+pub(crate) fn host_port(hp: &str) -> Res<(String, u16)> {
     let (host, port) = if let Some(r) = hp.strip_prefix('[') {
         let (h, rest) = r.split_once(']').ok_or(LinkError::BadValue("host"))?;
         (h, rest.strip_prefix(':').ok_or(LinkError::Missing("port"))?)
@@ -677,7 +677,7 @@ fn host_port(hp: &str) -> Res<(String, u16)> {
 
 /// SIP002 (`base64(method:pass)@host:port` or plain userinfo) and the legacy
 /// `base64(method:pass@host:port)` form. `rest` is everything after `ss://`.
-fn shadowsocks(rest: &str) -> Res<Profile> {
+pub(crate) fn shadowsocks(rest: &str) -> Res<Profile> {
     let (rest, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
     let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
     let main = main.trim_end_matches('/');

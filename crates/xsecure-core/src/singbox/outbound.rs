@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::BuildError;
 use crate::profile::{OpenConnectProto, Profile, Protocol, Security, Transport};
 
-pub(super) enum Proxy {
+pub(crate) enum Proxy {
     Outbound(Value),
     /// WireGuard is an endpoint, not an outbound, since sing-box 1.12.
     Endpoint(Value),
@@ -27,17 +27,17 @@ impl Proxy {
     }
 }
 
-fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
+pub(crate) fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
     if let Some(v) = v {
         m.insert(k.into(), v);
     }
 }
 
-fn some_str(s: &Option<String>) -> Option<Value> {
+pub(crate) fn some_str(s: &Option<String>) -> Option<Value> {
     s.as_ref().filter(|s| !s.is_empty()).map(|s| json!(s))
 }
 
-fn tls(sec: &Security) -> Option<Value> {
+pub(crate) fn tls(sec: &Security) -> Option<Value> {
     match sec {
         Security::None => None,
         Security::Tls { sni, alpn, fingerprint, insecure } => {
@@ -70,7 +70,7 @@ fn tls(sec: &Security) -> Option<Value> {
     }
 }
 
-fn transport(t: &Transport, security: &Security) -> Result<Option<Value>, BuildError> {
+pub(crate) fn transport(t: &Transport, security: &Security) -> Result<Option<Value>, BuildError> {
     let host = |h: &Option<String>| h.as_ref().filter(|h| !h.is_empty()).cloned();
     Ok(match t {
         Transport::Tcp => None,
@@ -106,7 +106,7 @@ fn transport(t: &Transport, security: &Security) -> Result<Option<Value>, BuildE
     })
 }
 
-fn put_mux(o: &mut Map<String, Value>, mux: bool) {
+pub(crate) fn put_mux(o: &mut Map<String, Value>, mux: bool) {
     if mux {
         o.insert("multiplex".into(), json!({"enabled": true, "protocol": "h2mux"}));
     }
@@ -116,7 +116,7 @@ pub(super) fn build(p: &Profile) -> Result<Proxy, BuildError> {
     build_tagged(p, "proxy")
 }
 
-pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> {
+pub(crate) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> {
     if p.server.is_empty() {
         return Err(BuildError::Empty("profile server"));
     }

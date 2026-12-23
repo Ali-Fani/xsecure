@@ -2,8 +2,27 @@
 
 //! Pure protocol contracts. The registry stays private until the parallel ports agree.
 
-use crate::{BuildError, EngineKind, LinkError, Profile, Protocol};
-use serde_json::Value;
+use crate::links::validate_edit;
+use crate::singbox::{outbound, sidecar_direct_hosts, xray_transport_needs_udp};
+use crate::{
+    BuildError, EngineKind, LinkError, Profile, Protocol, SidecarKind, parse_link, to_link,
+};
+use serde_json::{Value, json};
+
+mod ikev2;
+mod openconnect;
+mod openvpn;
+mod psiphon;
+mod quic;
+mod shadowsocks;
+mod simple;
+mod tls_proxies;
+mod tor;
+mod v2ray;
+mod wireguard;
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) struct LinkInput<'a> {
     pub scheme: &'a str,
@@ -66,7 +85,6 @@ pub(crate) enum Reserved {
     Dnstt,
 }
 
-// Inject the table so this contract compiles without dummy drivers.
 pub(crate) struct Registry {
     pub vless: &'static dyn Driver,
     pub vmess: &'static dyn Driver,
@@ -113,6 +131,183 @@ impl Registry {
             Protocol::OpenConnect { .. } => self.openconnect,
             Protocol::OpenVpn { .. } => self.openvpn,
             Protocol::IkeV2 { .. } => self.ikev2,
+        }
+    }
+}
+
+static REGISTRY: Registry = Registry {
+    vless: &v2ray::VLESS,
+    vmess: &v2ray::VMESS,
+    trojan: &v2ray::TROJAN,
+    shadowsocks: &shadowsocks::SHADOWSOCKS,
+    anytls: &tls_proxies::ANYTLS,
+    shadowtls: &tls_proxies::SHADOWTLS,
+    wireguard: &wireguard::WIREGUARD,
+    amneziawg: &wireguard::AMNEZIAWG,
+    openvpn: &openvpn::OPENVPN,
+    openconnect: &openconnect::OPENCONNECT,
+    ikev2: &ikev2::IKEV2,
+    hysteria2: &quic::HYSTERIA2,
+    hysteria: &quic::HYSTERIA,
+    tuic: &quic::TUIC,
+    ssh: &simple::SSH,
+    naive: &simple::NAIVE,
+    socks: &simple::SOCKS,
+    http: &simple::HTTP,
+    tor: &tor::TOR,
+    psiphon: &psiphon::PSIPHON,
+};
+
+static ALL: &[&dyn Driver] = &[
+    &v2ray::VLESS,
+    &v2ray::VMESS,
+    &v2ray::TROJAN,
+    &shadowsocks::SHADOWSOCKS,
+    &tls_proxies::ANYTLS,
+    &tls_proxies::SHADOWTLS,
+    &wireguard::WIREGUARD,
+    &wireguard::AMNEZIAWG,
+    &openvpn::OPENVPN,
+    &openconnect::OPENCONNECT,
+    &ikev2::IKEV2,
+    &quic::HYSTERIA2,
+    &quic::HYSTERIA,
+    &quic::TUIC,
+    &simple::SSH,
+    &simple::NAIVE,
+    &simple::SOCKS,
+    &simple::HTTP,
+    &tor::TOR,
+    &psiphon::PSIPHON,
+];
+
+pub(crate) fn driver(protocol: &Protocol) -> &'static dyn Driver {
+    REGISTRY.driver(protocol)
+}
+
+pub(crate) fn by_scheme(lower: &str) -> Option<&'static dyn Driver> {
+    ALL.iter()
+        .copied()
+        .find(|driver| driver.schemes().contains(&lower))
+}
+
+struct Legacy {
+    name: &'static str,
+    schemes: &'static [&'static str],
+}
+
+impl Driver for Legacy {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn schemes(&self) -> &'static [&'static str] {
+        self.schemes
+    }
+
+    fn parse(&self, input: LinkInput<'_>) -> Result<Profile, LinkError> {
+        parse_link(input.full)
+    }
+
+    fn export(&self, profile: &Profile) -> String {
+        to_link(profile)
+    }
+
+    fn check_edit(&self, profile: &Profile) -> Result<Profile, LinkError> {
+        validate_edit(profile)
+    }
+
+    fn facts(&self, profile: &Profile) -> Facts {
+        let engine = profile.engine();
+        let entry = match engine {
+            EngineKind::KernelTunnel => {
+                Hop::Disabled("Chaining through a Windows IKEv2 connection is unavailable")
+            }
+            EngineKind::Sidecar(SidecarKind::Tor) => {
+                Hop::Disabled("Tor cannot be used in a two-hop connection")
+            }
+            EngineKind::Sidecar(SidecarKind::Psiphon) => {
+                Hop::Disabled("Psiphon cannot be used in a two-hop connection")
+            }
+            EngineKind::Sidecar(SidecarKind::AmneziaWg) => {
+                Hop::Disabled("AmneziaWG cannot be used in a two-hop connection")
+            }
+            EngineKind::Sidecar(SidecarKind::Xray) => Hop::XrayBridge,
+            EngineKind::SingBox if matches!(profile.protocol, Protocol::ShadowTls { .. }) => {
+                Hop::Disabled("ShadowTLS cannot be used in a two-hop connection")
+            }
+            EngineKind::SingBox => Hop::Native,
+        };
+        let exit = if engine == EngineKind::KernelTunnel {
+            Hop::Disabled("Windows dials IKEv2 itself; it cannot be a chained exit")
+        } else {
+            entry
+        };
+        let dial = match exit {
+            Hop::Disabled(_) => Dial::Stream,
+            Hop::XrayBridge if xray_transport_needs_udp(profile) => Dial::NeedsUdp,
+            Hop::XrayBridge => Dial::Stream,
+            Hop::Native
+                if matches!(
+                    profile.protocol,
+                    Protocol::Hysteria { .. }
+                        | Protocol::Hysteria2 { .. }
+                        | Protocol::Tuic { .. }
+                        | Protocol::WireGuard { .. }
+                ) =>
+            {
+                Dial::NeedsUdp
+            }
+            Hop::Native => Dial::InspectNative,
+        };
+        Facts {
+            engine,
+            udp: profile.supports_udp(),
+            udp_needs_udp_path: matches!(
+                profile.protocol,
+                Protocol::Socks { .. } | Protocol::Shadowsocks { mux: false, .. }
+            ),
+            dial,
+            ip_tunnel: matches!(
+                profile.protocol,
+                Protocol::WireGuard { .. }
+                    | Protocol::OpenVpn { .. }
+                    | Protocol::OpenConnect { .. }
+            ),
+            logs_in_on_start: profile.logs_in_on_start(),
+            entry,
+            exit,
+        }
+    }
+
+    fn native(&self, profile: &Profile, tag: &str) -> Result<Native, BuildError> {
+        Ok(match outbound::build_tagged(profile, tag)? {
+            outbound::Proxy::Outbound(value) => Native::Outbound(value),
+            outbound::Proxy::Endpoint(value) => Native::Endpoint(value),
+        })
+    }
+
+    fn upstream_hosts<'a>(&self, profile: &'a Profile, native: Option<&'a Native>) -> Vec<&'a str> {
+        let value = match native {
+            Some(Native::Outbound(value) | Native::Endpoint(value)) => value,
+            None => return sidecar_direct_hosts(profile),
+        };
+        if !matches!(profile.protocol, Protocol::OpenVpn { .. }) {
+            return vec![profile.server.as_str()];
+        }
+        value["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|remote| remote["server"].as_str())
+            .collect()
+    }
+
+    fn behind_entry(&self, config: &mut Value, context: ExitContext) {
+        match self.name {
+            "openconnect" => config["no_udp"] = json!(true),
+            "socks" | "shadowsocks" if !context.effective_udp => config["network"] = json!("tcp"),
+            _ => {}
         }
     }
 }

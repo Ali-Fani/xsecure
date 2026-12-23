@@ -17,7 +17,7 @@ use crate::profile::{Profile, Protocol, Transport};
 use crate::protocol::{EngineKind, ProtocolKind, SidecarKind};
 use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, RuleGroup, SplitMode, SplitTunnel, active_groups};
 
-mod outbound;
+pub(crate) mod outbound;
 use outbound::Proxy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -901,7 +901,7 @@ pub fn validate_chain(exit: &Profile, first: &Profile) -> Result<(), BuildError>
     Ok(())
 }
 
-fn xray_transport_needs_udp(profile: &Profile) -> bool {
+pub(crate) fn xray_transport_needs_udp(profile: &Profile) -> bool {
     let (transport, security) = match &profile.protocol {
         Protocol::Vless { transport, security, .. }
         | Protocol::Vmess { transport, security, .. }
@@ -1035,7 +1035,7 @@ fn build_group_members(
 }
 
 /// Direct hosts that a sidecar connects to upstream (keeps Windows DNS Client lookups & sockets loop-free).
-fn sidecar_direct_hosts(profile: &Profile) -> Vec<&str> {
+pub(crate) fn sidecar_direct_hosts(profile: &Profile) -> Vec<&str> {
     if matches!(&profile.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. }) {
         return Vec::new();
     }
