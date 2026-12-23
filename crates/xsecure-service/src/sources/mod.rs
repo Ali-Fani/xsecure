@@ -94,6 +94,11 @@ pub(crate) trait SourceHost {
     fn put_server(&self, id: ProviderId, key: &str, profile: Profile) -> Result<String, SourceError>;
     fn remove_server(&self, id: ProviderId, key: &str) -> Result<(), SourceError>;
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError>;
+    /// Saves the source's data and servers together: all of it is stored, or nothing changes.
+    /// `None` removes that server. A running connection that uses a changed server is rebuilt.
+    fn commit(&self, _id: ProviderId, _data: Value, _servers: Vec<(&'static str, Option<Profile>)>) -> Result<(), SourceError> {
+        Err(SourceError::Unavailable)
+    }
     /// Delay of one server with real traffic through a temporary engine, without storing it.
     /// None when it did not answer.
     fn probe(&self, _profile: &Profile) -> Result<Option<u32>, SourceError> {
@@ -126,6 +131,14 @@ impl<'a> ViewCx<'a> {
     }
 }
 
+fn stored(data: &impl Serialize) -> Result<Value, SourceError> {
+    let data = serde_json::to_value(data).map_err(|_| SourceError::Refused("cannot save the provider's data"))?;
+    if data.to_string().len() > MAX_DATA {
+        return Err(SourceError::Refused("the provider's data is too large"));
+    }
+    Ok(data)
+}
+
 /// Full access, only inside [`Source::run`]. A source runs one action at a time, so its data cannot
 /// change between a load and the save that follows.
 pub(crate) struct SourceCx<'a> {
@@ -154,21 +167,24 @@ impl<'a> SourceCx<'a> {
     {
         let mut data: T = self.view.load()?;
         let out = change(&mut data);
-        let data = serde_json::to_value(&data).map_err(|_| SourceError::Refused("cannot save the provider's data"))?;
-        if data.to_string().len() > MAX_DATA {
-            return Err(SourceError::Refused("the provider's data is too large"));
-        }
-        self.view.host.save_data(self.view.id, data)?;
+        self.view.host.save_data(self.view.id, stored(&data)?)?;
         Ok(out)
+    }
+
+    /// See [`SourceHost::commit`]. The caller loaded `data` from [`Self::view`] in this action.
+    pub fn commit<T: Serialize>(&self, data: &T, servers: Vec<(&'static str, Option<Profile>)>) -> Result<(), SourceError> {
+        self.view.host.commit(self.view.id, stored(data)?, servers)
     }
 
     /// Adds the server this source calls `key`, or replaces it and keeps its id. The same rules as
     /// `profiles.update` decide whether a running connection restarts.
+    #[allow(dead_code, reason = "WARP saves through `commit`")]
     pub fn put_server(&self, key: &str, profile: Profile) -> Result<String, SourceError> {
         self.view.host.put_server(self.view.id, key, profile)
     }
 
     /// Does nothing when the server is already gone.
+    #[allow(dead_code, reason = "WARP saves through `commit`")]
     pub fn remove_server(&self, key: &str) -> Result<(), SourceError> {
         self.view.host.remove_server(self.view.id, key)
     }

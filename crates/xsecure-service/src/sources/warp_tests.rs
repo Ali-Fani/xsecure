@@ -30,6 +30,8 @@ struct Fake {
     /// Endpoint (`host:port`) to delay; anything else does not answer.
     delays: BTreeMap<String, u32>,
     probed: Mutex<Vec<String>>,
+    /// The service cannot save a server.
+    reject: AtomicBool,
 }
 
 impl SourceHost for Fake {
@@ -46,11 +48,37 @@ impl SourceHost for Fake {
     fn put_server(&self, _: ProviderId, key: &str, profile: Profile) -> Result<String, SourceError> {
         // What the service does before storing it.
         let profile = xsecure_core::links::validate_edit(&profile).map_err(|e| SourceError::Host(e.to_string()))?;
+        if self.reject.load(Ordering::SeqCst) {
+            return Err(SourceError::Host("storage error".into()));
+        }
         self.servers.lock().unwrap().insert(key.into(), profile);
         Ok(format!("id-{key}"))
     }
     fn remove_server(&self, _: ProviderId, key: &str) -> Result<(), SourceError> {
         self.servers.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn commit(
+        &self,
+        _: ProviderId,
+        data: Value,
+        servers: Vec<(&'static str, Option<Profile>)>,
+    ) -> Result<(), SourceError> {
+        if self.reject.load(Ordering::SeqCst) {
+            return Err(SourceError::Host("storage error".into()));
+        }
+        let mut stored = self.servers.lock().unwrap().clone();
+        for (key, profile) in servers {
+            match profile {
+                Some(p) => {
+                    let p = xsecure_core::links::validate_edit(&p).map_err(|e| SourceError::Host(e.to_string()))?;
+                    stored.insert(key.into(), p);
+                }
+                None => drop(stored.remove(key)),
+            }
+        }
+        *self.servers.lock().unwrap() = stored;
+        *self.data.lock().unwrap() = Some(data);
         Ok(())
     }
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
@@ -353,4 +381,99 @@ fn the_terms_date_is_rfc_3339() {
     assert_eq!(timestamp(0), "1970-01-01T00:00:00.000Z");
     assert_eq!(timestamp(1_709_251_199), "2024-02-29T23:59:59.000Z");
     assert_eq!(timestamp(1_798_761_600), "2027-01-01T00:00:00.000Z");
+}
+
+fn conf(address: &str, extra: &str) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {PEER}\nAddress = {address}\n\
+         [Peer]\nPublicKey = {PEER}\nEndpoint = 162.159.192.1:2408\n{extra}"
+    )
+}
+
+fn import_action(text: String) -> ipc::Action {
+    ipc::Action::Import { text, outer: false }
+}
+
+#[test]
+fn a_server_that_cannot_be_saved_changes_nothing() {
+    let mut fake = registered();
+    fake.delays = [("162.159.192.9:2408".to_string(), 90)].into();
+    let (data, servers) = (fake.data.lock().unwrap().clone(), fake.servers.lock().unwrap().clone());
+    fake.reject.store(true, Ordering::SeqCst);
+    fake.reply(200, registration());
+    for action in [
+        register_action(false),
+        import_action(conf("10.0.0.2/32", "")),
+        options(|o| o.keepalive = Some(25)),
+        ipc::Action::Scan,
+        ipc::Action::Remove { outer: false },
+    ] {
+        fake.refusal(action);
+        assert_eq!(*fake.data.lock().unwrap(), data);
+        assert_eq!(*fake.servers.lock().unwrap(), servers);
+    }
+}
+
+#[test]
+fn removing_the_main_identity_leaves_the_outer_one_and_imports_working() {
+    let fake = registered();
+    fake.reply(200, registration());
+    fake.run(register_action(true)).unwrap();
+    fake.run(options(|o| {
+        o.endpoint_family = ipc::EndpointFamily::Ipv4;
+        o.tunnel_family = ipc::TunnelFamily::Ipv6;
+    }))
+    .unwrap();
+    fake.run(ipc::Action::Remove { outer: false }).unwrap();
+    assert!(fake.state().outer.is_some() && fake.servers.lock().unwrap().contains_key("outer"));
+
+    // An imported identity has no endpoint addresses by family, and this one has no IPv6.
+    fake.run(import_action(conf("10.0.0.2/32", ""))).unwrap();
+    let profile = fake.server("main");
+    assert_eq!(profile.server, "162.159.192.1");
+    assert_eq!(wireguard(&profile).local_addresses, ["10.0.0.2/32"]);
+    // Picking such a family now is still refused.
+    fake.run(options(|_| {})).unwrap();
+    assert!(fake.refusal(options(|o| o.endpoint_family = ipc::EndpointFamily::Ipv6)).contains("family"));
+
+    fake.run(ipc::Action::Remove { outer: true }).unwrap();
+    assert!(!fake.servers.lock().unwrap().contains_key("outer"));
+}
+
+#[test]
+fn an_imported_keepalive_is_kept_unless_the_user_sets_one() {
+    let key = PEER.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+    let link = format!("wireguard://{key}@162.159.192.1:2408?publickey={key}&address=10.0.0.2/32&keepalive=17");
+    for text in [conf("10.0.0.2/32", "PersistentKeepalive = 17\n"), link] {
+        let fake = Fake::default();
+        fake.run(import_action(text)).unwrap();
+        assert_eq!(wireguard(&fake.server("main")).keepalive, Some(17));
+        fake.run(options(|o| o.keepalive = Some(40))).unwrap();
+        assert_eq!(wireguard(&fake.server("main")).keepalive, Some(40));
+        fake.run(options(|_| {})).unwrap();
+        assert_eq!(wireguard(&fake.server("main")).keepalive, Some(17));
+    }
+}
+
+#[test]
+fn addresses_must_fit_their_family() {
+    let fake = Fake::default();
+    for bad in ["10.0.0.2/128", "10.0.0.2/33", "fd00::2/129", "10.0.0.2/x", "10.0.0.2/"] {
+        fake.refusal(import_action(conf(bad, "")));
+    }
+    for (field, address) in [("v6", "172.16.0.2"), ("v4", "fd00::2"), ("v4", "")] {
+        let mut reply = registration();
+        reply["config"]["interface"]["addresses"][field] = json!(address);
+        fake.reply(200, reply);
+        assert!(fake.refusal(register_action(false)).contains("did not describe"), "{field} {address}");
+    }
+    assert!(fake.servers.lock().unwrap().is_empty());
+    assert_eq!(fake.state(), ipc::State::default());
+}
+
+#[test]
+fn a_long_hand_ipv6_endpoint_is_usable() {
+    let fake = registered();
+    fake.run(options(|o| o.endpoint = Some("[2606:4700:00d0:0000:0000:0000:a29f:c009]:2408".into()))).unwrap();
+    assert_eq!(fake.server("main").server, "2606:4700:d0::a29f:c009");
 }

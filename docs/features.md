@@ -36,13 +36,17 @@ licence cannot be read or exported. **Everyone who uses this PC shares the ident
 contacts Cloudflare until you ask.
 
 - **Identity:** register one (you accept Cloudflare's terms first), or import your own `.conf` file
-  or `wireguard://` link. Removing it is local only: a registered device stays at Cloudflare.
+  or `wireguard://` link; its keepalive is used unless you set one. Removing it is local only: a
+  registered device stays at Cloudflare. Replacing or removing an identity stops any connection
+  that holds the old key, and rebuilds it if it can.
 - **WARP+:** enter a licence key and refresh the account. A new registration does not reuse it.
 - **WARP-in-WARP:** a second identity to select as the entry server (see chaining).
 - **Options:** endpoint and outer endpoint, endpoint IP family, tunnel IP family, MTU, keepalive,
   reserved bytes. With a keepalive set, the tunnel may stay up while another server is in use.
+  The IP family choices apply where the identity lists addresses of that family.
 - **Scan:** tries up to 12 of the identity's endpoints with real traffic and keeps the fastest.
-  Disconnect and turn the entry server off first.
+  Disconnect and turn the entry server off first. A scan and a URL test or quality check of a
+  WARP server take turns.
 
 Not offered:
 

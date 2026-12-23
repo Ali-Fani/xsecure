@@ -6,6 +6,7 @@
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -90,10 +91,13 @@ fn interface_metric(family: u16, index: u32) -> u32 {
     if unsafe { GetIpInterfaceEntry(&mut row) } == 0 { row.Metric } else { 0 }
 }
 
+/// Set only by tests, through [`crate::ipc_server::Config`].
+pub(crate) static NEVER_PIN: AtomicBool = AtomicBool::new(false);
+
 /// Binds a temporary engine's outbound connections to the physical adapter while our TUN is up.
 /// `auto_detect_interface` is not enough: a second instance could pick the running TUN.
 pub fn pin_engine_config(config: &mut serde_json::Value) -> Result<(), String> {
-    if !tunnel_up() {
+    if NEVER_PIN.load(Ordering::Relaxed) || !tunnel_up() {
         return Ok(());
     }
     let adapter = physical_interface(false)

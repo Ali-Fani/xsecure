@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "@/App";
 import { mockBackend } from "@/lib/ipc-mock";
 import { ipc } from "@/lib/ipc";
@@ -57,6 +57,17 @@ describe("WARP settings", () => {
     fireEvent.click(within(card).getByRole("button", { name: "Import" }));
     expect(await within(card).findByText("Your own identity")).toBeInTheDocument();
     expect(box).toHaveValue("");
+  });
+
+  it("keeps the outer identity and the options reachable without a main one", async () => {
+    mockBackend.warp.run({ type: "import", text: "x", outer: true });
+    await openWarp();
+    const outer = await screen.findByTestId("warp-outer");
+    expect(screen.getByRole("button", { name: "Save options" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Find a working endpoint" })).toBeDisabled();
+    fireEvent.click(within(outer).getByRole("button", { name: "Remove" }));
+    // With neither identity left there is nothing to nest.
+    await waitFor(() => expect(screen.queryByTestId("warp-outer")).toBeNull());
   });
 
   it("turns the option fields into the wire form", () => {

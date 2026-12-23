@@ -101,8 +101,8 @@ export function WarpTab() {
       {state && (
         <>
           <IdentityCard title={t("warp_identity")} outer={false} identity={state.main} busy={busy} accepted={accepted} run={run} />
-          {state.main && <OptionsCard state={state} busy={busy} run={run} />}
-          {state.main && (
+          {(state.main || state.outer) && <OptionsCard state={state} busy={busy} run={run} />}
+          {(state.main || state.outer) && (
             <IdentityCard
               title={t("warp_outer_title")}
               description={t("warp_outer_desc")}
@@ -337,7 +337,7 @@ function OptionsCard({ state, busy, run }: { state: WarpState; busy: boolean; ru
           <Button size="sm" disabled={busy} onClick={save}>
             {t("warp_save")}
           </Button>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ type: "scan" })}>
+          <Button size="sm" variant="outline" disabled={busy || !state.main} onClick={() => void run({ type: "scan" })}>
             {t("warp_scan")}
           </Button>
         </div>

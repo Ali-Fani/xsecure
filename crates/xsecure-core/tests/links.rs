@@ -865,3 +865,14 @@ fn error_texts_do_not_repeat_the_input() {
         assert!(!e.to_string().contains("canary"), "{e}");
     }
 }
+
+#[test]
+fn wireguard_conf_keeps_persistent_keepalive() {
+    for (line, want) in [("PersistentKeepalive = 25", Some(25)), ("PersistentKeepalive = off", None), ("PersistentKeepalive = 0", None)] {
+        let conf = format!("[Interface]\nPrivateKey = a\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = b\nEndpoint = h:1\n{line}\n");
+        let (profiles, errors) = xsecure_core::parse_many(&conf);
+        assert!(errors.is_empty(), "{errors:?}");
+        let xsecure_core::Protocol::WireGuard { keepalive, .. } = profiles[0].protocol else { panic!("not WireGuard") };
+        assert_eq!(keepalive, want, "{line}");
+    }
+}

@@ -37,6 +37,7 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
     let (mut private_key, mut mtu, mut local_addresses) = (None::<String>, None::<u16>, Vec::new());
     let (mut peer_public_key, mut pre_shared_key, mut endpoint, mut reserved) =
         (None::<String>, None::<String>, None::<String>, None::<[u8; 3]>);
+    let mut keepalive = None::<u16>;
     let mut awg = AmneziaWgParams::default();
     let mut section = Section::None;
     let mut seen_interface = false;
@@ -96,6 +97,8 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
                 "publickey" => peer_public_key = Some(val.to_string()),
                 "presharedkey" => pre_shared_key = non_empty(Some(val.to_string())),
                 "endpoint" => endpoint = Some(val.to_string()),
+                // `off` and 0 both mean none.
+                "persistentkeepalive" => keepalive = val.parse().ok().filter(|k| *k > 0),
                 "reserved" => {
                     let b: Vec<u8> = val
                         .split(',')
@@ -134,7 +137,7 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
             local_addresses,
             mtu,
             reserved,
-            keepalive: None,
+            keepalive,
         }
     } else {
         Protocol::AmneziaWg {

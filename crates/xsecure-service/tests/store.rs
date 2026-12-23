@@ -455,3 +455,21 @@ fn secure_dir_wipes_planted_contents() {
     secure_dir(&dir).unwrap();
     assert_eq!(std::fs::read(dir.join("state.bin")).unwrap(), b"keep");
 }
+
+#[test]
+fn a_provider_commit_stores_everything_or_nothing() {
+    let dir = tmp("provider-commit");
+    let mut s = Store::open(dir.clone()).unwrap();
+    let old = serde_json::json!({ "device": "old" });
+    s.commit_provider("warp", old.clone(), vec![("main", Some(server(WARP_SERVER)))]).unwrap();
+    let before = s.list().to_vec();
+
+    // The second server is refused after the data and the first one were already changed.
+    let changes = vec![("main", None), ("Not A Key", Some(server(WARP_SERVER)))];
+    assert!(s.commit_provider("warp", serde_json::json!({ "device": "new" }), changes).is_err());
+    for s in [s, Store::open(dir).unwrap()] {
+        assert_eq!(s.provider_data("warp"), Some(&old));
+        assert_eq!(s.list(), &before[..]);
+        assert!(s.provider_server("warp", "main").is_some());
+    }
+}

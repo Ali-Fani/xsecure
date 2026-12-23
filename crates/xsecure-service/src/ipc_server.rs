@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +81,13 @@ pub struct Config {
 
 impl Config {
     #[doc(hidden)]
+    /// For tests whose servers listen on loopback: temporary engines are not bound to the network
+    /// adapter, whatever adapters this PC knows of. Applies to the whole process.
+    pub fn with_loopback_test_servers(self) -> Self {
+        bypass::NEVER_PIN.store(true, Ordering::Relaxed);
+        self
+    }
+
     pub fn with_probe_url(mut self, url: &str) -> Self {
         self.probe_url = Some(url.to_string());
         self
@@ -185,6 +192,8 @@ const MAX_PING_IDS: usize = 200;
 const PING_THREADS: usize = 8;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_INFLIGHT_MAX: usize = 32;
+/// How long an endpoint test waits for another test of a provider's server.
+const PROBE_WAIT: Duration = Duration::from_secs(60);
 const DELAY_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 const CHAIN_QUALITY_UNAVAILABLE: &str = "quality check is unavailable for chained servers";
 const AUTO_PROFILE_ID: &str = ipc::AUTO_PROFILE_ID;
@@ -193,6 +202,9 @@ struct Shared {
     inner: Mutex<Inner>,
     /// Serializes connect/disconnect/switch engine lifecycle transitions without holding `inner`.
     connect_op: Mutex<()>,
+    /// Held while a temporary engine tests a provider's server, so one identity is never in two
+    /// tests at once. Taken before `connect_op`.
+    probes: Arc<Mutex<()>>,
     connect_gen: AtomicU64,
     ipv6_tun_failed: AtomicBool,
     status: Mutex<ipc::Status>,
@@ -319,6 +331,7 @@ impl Server {
                 cancel: None,
             }),
             connect_op: Mutex::new(()),
+            probes: Arc::default(),
             connect_gen: AtomicU64::new(0),
             ipv6_tun_failed: AtomicBool::new(false),
             status: Mutex::new(status),
@@ -1293,6 +1306,14 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     let mut compat: Vec<(String, xsecure_core::Profile)> = Vec::new();
     let mut seen_compat = BTreeSet::new();
 
+    // Before reading the servers, so a test that waited uses them as they are now.
+    let provider_probe = {
+        let inner = lock_or_recover(&sh.inner);
+        let entry = inner.store.settings().entry.as_ref();
+        ids.iter().chain(entry).any(|id| inner.store.provider_of(id).is_some())
+    };
+    let _probes = provider_probe.then(|| lock_or_recover(&sh.probes));
+
     let (remote_dns, entry) = {
         let inner = lock_or_recover(&sh.inner);
         if inner.store.entry_unavailable() {
@@ -1370,6 +1391,7 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
     }
     let mut targets = Vec::new();
     let mut rejected = Vec::new();
+    let mut provider_probe = false;
     let remote_dns = {
         let inner = lock_or_recover(&sh.inner);
         let mut seen = BTreeSet::new();
@@ -1384,12 +1406,16 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
                 Some(s) if !is_probeable(&id, &s.profile) => {
                     rejected.push((id, "unsupported protocol for quality check"))
                 }
-                Some(s) => targets.push((id, s.profile.clone())),
+                Some(s) => {
+                    provider_probe |= inner.store.provider_of(&id).is_some();
+                    targets.push((id, s.profile.clone()));
+                }
             }
         }
         inner.store.settings().remote_dns.clone()
     };
-    Quality::start(&sh.quality, targets, rejected, remote_dns)
+    let gate = provider_probe.then(|| sh.probes.clone());
+    Quality::start(&sh.quality, targets, rejected, remote_dns, gate)
 }
 
 static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -1675,11 +1701,18 @@ fn save_server(
         validate_entry_change(&inner, &proposed)?;
     }
     let changed_entry = changed_entry.is_some();
+    let stale = replaces.is_some_and(|old| {
+        inner.store.provider_of(old).is_some()
+            && inner.store.get(old).is_some_and(|s| connects_differently(&s.profile, &profile))
+            && holds_server(&inner, old)
+    });
     let id = save(&mut inner.store, profile).map_err(io_err)?;
     let changed_exit = replaces.is_some_and(|old| {
         inner.store.entry().is_some() && inner.sup.as_ref().is_some_and(|s| s.selector_ids().iter().any(|i| i == old))
     });
-    if changed_entry || changed_exit {
+    if stale {
+        rebuild_without_old_keys(sh, &mut inner);
+    } else if changed_entry || changed_exit {
         reload_entry(sh, &mut inner);
     }
     Ok(id)
@@ -1690,11 +1723,37 @@ fn delete_server(sh: &Arc<Shared>, id: &str) -> Result<bool, String> {
     let _op = lock_or_recover(&sh.connect_op);
     let mut inner = lock_or_recover(&sh.inner);
     let removed_entry = inner.store.settings().entry.as_deref() == Some(id);
+    let stale = inner.store.provider_of(id).is_some() && holds_server(&inner, id);
     let removed = inner.store.remove(id).map_err(io_err)?;
-    if removed && removed_entry {
+    if removed && stale {
+        rebuild_without_old_keys(sh, &mut inner);
+    } else if removed && removed_entry {
         reload_entry(sh, &mut inner);
     }
     Ok(removed)
+}
+
+fn connects_differently(a: &Profile, b: &Profile) -> bool {
+    a.server != b.server || a.port != b.port || a.protocol != b.protocol
+}
+
+/// True when the running engine, or a connection being made, may hold this server's keys.
+fn holds_server(inner: &Inner, id: &str) -> bool {
+    match &inner.sup {
+        Some(sup) => {
+            sup.selector_ids().iter().any(|i| i == id)
+                || inner.active_profile_id.as_deref() == Some(id)
+                || inner.store.settings().entry.as_deref() == Some(id)
+        }
+        None => inner.connected_target.is_some(),
+    }
+}
+
+/// Stops the engine here, not on the restart thread, so nothing uses the old keys once the change is
+/// reported. The kill switch stays up meanwhile.
+fn rebuild_without_old_keys(sh: &Arc<Shared>, inner: &mut Inner) {
+    drop(take_sessions(inner));
+    reload_entry(sh, inner);
 }
 
 /// A provider's server holds secrets the user never typed, so clients cannot read it back.
@@ -1757,6 +1816,43 @@ impl SourceHost for Host {
         }
     }
 
+    fn commit(&self, id: ProviderId, data: Value, servers: Vec<(&'static str, Option<Profile>)>) -> Result<(), SourceError> {
+        self.check_running()?;
+        let servers = servers
+            .into_iter()
+            .map(|(key, profile)| {
+                let profile = profile.map(|p| xsecure_core::links::validate_edit(&p)).transpose();
+                Ok((key, profile.map_err(|e| SourceError::Host(e.to_string()))?))
+            })
+            .collect::<Result<Vec<_>, SourceError>>()?;
+        let _op = lock_or_recover(&self.0.connect_op);
+        let mut inner = lock_or_recover(&self.0.inner);
+        let (mut stale, mut entry_removed) = (false, false);
+        for (key, profile) in &servers {
+            let Some(old) = inner.store.provider_server(id.as_str(), key) else { continue };
+            if profile.as_ref().is_some_and(|p| !connects_differently(&old.profile, p)) {
+                continue;
+            }
+            let is_entry = inner.store.settings().entry.as_deref() == Some(old.id.as_str());
+            match profile {
+                Some(p) if is_entry => {
+                    let proposed = StoredProfile { id: old.id.clone(), profile: p.clone(), group: None };
+                    validate_entry_change(&inner, &proposed).map_err(SourceError::Host)?;
+                }
+                Some(_) => {}
+                None => entry_removed |= is_entry,
+            }
+            stale |= holds_server(&inner, &old.id);
+        }
+        inner.store.commit_provider(id.as_str(), data, servers).map_err(storage)?;
+        if stale {
+            rebuild_without_old_keys(&self.0, &mut inner);
+        } else if entry_removed {
+            reload_entry(&self.0, &mut inner);
+        }
+        Ok(())
+    }
+
     fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
         // As in `refresh`: through the current connection when there is one.
         let proxy = lock_or_recover(&self.0.inner).mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
@@ -1764,7 +1860,19 @@ impl SourceHost for Host {
     }
 
     fn probe(&self, profile: &Profile) -> Result<Option<u32>, SourceError> {
-        self.check_running()?;
+        // Waits for a URL test or quality check of a provider's server to end.
+        let deadline = Instant::now() + PROBE_WAIT;
+        let _probes = loop {
+            self.check_running()?;
+            match self.0.probes.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(SourceError::Refused("another server test is running; try again later"));
+                }
+            }
+        };
         // Held for the test, so no connection starts with the same identity meanwhile.
         let _op = lock_or_recover(&self.0.connect_op);
         let remote_dns = {
