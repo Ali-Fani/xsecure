@@ -1,0 +1,3067 @@
+{
+ "cases": {
+  "ovpn-auth": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-auth.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "password": "synthetic-pw",
+       "servers": [{"network":"udp","server":"ovpn-auth.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client",
+       "username": "alice"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-auth.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://alice:synthetic-pw@ovpn-auth.example.test:1194#ovpn-auth",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-auth",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-auth.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "password": "synthetic-pw",
+       "prefer_dco": true,
+       "proto": "udp",
+       "username": "alice"
+      }
+     },
+     "server": "ovpn-auth.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-auth-missing": {
+   "as_entry": "unsupported: This server has unsupported protocol settings",
+   "as_exit": "unsupported: This server has unsupported protocol settings",
+   "config": {"error":"empty openvpn username and password"},
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-auth-missing.example.test:1194#ovpn-auth-missing",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-auth-missing",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-auth-missing.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-auth-missing.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": {"error":"invalid openvpn config"}
+  },
+  "ovpn-disallowed": {
+   "as_entry": "unsupported: This server has unsupported protocol settings",
+   "as_exit": "unsupported: This server has unsupported protocol settings",
+   "config": {"error":"openvpn directive not allowed: \"up\""},
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-disallowed.example.test:1194#ovpn-disallowed",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-disallowed",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-disallowed.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-disallowed.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": {"error":"openvpn directive not allowed: \"up\""}
+  },
+  "ovpn-ip": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"198.51.100.50","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"ip_cidr":["198.51.100.50/32"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://198.51.100.50:1194#ovpn-ip",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-ip",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote 198.51.100.50 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "198.51.100.50"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-mixed-remotes": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-mixed-remotes.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [
+        {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+        {"network":"tcp","server":"198.51.100.51","server_port":443},
+        {"network":"udp","server":"backup.example.test","server_port":1195}
+       ],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-mixed-remotes.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-mixed-remotes.example.test:1194#ovpn-mixed-remotes",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-mixed-remotes",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-mixed-remotes.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-mixed-remotes.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": {
+    "changed": {
+     "name": "ovpn-mixed-remotes",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nremote ovpn-mixed-remotes.example.test 1194\nremote 198.51.100.51 443 tcp\nremote backup.example.test 1195 udp\n<ca>\n-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n</ca>",
+       "prefer_dco": true,
+       "proto": "tcp"
+      }
+     },
+     "server": "ovpn-mixed-remotes.example.test"
+    }
+   }
+  },
+  "ovpn-no-ca": {
+   "as_entry": "unsupported: This server has unsupported protocol settings",
+   "as_exit": "unsupported: This server has unsupported protocol settings",
+   "config": {"error":"empty openvpn CA certificate (<ca> block)"},
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-no-ca.example.test:1194#ovpn-no-ca",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-no-ca",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-no-ca.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-no-ca.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": {"error":"invalid openvpn config"}
+  },
+  "ovpn-no-remote-line": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-no-remote-line.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"ovpn-no-remote-line.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-no-remote-line.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-no-remote-line.example.test:1194#ovpn-no-remote-line",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-no-remote-line",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-no-remote-line.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-no-remote-line.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": {"error":"missing remote"}
+  },
+  "ovpn-options": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-options.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "allow_compression": "asym",
+       "auth": "SHA256",
+       "compression": "lz4",
+       "compression_lzo": "adaptive",
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","AES-256-CBC"],
+       "data_ciphers_fallback": "AES-256-CBC",
+       "fragment": 1300,
+       "mss_fix": 1360,
+       "mtu": 1400,
+       "ping_interval": "10s",
+       "ping_restart": "60s",
+       "renegotiate_interval": "3600s",
+       "servers": [{"network":"udp","server":"ovpn-options.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none",
+        "server_name": "C=CA, O=Synthetic",
+        "server_name_type": "subject",
+        "version_min": "1.2"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-options.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-options.example.test:1194?dco=0#ovpn-options",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-options",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-options.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": false,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-options.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": {
+    "changed": {
+     "name": "ovpn-options",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nremote ovpn-options.example.test 1194\ncipher AES-256-CBC\ndata-ciphers aes-256-gcm:aes-128-gcm\nauth SHA256\ntun-mtu 1400\nmssfix 1360\nfragment 1300\ncompress lz4\ncomp-lzo\nkeepalive 10 60\nreneg-sec 3600\ntls-version-min 1.2\nverify-x509-name \"C=CA, O=Synthetic\" subject\nblock-outside-dns\nverb 3\n<ca>\n-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n</ca>",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-options.example.test"
+    }
+   }
+  },
+  "ovpn-route-nopull": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-route-nopull.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"ovpn-route-nopull.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-route-nopull.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-route-nopull.example.test:1194#ovpn-route-nopull",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-route-nopull",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-route-nopull.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-route-nopull.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-tcp": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-tcp.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"tcp","server":"ovpn-tcp.example.test","server_port":443}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-tcp.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-tcp.example.test:443?proto=tcp#ovpn-tcp",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-tcp",
+     "port": 443,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto tcp\nremote ovpn-tcp.example.test 443\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "tcp"
+      }
+     },
+     "server": "ovpn-tcp.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-tls-auth": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-tls-auth.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"ovpn-tls-auth.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "client_certificate": "synthetic-cert\n",
+        "client_key": "synthetic-key\n",
+        "control_wrap": {"direction":"client","key":"synthetic-static-key\n","type":"tls_auth"},
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-tls-auth.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-tls-auth.example.test:1194#ovpn-tls-auth",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-tls-auth",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-tls-auth.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-tls-auth.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-tls-crypt": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-tls-crypt.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"ovpn-tls-crypt.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "control_wrap": {"key":"synthetic-static-key\n","type":"tls_crypt"},
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-tls-crypt.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-tls-crypt.example.test:1194#ovpn-tls-crypt",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-tls-crypt",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-tls-crypt.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-tls-crypt.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-tls-crypt-v2": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-tls-crypt-v2.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"ovpn-tls-crypt-v2.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "control_wrap": {"key":"synthetic-static-key\n","type":"tls_crypt_v2"},
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-tls-crypt-v2.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-tls-crypt-v2.example.test:1194#ovpn-tls-crypt-v2",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-tls-crypt-v2",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-tls-crypt-v2.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-tls-crypt-v2.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-udp": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-udp.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+       "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "server"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-udp.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-udp.example.test:1194#ovpn-udp",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-udp",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-udp.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-udp.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  },
+  "ovpn-zero-options": {
+   "as_entry": "ok",
+   "as_exit": "ok",
+   "config": {
+    "ok": {
+     "dns": {
+      "final": "remote",
+      "independent_cache": true,
+      "rules": [{"action":"route","domain":["ovpn-zero-options.example.test"],"server":"local"}],
+      "servers": [
+       {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+       {"tag":"local","type":"local"}
+      ]
+     },
+     "endpoints": [
+      {
+       "data_ciphers": ["AES-128-GCM"],
+       "mss_fix_disabled": true,
+       "ping_interval": "5s",
+       "ping_restart": "30s",
+       "renegotiate_disabled": true,
+       "servers": [
+        {"network":"udp","server":"ovpn-zero-options.example.test","server_port":1194},
+        {"network":"udp","server":"second.example.test","server_port":1300}
+       ],
+       "tag": "proxy",
+       "tls": {
+        "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+        "remote_certificate_tls": "none"
+       },
+       "type": "openvpn-client"
+      }
+     ],
+     "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+     "inbounds": [
+      {
+       "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+       "auto_route": true,
+       "interface_name": "xsecure-tun",
+       "stack": "mixed",
+       "strict_route": true,
+       "tag": "tun-in",
+       "type": "tun"
+      }
+     ],
+     "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+     "outbounds": [{"tag":"direct","type":"direct"}],
+     "route": {
+      "auto_detect_interface": true,
+      "default_domain_resolver": "local",
+      "final": "proxy",
+      "find_process": true,
+      "rules": [
+       {"action":"sniff"},
+       {"action":"hijack-dns","protocol":"dns"},
+       {"domain":["ovpn-zero-options.example.test"],"outbound":"direct"},
+       {"ip_is_private":true,"outbound":"direct"}
+      ]
+     }
+    }
+   },
+   "engine": "SingBox",
+   "engine_name": "sing-box",
+   "kind": "SingBox",
+   "link": "openvpn://ovpn-zero-options.example.test:1194#ovpn-zero-options",
+   "logs_in_on_start": true,
+   "parse_link": {
+    "changed": {
+     "name": "ovpn-zero-options",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote ovpn-zero-options.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "ovpn-zero-options.example.test"
+    }
+   },
+   "protocol_name": "openvpn",
+   "sidecar_files": null,
+   "supports_udp": true,
+   "validate_edit": "same"
+  }
+ },
+ "chain_matrix": {
+  "anytls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "anytls-plain": {
+   "unsupported: This server has unsupported protocol settings": [
+    "ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip","ovpn-mixed-remotes","ovpn-no-ca",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "anytls-reality": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "awg-full": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "awg-jmin-over-jmax": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "awg-minimal": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "http-plain": {
+   "ok tcp-only": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "http-reality": {
+   "ok tcp-only": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "http-tls": {
+   "ok tcp-only": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "hy2": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "hy2-minimal": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "hysteria": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "hysteria-minimal": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ikev2-cert": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Windows dials IKEv2 itself; it cannot be a chained exit": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "ikev2-eap": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Windows dials IKEv2 itself; it cannot be a chained exit": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "ikev2-mschapv2": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Windows dials IKEv2 itself; it cannot be a chained exit": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "ikev2-psk": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Windows dials IKEv2 itself; it cannot be a chained exit": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "legacy-amneziawg": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-ikev2": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Windows dials IKEv2 itself; it cannot be a chained exit": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "legacy-openconnect": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-psiphon": {
+   "unsupported: Psiphon cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-shadowsocks": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-tor": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Tor cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "legacy-trojan": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-vless": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-vmess": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "legacy-xhttp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "naive-https": {
+   "unsupported: This server has unsupported protocol settings": [
+    "ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip","ovpn-mixed-remotes","ovpn-no-ca",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "naive-quic": {
+   "unsupported: This server has unsupported protocol settings": [
+    "ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip","ovpn-mixed-remotes","ovpn-no-ca",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "openconnect-anonymous-ipv6": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "openconnect-anyconnect": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "openconnect-array": {
+   "unsupported: This server has unsupported protocol settings": [
+    "ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip","ovpn-mixed-remotes","ovpn-no-ca",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "openconnect-f5": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "openconnect-fortinet": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "openconnect-gp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "openconnect-nc": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "openconnect-pulse": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ovpn-auth": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-auth-missing": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls","anytls-plain","anytls-reality","http-plain","http-reality","http-tls","hy2","hy2-minimal",
+    "hysteria","hysteria-minimal","legacy-openconnect","legacy-shadowsocks","legacy-trojan","legacy-vless",
+    "legacy-vmess","legacy-xhttp","naive-https","naive-quic","openconnect-anonymous-ipv6",
+    "openconnect-anyconnect","openconnect-array","openconnect-f5","openconnect-fortinet","openconnect-gp",
+    "openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip",
+    "ovpn-mixed-remotes","ovpn-no-ca","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp",
+    "ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon",
+    "socks-auth","socks-password-only","ss-mux","ss-plain","ss-plugin","ssh-key","ssh-password",
+    "trojan-fragment","trojan-grpc","trojan-plain","trojan-reality","trojan-tls","trojan-xhttp","tuic",
+    "vless-empty-server","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-plain","vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp",
+    "vless-xhttp-download","vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls",
+    "vmess-httpupgrade","vmess-quic-tls","vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full",
+    "wg-minimal"
+   ],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-disallowed": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls","anytls-plain","anytls-reality","http-plain","http-reality","http-tls","hy2","hy2-minimal",
+    "hysteria","hysteria-minimal","legacy-openconnect","legacy-shadowsocks","legacy-trojan","legacy-vless",
+    "legacy-vmess","legacy-xhttp","naive-https","naive-quic","openconnect-anonymous-ipv6",
+    "openconnect-anyconnect","openconnect-array","openconnect-f5","openconnect-fortinet","openconnect-gp",
+    "openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip",
+    "ovpn-mixed-remotes","ovpn-no-ca","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp",
+    "ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon",
+    "socks-auth","socks-password-only","ss-mux","ss-plain","ss-plugin","ssh-key","ssh-password",
+    "trojan-fragment","trojan-grpc","trojan-plain","trojan-reality","trojan-tls","trojan-xhttp","tuic",
+    "vless-empty-server","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-plain","vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp",
+    "vless-xhttp-download","vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls",
+    "vmess-httpupgrade","vmess-quic-tls","vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full",
+    "wg-minimal"
+   ],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-ip": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-mixed-remotes": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-no-ca": {
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls","anytls-plain","anytls-reality","http-plain","http-reality","http-tls","hy2","hy2-minimal",
+    "hysteria","hysteria-minimal","legacy-openconnect","legacy-shadowsocks","legacy-trojan","legacy-vless",
+    "legacy-vmess","legacy-xhttp","naive-https","naive-quic","openconnect-anonymous-ipv6",
+    "openconnect-anyconnect","openconnect-array","openconnect-f5","openconnect-fortinet","openconnect-gp",
+    "openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip",
+    "ovpn-mixed-remotes","ovpn-no-ca","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp",
+    "ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon",
+    "socks-auth","socks-password-only","ss-mux","ss-plain","ss-plugin","ssh-key","ssh-password",
+    "trojan-fragment","trojan-grpc","trojan-plain","trojan-reality","trojan-tls","trojan-xhttp","tuic",
+    "vless-empty-server","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-plain","vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp",
+    "vless-xhttp-download","vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls",
+    "vmess-httpupgrade","vmess-quic-tls","vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full",
+    "wg-minimal"
+   ],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-no-remote-line": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-options": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-route-nopull": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-tcp": {
+   "ok udp": [
+    "anytls","anytls-reality","http-plain","http-reality","http-tls","hy2","hy2-minimal","hysteria",
+    "hysteria-minimal","legacy-openconnect","legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess",
+    "legacy-xhttp","openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5",
+    "openconnect-fortinet","openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip",
+    "ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth",
+    "ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth",
+    "socks-password-only","ss-mux","ss-plain","ss-plugin","ssh-key","ssh-password","trojan-fragment",
+    "trojan-grpc","trojan-plain","trojan-reality","trojan-tls","trojan-xhttp","tuic","vless-encryption",
+    "vless-encryption-literal-none","vless-fragment","vless-fragment-quic","vless-grpc-tls","vless-h2-tls",
+    "vless-httpupgrade","vless-ipv6","vless-mux","vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls",
+    "vless-xhttp","vless-xhttp-download","vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls",
+    "vmess-httpupgrade","vmess-quic-tls","vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full",
+    "wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-tls-auth": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-tls-crypt": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-tls-crypt-v2": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-udp": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "ovpn-zero-options": {
+   "ok udp": [
+    "anytls","anytls-reality","hy2","hy2-minimal","hysteria","hysteria-minimal","legacy-openconnect",
+    "legacy-shadowsocks","legacy-trojan","legacy-vless","legacy-vmess","legacy-xhttp",
+    "openconnect-anonymous-ipv6","openconnect-anyconnect","openconnect-f5","openconnect-fortinet",
+    "openconnect-gp","openconnect-nc","openconnect-pulse","ovpn-auth","ovpn-ip","ovpn-mixed-remotes",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options","socks-anon","socks-auth","socks-password-only",
+    "ss-mux","ss-plain","ss-plugin","trojan-fragment","trojan-grpc","trojan-plain","trojan-reality",
+    "trojan-tls","trojan-xhttp","tuic","vless-encryption","vless-encryption-literal-none","vless-fragment",
+    "vless-fragment-quic","vless-grpc-tls","vless-h2-tls","vless-httpupgrade","vless-ipv6","vless-mux",
+    "vless-quic-tls","vless-reality","vless-tcp","vless-ws-tls","vless-xhttp","vless-xhttp-download",
+    "vless-xhttp-h3","vmess-fragment","vmess-grpc-tls","vmess-h2-tls","vmess-httpupgrade","vmess-quic-tls",
+    "vmess-reality","vmess-tcp","vmess-ws-tls","vmess-xhttp","wg-full","wg-minimal"
+   ],
+   "unsupported: AmneziaWG cannot be used in a two-hop connection": ["awg-full","awg-jmin-over-jmax","awg-minimal","legacy-amneziawg"],
+   "unsupported: Chaining through a Windows IKEv2 connection is unavailable": ["ikev2-cert","ikev2-eap","ikev2-mschapv2","ikev2-psk","legacy-ikev2"],
+   "unsupported: Psiphon cannot be used in a two-hop connection": ["legacy-psiphon","psiphon-auto","psiphon-bad-region","psiphon-region"],
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": ["shadowtls-plain","shadowtls-v1","shadowtls-v3"],
+   "unsupported: This Xray server has unsupported settings": ["vless-fragment-empty"],
+   "unsupported: This server has unsupported protocol settings": [
+    "anytls-plain","naive-https","naive-quic","openconnect-array","ovpn-auth-missing","ovpn-disallowed",
+    "ovpn-no-ca","vless-empty-server","vless-quic-plain"
+   ],
+   "unsupported: This server needs an entry that carries UDP": ["http-plain","http-reality","http-tls","ssh-key","ssh-password"],
+   "unsupported: Tor cannot be used in a two-hop connection": ["legacy-tor","tor-bad-bridge","tor-conjure","tor-direct","tor-obfs4","tor-snowflake"]
+  },
+  "psiphon-auto": {
+   "unsupported: Psiphon cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "psiphon-bad-region": {
+   "unsupported: Psiphon cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "psiphon-region": {
+   "unsupported: Psiphon cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "shadowtls-plain": {
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "shadowtls-v1": {
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "shadowtls-v3": {
+   "unsupported: ShadowTLS cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "socks-anon": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "socks-auth": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "socks-password-only": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ss-mux": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ss-plain": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ss-plugin": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ssh-key": {
+   "ok tcp-only": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "ssh-password": {
+   "ok tcp-only": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "tor-bad-bridge": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Tor cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "tor-conjure": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Tor cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "tor-direct": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Tor cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "tor-obfs4": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Tor cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "tor-snowflake": {
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"],
+   "unsupported: Tor cannot be used in a two-hop connection": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "trojan-fragment": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "trojan-grpc": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "trojan-plain": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "trojan-reality": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "trojan-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "trojan-xhttp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "tuic": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-empty-server": {
+   "unsupported: This server has unsupported protocol settings": [
+    "ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip","ovpn-mixed-remotes","ovpn-no-ca",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "vless-encryption": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-encryption-literal-none": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-fragment": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-fragment-empty": {
+   "unsupported: This Xray server has unsupported settings": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-fragment-quic": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-grpc-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-h2-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-httpupgrade": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-ipv6": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-mux": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-quic-plain": {
+   "unsupported: This server has unsupported protocol settings": [
+    "ovpn-auth","ovpn-auth-missing","ovpn-disallowed","ovpn-ip","ovpn-mixed-remotes","ovpn-no-ca",
+    "ovpn-no-remote-line","ovpn-options","ovpn-route-nopull","ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt",
+    "ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ]
+  },
+  "vless-quic-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-reality": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-tcp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-ws-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-xhttp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-xhttp-download": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vless-xhttp-h3": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-fragment": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-grpc-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-h2-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-httpupgrade": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-quic-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-reality": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-tcp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-ws-tls": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "vmess-xhttp": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "wg-full": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  },
+  "wg-minimal": {
+   "ok udp": [
+    "ovpn-auth","ovpn-ip","ovpn-mixed-remotes","ovpn-no-remote-line","ovpn-options","ovpn-route-nopull",
+    "ovpn-tcp","ovpn-tls-auth","ovpn-tls-crypt","ovpn-tls-crypt-v2","ovpn-udp","ovpn-zero-options"
+   ],
+   "unsupported: This server has unsupported protocol settings": ["ovpn-auth-missing","ovpn-disallowed","ovpn-no-ca"]
+  }
+ },
+ "groups": {
+  "auto": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [{"action":"route","domain":["ovpn-auth.example.test","ovpn-udp.example.test"],"server":"local"}],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+      "tag": "node-0",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "server"
+      },
+      "type": "openvpn-client"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "password": "synthetic-pw",
+      "servers": [{"network":"udp","server":"ovpn-auth.example.test","server_port":1194}],
+      "tag": "node-1",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client",
+      "username": "alice"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [
+     {
+      "interval": "3m",
+      "outbounds": ["node-0","node-1"],
+      "tag": "proxy",
+      "tolerance": 50,
+      "type": "urltest",
+      "url": "https://www.gstatic.com/generate_204"
+     },
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {"domain":["ovpn-auth.example.test","ovpn-udp.example.test"],"outbound":"direct"},
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "chain_as_entry": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["ovpn-udp.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"local"},
+      {"action":"route","domain_suffix":["example.net"],"server":"local"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"},
+      {"detour":"via","path":"/dns-query","server":"1.1.1.1","tag":"dns-via","type":"https"}
+     ]
+    },
+    "endpoints": [
+     {
+      "address": ["10.8.0.3/32"],
+      "detour": "via",
+      "domain_resolver": "dns-via",
+      "peers": [
+       {
+        "address": "wg-minimal.example.test",
+        "allowed_ips": ["0.0.0.0/0","::/0"],
+        "port": 51820,
+        "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+       }
+      ],
+      "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "tag": "proxy",
+      "type": "wireguard"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+      "tag": "via",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "server"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [{"tag":"direct","type":"direct"}],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rule_set": [
+      {
+       "download_detour": "proxy",
+       "format": "binary",
+       "tag": "geoip-ir",
+       "type": "remote",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs"
+      }
+     ],
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {"action":"reject","network":"udp","port":443},
+      {"domain":["ovpn-udp.example.test"],"outbound":"direct"},
+      {"outbound":"direct","process_name":["app.exe"]},
+      {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"direct"},
+      {"outbound":"direct","rule_set":["geoip-ir"]},
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "chain_over_http": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["http-plain.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"local"},
+      {"action":"route","domain_suffix":["example.net"],"server":"local"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"},
+      {"detour":"via","path":"/dns-query","server":"1.1.1.1","tag":"dns-via","type":"https"}
+     ]
+    },
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "detour": "via",
+      "domain_resolver": "dns-via",
+      "servers": [{"network":"tcp","server":"ovpn-tcp.example.test","server_port":443}],
+      "tag": "proxy",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [
+     {"server":"http-plain.example.test","server_port":8080,"tag":"via","type":"http"},
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rule_set": [
+      {
+       "download_detour": "proxy",
+       "format": "binary",
+       "tag": "geoip-ir",
+       "type": "remote",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs"
+      }
+     ],
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {"action":"reject","network":"udp","port":443},
+      {"domain":["http-plain.example.test"],"outbound":"direct"},
+      {"outbound":"direct","process_name":["app.exe"]},
+      {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"direct"},
+      {"outbound":"direct","rule_set":["geoip-ir"]},
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "chain_over_vless": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["vless-tcp.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"local"},
+      {"action":"route","domain_suffix":["example.net"],"server":"local"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"},
+      {"detour":"via","path":"/dns-query","server":"1.1.1.1","tag":"dns-via","type":"https"}
+     ]
+    },
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "detour": "via",
+      "domain_resolver": "dns-via",
+      "servers": [
+       {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+       {"network":"tcp","server":"198.51.100.51","server_port":443},
+       {"network":"udp","server":"backup.example.test","server_port":1195}
+      ],
+      "tag": "proxy",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [
+     {
+      "server": "vless-tcp.example.test",
+      "server_port": 443,
+      "tag": "via",
+      "type": "vless",
+      "uuid": "11111111-2222-3333-4444-555555555555"
+     },
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rule_set": [
+      {
+       "download_detour": "proxy",
+       "format": "binary",
+       "tag": "geoip-ir",
+       "type": "remote",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs"
+      }
+     ],
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {"action":"reject","network":"udp","port":443},
+      {"domain":["vless-tcp.example.test"],"outbound":"direct"},
+      {"outbound":"direct","process_name":["app.exe"]},
+      {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"direct"},
+      {"outbound":"direct","rule_set":["geoip-ir"]},
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "selector": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [
+      {
+       "action": "route",
+       "domain": ["ovpn-mixed-remotes.example.test","ovpn-udp.example.test","vless-tcp.example.test"],
+       "server": "local"
+      }
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+      "tag": "p-ovpn-udp",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "server"
+      },
+      "type": "openvpn-client"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [
+       {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+       {"network":"tcp","server":"198.51.100.51","server_port":443},
+       {"network":"udp","server":"backup.example.test","server_port":1195}
+      ],
+      "tag": "p-ovpn-mixed-remotes",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [
+     {
+      "default": "p-ovpn-udp",
+      "outbounds": ["p-vless-tcp","p-ovpn-udp","p-ovpn-mixed-remotes"],
+      "tag": "proxy",
+      "type": "selector"
+     },
+     {
+      "server": "vless-tcp.example.test",
+      "server_port": 443,
+      "tag": "p-vless-tcp",
+      "type": "vless",
+      "uuid": "11111111-2222-3333-4444-555555555555"
+     },
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {
+       "domain": ["ovpn-mixed-remotes.example.test","ovpn-udp.example.test","vless-tcp.example.test"],
+       "outbound": "direct"
+      },
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "selector_via_openvpn": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["backup.example.test","ovpn-mixed-remotes.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"local"},
+      {"action":"route","domain_suffix":["example.net"],"server":"local"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"},
+      {
+       "detour": "via-ovpn-mixed-remotes",
+       "path": "/dns-query",
+       "server": "1.1.1.1",
+       "tag": "dns-via-ovpn-mixed-remotes",
+       "type": "https"
+      }
+     ]
+    },
+    "endpoints": [
+     {
+      "address": ["10.8.0.3/32"],
+      "detour": "via-ovpn-mixed-remotes",
+      "domain_resolver": "dns-via-ovpn-mixed-remotes",
+      "peers": [
+       {
+        "address": "wg-minimal.example.test",
+        "allowed_ips": ["0.0.0.0/0","::/0"],
+        "port": 51820,
+        "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+       }
+      ],
+      "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "tag": "p-wg-minimal",
+      "type": "wireguard"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [
+       {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+       {"network":"tcp","server":"198.51.100.51","server_port":443},
+       {"network":"udp","server":"backup.example.test","server_port":1195}
+      ],
+      "tag": "via-ovpn-mixed-remotes",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [
+     {"default":"p-vless-tcp","outbounds":["p-vless-tcp","p-wg-minimal"],"tag":"proxy","type":"selector"},
+     {
+      "detour": "via-ovpn-mixed-remotes",
+      "domain_resolver": "dns-via-ovpn-mixed-remotes",
+      "server": "vless-tcp.example.test",
+      "server_port": 443,
+      "tag": "p-vless-tcp",
+      "type": "vless",
+      "uuid": "11111111-2222-3333-4444-555555555555"
+     },
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rule_set": [
+      {
+       "download_detour": "proxy",
+       "format": "binary",
+       "tag": "geoip-ir",
+       "type": "remote",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs"
+      }
+     ],
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {"action":"reject","network":"udp","port":443},
+      {"ip_cidr":["198.51.100.51/32"],"outbound":"direct"},
+      {"domain":["backup.example.test","ovpn-mixed-remotes.example.test"],"outbound":"direct"},
+      {"outbound":"direct","process_name":["app.exe"]},
+      {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"direct"},
+      {"outbound":"direct","rule_set":["geoip-ir"]},
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "selector_via_singbox": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["vless-tcp.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"local"},
+      {"action":"route","domain_suffix":["example.net"],"server":"local"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"},
+      {
+       "detour": "via-vless-tcp",
+       "path": "/dns-query",
+       "server": "1.1.1.1",
+       "tag": "dns-via-vless-tcp",
+       "type": "https"
+      }
+     ]
+    },
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "detour": "via-vless-tcp",
+      "domain_resolver": "dns-via-vless-tcp",
+      "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+      "tag": "p-ovpn-udp",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "server"
+      },
+      "type": "openvpn-client"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "detour": "via-vless-tcp",
+      "domain_resolver": "dns-via-vless-tcp",
+      "servers": [
+       {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+       {"network":"tcp","server":"198.51.100.51","server_port":443},
+       {"network":"udp","server":"backup.example.test","server_port":1195}
+      ],
+      "tag": "p-ovpn-mixed-remotes",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9090","secret":"synthetic-secret"}},
+    "inbounds": [
+     {
+      "address": ["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+     }
+    ],
+    "log": {"level":"info","output":"C:\\ProgramData\\xsecure\\sing-box.log","timestamp":true},
+    "outbounds": [
+     {
+      "default": "p-ovpn-udp",
+      "outbounds": ["p-ovpn-udp","p-ovpn-mixed-remotes"],
+      "tag": "proxy",
+      "type": "selector"
+     },
+     {
+      "server": "vless-tcp.example.test",
+      "server_port": 443,
+      "tag": "via-vless-tcp",
+      "type": "vless",
+      "uuid": "11111111-2222-3333-4444-555555555555"
+     },
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {
+     "auto_detect_interface": true,
+     "default_domain_resolver": "local",
+     "final": "proxy",
+     "find_process": true,
+     "rule_set": [
+      {
+       "download_detour": "proxy",
+       "format": "binary",
+       "tag": "geoip-ir",
+       "type": "remote",
+       "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ir.srs"
+      }
+     ],
+     "rules": [
+      {"action":"sniff"},
+      {"action":"hijack-dns","protocol":"dns"},
+      {"action":"reject","network":"udp","port":443},
+      {"domain":["vless-tcp.example.test"],"outbound":"direct"},
+      {"outbound":"direct","process_name":["app.exe"]},
+      {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"direct"},
+      {"outbound":"direct","rule_set":["geoip-ir"]},
+      {"ip_is_private":true,"outbound":"direct"}
+     ]
+    }
+   }
+  },
+  "urltest": {
+   "ok": {
+    "dns": {"servers":[{"tag":"local","type":"local"}]},
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+      "tag": "p-ovpn-udp",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "server"
+      },
+      "type": "openvpn-client"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [{"network":"tcp","server":"ovpn-tcp.example.test","server_port":443}],
+      "tag": "p-ovpn-tcp",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "servers": [
+       {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+       {"network":"tcp","server":"198.51.100.51","server_port":443},
+       {"network":"udp","server":"backup.example.test","server_port":1195}
+      ],
+      "tag": "p-ovpn-mixed-remotes",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9091","secret":"synthetic-secret"}},
+    "inbounds": [],
+    "log": {"level":"info","output":"urltest.log","timestamp":true},
+    "outbounds": [{"tag":"direct","type":"direct"}],
+    "route": {"default_domain_resolver":"local","final":"direct"}
+   }
+  },
+  "urltest_via": {
+   "ok": {
+    "dns": {
+     "servers": [
+      {"tag":"local","type":"local"},
+      {
+       "detour": "via-vless-tcp",
+       "path": "/dns-query",
+       "server": "1.1.1.1",
+       "tag": "dns-via-vless-tcp",
+       "type": "https"
+      }
+     ]
+    },
+    "endpoints": [
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "detour": "via-vless-tcp",
+      "domain_resolver": "dns-via-vless-tcp",
+      "servers": [{"network":"udp","server":"ovpn-udp.example.test","server_port":1194}],
+      "tag": "p-ovpn-udp",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "server"
+      },
+      "type": "openvpn-client"
+     },
+     {
+      "data_ciphers": ["AES-256-GCM","AES-128-GCM","CHACHA20-POLY1305"],
+      "detour": "via-vless-tcp",
+      "domain_resolver": "dns-via-vless-tcp",
+      "servers": [
+       {"network":"udp","server":"ovpn-mixed-remotes.example.test","server_port":1194},
+       {"network":"tcp","server":"198.51.100.51","server_port":443},
+       {"network":"udp","server":"backup.example.test","server_port":1195}
+      ],
+      "tag": "p-ovpn-mixed-remotes",
+      "tls": {
+       "certificate": "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNh\n-----END CERTIFICATE-----\n",
+       "remote_certificate_tls": "none"
+      },
+      "type": "openvpn-client"
+     }
+    ],
+    "experimental": {"clash_api":{"external_controller":"127.0.0.1:9091","secret":"synthetic-secret"}},
+    "inbounds": [],
+    "log": {"level":"info","output":"urltest.log","timestamp":true},
+    "outbounds": [
+     {
+      "server": "vless-tcp.example.test",
+      "server_port": 443,
+      "tag": "via-vless-tcp",
+      "type": "vless",
+      "uuid": "11111111-2222-3333-4444-555555555555"
+     },
+     {"tag":"direct","type":"direct"}
+    ],
+    "route": {"default_domain_resolver":"local","final":"direct"}
+   }
+  }
+ },
+ "parse_many": {
+  "openvpn_link": {
+   "errors": [],
+   "profiles": [
+    {
+     "name": "linked",
+     "port": 443,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto tcp\nremote link.example.test 443\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "password": "pw",
+       "prefer_dco": false,
+       "proto": "tcp",
+       "username": "alice"
+      }
+     },
+     "server": "link.example.test"
+    }
+   ]
+  },
+  "openvpn_link_minimal": {
+   "errors": [],
+   "profiles": [
+    {
+     "name": "link.example.test:1194",
+     "port": 1194,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto udp\nremote link.example.test 1194\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
+       "prefer_dco": true,
+       "proto": "udp"
+      }
+     },
+     "server": "link.example.test"
+    }
+   ]
+  },
+  "ovpn_text": {
+   "errors": [],
+   "profiles": [
+    {
+     "name": "OpenVPN",
+     "port": 443,
+     "protocol": {
+      "OpenVpn": {
+       "ovpn_config": "client\ndev tun\nproto tcp\nremote conf.example.test 443\n<ca>\nQ0E=\n</ca>\nauth-user-pass",
+       "password": "synthetic-pw",
+       "prefer_dco": true,
+       "proto": "tcp",
+       "username": "alice"
+      }
+     },
+     "server": "conf.example.test"
+    }
+   ]
+  }
+ },
+ "split_modes": {
+  "ovpn-mixed-remotes include_tun": {
+   "ok": {
+    "dns": {
+     "final": "local",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["ovpn-mixed-remotes.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"remote"},
+      {"action":"route","domain_suffix":["example.net"],"server":"remote"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "final": "direct",
+    "route": [
+     {"action":"sniff"},
+     {"action":"hijack-dns","protocol":"dns"},
+     {"action":"reject","network":"udp","port":443},
+     {"domain":["ovpn-mixed-remotes.example.test"],"outbound":"direct"},
+     {"outbound":"proxy","process_name":["app.exe"]},
+     {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"proxy"},
+     {"outbound":"proxy","rule_set":["geoip-ir"]},
+     {"ip_is_private":true,"outbound":"direct"}
+    ]
+   }
+  },
+  "ovpn-mixed-remotes off_system_proxy": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [{"action":"route","domain":["ovpn-mixed-remotes.example.test"],"server":"local"}],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "final": "proxy",
+    "route": [
+     {"action":"sniff"},
+     {"action":"hijack-dns","protocol":"dns"},
+     {"domain":["ovpn-mixed-remotes.example.test"],"outbound":"direct"},
+     {"ip_is_private":true,"outbound":"direct"}
+    ]
+   }
+  },
+  "ovpn-route-nopull include_tun": {
+   "ok": {
+    "dns": {
+     "final": "local",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["ovpn-route-nopull.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"remote"},
+      {"action":"route","domain_suffix":["example.net"],"server":"remote"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "final": "direct",
+    "route": [
+     {"action":"sniff"},
+     {"action":"hijack-dns","protocol":"dns"},
+     {"action":"reject","network":"udp","port":443},
+     {"domain":["ovpn-route-nopull.example.test"],"outbound":"direct"},
+     {"outbound":"proxy","process_name":["app.exe"]},
+     {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"proxy"},
+     {"outbound":"proxy","rule_set":["geoip-ir"]},
+     {"ip_is_private":true,"outbound":"direct"}
+    ]
+   }
+  },
+  "ovpn-route-nopull off_system_proxy": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [{"action":"route","domain":["ovpn-route-nopull.example.test"],"server":"local"}],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "final": "proxy",
+    "route": [
+     {"action":"sniff"},
+     {"action":"hijack-dns","protocol":"dns"},
+     {"domain":["ovpn-route-nopull.example.test"],"outbound":"direct"},
+     {"ip_is_private":true,"outbound":"direct"}
+    ]
+   }
+  },
+  "ovpn-udp include_tun": {
+   "ok": {
+    "dns": {
+     "final": "local",
+     "independent_cache": true,
+     "rules": [
+      {"action":"route","domain":["ovpn-udp.example.test"],"server":"local"},
+      {"action":"route","process_name":["app.exe"],"server":"remote"},
+      {"action":"route","domain_suffix":["example.net"],"server":"remote"}
+     ],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "final": "direct",
+    "route": [
+     {"action":"sniff"},
+     {"action":"hijack-dns","protocol":"dns"},
+     {"action":"reject","network":"udp","port":443},
+     {"domain":["ovpn-udp.example.test"],"outbound":"direct"},
+     {"outbound":"proxy","process_name":["app.exe"]},
+     {"domain_suffix":["example.net"],"ip_cidr":["192.0.2.0/24"],"outbound":"proxy"},
+     {"outbound":"proxy","rule_set":["geoip-ir"]},
+     {"ip_is_private":true,"outbound":"direct"}
+    ]
+   }
+  },
+  "ovpn-udp off_system_proxy": {
+   "ok": {
+    "dns": {
+     "final": "remote",
+     "independent_cache": true,
+     "rules": [{"action":"route","domain":["ovpn-udp.example.test"],"server":"local"}],
+     "servers": [
+      {"detour":"proxy","path":"/dns-query","server":"1.1.1.1","tag":"remote","type":"https"},
+      {"tag":"local","type":"local"}
+     ]
+    },
+    "final": "proxy",
+    "route": [
+     {"action":"sniff"},
+     {"action":"hijack-dns","protocol":"dns"},
+     {"domain":["ovpn-udp.example.test"],"outbound":"direct"},
+     {"ip_is_private":true,"outbound":"direct"}
+    ]
+   }
+  }
+ }
+}
