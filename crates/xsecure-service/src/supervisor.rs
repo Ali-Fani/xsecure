@@ -410,9 +410,7 @@ fn add_entry_bridge(
     remote_dns: &str,
 ) -> Result<(), String> {
     if let Some((bridge, entry)) = bridge.zip(entry) {
-        let resolver = matches!(entry.profile.protocol, xsecure_core::Protocol::WireGuard { .. }
-            | xsecure_core::Protocol::OpenVpn { .. } | xsecure_core::Protocol::OpenConnect { .. })
-            .then_some((remote_dns, entry.profile.supports_udp()));
+        let resolver = entry.profile.is_ip_tunnel().then_some((remote_dns, entry.profile.supports_udp()));
         add_proxy_inbound(cfg, "entry-bridge", &format!("via-{}", entry.id), bridge, resolver)
             .map_err(|e| e.to_string())?;
     }
