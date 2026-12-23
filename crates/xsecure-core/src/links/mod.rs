@@ -601,7 +601,7 @@ pub(crate) fn ikev2_link(s: &str) -> Res<Profile> {
     }))
 }
 
-fn validate_clean_field(s: &str, what: &'static str) -> Res<String> {
+pub(crate) fn validate_clean_field(s: &str, what: &'static str) -> Res<String> {
     if s.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'')) {
         return Err(LinkError::BadValue(what));
     }

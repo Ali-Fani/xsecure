@@ -7,7 +7,7 @@ use crate::singbox::{outbound, sidecar_direct_hosts, xray_transport_needs_udp};
 use crate::{
     BuildError, EngineKind, LinkError, Profile, Protocol, SidecarKind, parse_link, to_link,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 mod ikev2;
 mod openconnect;
@@ -21,6 +21,8 @@ mod tor;
 mod v2ray;
 mod wireguard;
 
+#[cfg(test)]
+mod edge_tests;
 #[cfg(test)]
 mod tests;
 
@@ -204,6 +206,65 @@ fn check_edit_fields(profile: &Profile) -> Result<&str, LinkError> {
         return Err(LinkError::BadValue("server"));
     }
     Ok(name)
+}
+
+/// Strict edit check for every protocol except OpenVPN: the profile must survive its own link.
+fn check_round_trip(driver: &dyn Driver, profile: &Profile) -> Result<Profile, LinkError> {
+    check_edit_fields(profile)?;
+    let link = driver.export(profile);
+    let full = link.trim();
+    let (scheme, rest) = full
+        .split_once("://")
+        .ok_or(LinkError::BadValue("server settings"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let parsed = driver.parse(LinkInput {
+        scheme: &scheme,
+        full,
+        rest,
+    })?;
+    if parsed != *profile {
+        return Err(LinkError::BadValue("server settings"));
+    }
+    Ok(profile.clone())
+}
+
+/// Every `native` starts here: an empty server is reported before any other build error.
+fn require_server(profile: &Profile) -> Result<(), BuildError> {
+    if profile.server.is_empty() {
+        return Err(BuildError::Empty("profile server"));
+    }
+    Ok(())
+}
+
+/// Fields common to all sing-box outbounds. Endpoints have another shape and only use
+/// [`require_server`].
+fn native_outbound(
+    profile: &Profile,
+    tag: &str,
+    kind: &str,
+) -> Result<Map<String, Value>, BuildError> {
+    require_server(profile)?;
+    let mut out = Map::new();
+    out.insert("type".into(), json!(kind));
+    out.insert("tag".into(), json!(tag));
+    out.insert("server".into(), json!(profile.server));
+    out.insert("server_port".into(), json!(profile.port));
+    Ok(out)
+}
+
+/// Upstream hosts of a protocol that only dials `profile.server`.
+fn server_hosts<'a>(profile: &'a Profile, native: Option<&Native>) -> Vec<&'a str> {
+    if native.is_none() && profile.server.is_empty() {
+        return Vec::new();
+    }
+    vec![profile.server.as_str()]
+}
+
+/// A driver was called with another protocol's profile. Unreachable through [`driver`];
+/// never include the profile in the message.
+#[cold]
+fn mismatch(name: &'static str) -> ! {
+    unreachable!("{name} driver received another protocol")
 }
 
 struct Legacy {
