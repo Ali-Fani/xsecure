@@ -32,8 +32,9 @@ pub use sidecar::{
     build_tor_config, build_xray_config, build_xray_hub_config,
 };
 pub use singbox::{
-    BuildError, BuildOptions, ConnectMode, ProbeInbound, RuleSetUrls, SidecarEndpoint, TUN_NAME, TunStack, build_config,
+    BuildError, BuildOptions, ConnectMode, FirstHop, ProbeInbound, RuleSetUrls, SidecarEndpoint, TUN_NAME, TunStack, build_config,
     build_group_config, build_link_config, build_probe_config, build_selector_config_with, build_urltest_config, build_urltest_config_with, build_user_rule_sets, validate_dns_url,
     validate_rule_set_template, validate_split, validate_tun_stack,
+    build_config_via, build_urltest_config_with_via, chain_supports_udp, validate_chain,
 };
 pub use split_tunnel::{AppMatch, AppRoute, DomainMatch, NamedGroup, RouteMatch, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel, match_host};

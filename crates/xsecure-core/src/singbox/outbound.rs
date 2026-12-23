@@ -13,6 +13,20 @@ pub(super) enum Proxy {
     Endpoint(Value),
 }
 
+impl Proxy {
+    pub(super) fn value(&self) -> &Value {
+        match self {
+            Self::Outbound(v) | Self::Endpoint(v) => v,
+        }
+    }
+
+    pub(super) fn value_mut(&mut self) -> &mut Value {
+        match self {
+            Self::Outbound(v) | Self::Endpoint(v) => v,
+        }
+    }
+}
+
 fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
     if let Some(v) = v {
         m.insert(k.into(), v);

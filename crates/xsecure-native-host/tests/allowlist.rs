@@ -59,6 +59,8 @@ fn method_allowlist_permits_only_safe_methods() {
     let denied = [
         "profiles.export",
         "profiles.remove",
+        "profiles.update",
+        "profiles.set_via",
         "settings.get",
         "settings.set",
         "routing.set",

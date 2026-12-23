@@ -3,7 +3,7 @@
 //! Runs sing-box (ADR 0001/0003): hash-checked exe, generated config, Job Object, health check.
 //! No user/profile string ever reaches a command line or a file path.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -21,7 +21,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_link_config, build_selector_config_with, build_urltest_config_with, build_user_rule_sets,
+    BuildOptions, ConnectMode, FirstHop, RuleSetUrls, TUN_NAME, build_config, build_config_via, build_link_config,
+    build_selector_config_with, build_urltest_config_with_via, build_user_rule_sets,
 };
 use xsecure_core::{EngineKind, Profile, SidecarKind, SplitMode, SplitTunnel};
 
@@ -81,12 +82,13 @@ pub enum EngineState {
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    Single(Box<Profile>),
+    Single(Box<Profile>, Option<Box<Profile>>),
     /// Mounts multiple native `SingBox` profiles in a `selector` outbound group for `< 50 ms`
     /// live hot-switching via Clash API `PUT /proxies/proxy`.
     Selector {
         profiles: Vec<(String, Profile)>,
         active_id: String,
+        first_hops: BTreeMap<String, FirstHop>,
     },
 }
 
@@ -709,6 +711,10 @@ impl Supervisor {
         &self.selector_ids
     }
 
+    pub(crate) fn invalidate_selector(&mut self) {
+        self.selector_ids.clear();
+    }
+
     /// Hot-switches the active outbound inside a `selector` group via Clash API `PUT /proxies/proxy`.
     /// Optionally flushes stale connections (`DELETE /connections`).
     pub fn switch_selector(&self, profile_id: &str, flush_connections: bool) -> Result<(), String> {
@@ -788,7 +794,7 @@ impl Supervisor {
         run_dir: &Path,
     ) -> Result<Self, String> {
         Self::start_with(
-            &Target::Single(Box::new(profile.clone())),
+            &Target::Single(Box::new(profile.clone()), None),
             split,
             &StartOptions {
                 mode,
@@ -895,14 +901,14 @@ impl Supervisor {
 
         let mut selector: Vec<(&str, &Profile)> = match target {
             Target::Selector { profiles, .. } => profiles.iter().map(|(id, p)| (id.as_str(), p)).collect(),
-            Target::Single(_) => Vec::new(),
+            Target::Single(..) => Vec::new(),
         };
         let (job, sidecar) = if let Some((j, sc)) = prestarted {
             (j, Some(sc))
         } else {
             let job = Arc::new(new_job()?);
             let sidecar = match target {
-                Target::Single(p) => match p.engine() {
+                Target::Single(p, _) => match p.engine() {
                     EngineKind::Sidecar(kind) => Some(Arc::new(RunningSidecar::start(
                         p,
                         kind,
@@ -934,7 +940,7 @@ impl Supervisor {
             (job, sidecar)
         };
         let link = match target {
-            Target::Single(p) if p.engine() == EngineKind::KernelTunnel => {
+            Target::Single(p, _) if p.engine() == EngineKind::KernelTunnel => {
                 if start_opts.mode != ConnectMode::Tun {
                     return Err("kernel tunnel engines (IKEv2) only support TUN mode".into());
                 }
@@ -957,7 +963,7 @@ impl Supervisor {
             clash_api_secret: secret.clone(),
             mixed_port,
             log_path: run_dir.join("sing-box.log").to_string_lossy().into_owned(),
-            sidecar: sidecar.as_ref().filter(|_| matches!(target, Target::Single(_))).map(|s| s.endpoint()),
+            sidecar: sidecar.as_ref().filter(|_| matches!(target, Target::Single(..))).map(|s| s.endpoint()),
             sidecar_binaries: sidecar.as_ref().map_or_else(Vec::new, |s| s.binary_paths_strings()),
             remote_dns: start_opts.remote_dns.clone(),
             local_dns: start_opts.local_dns.clone(),
@@ -976,18 +982,21 @@ impl Supervisor {
             Target::Selector { active_id, .. } => {
                 selector_ids.iter().find(|id| *id == active_id).or_else(|| selector_ids.first()).cloned()
             }
-            Target::Single(_) => None,
+            Target::Single(..) => None,
         };
         let selected = Arc::new(Mutex::new(active.clone()));
         let cfg = match target {
-            Target::Single(p) => match &link {
+            Target::Single(p, via) => match &link {
                 Some((link, server_ips)) => {
                     build_link_config(&p.server, server_ips, link.adapter_name(), link.has_ipv6(), split, &opts)
                 }
-                None => build_config(p, split, &opts),
+                None => match via {
+                    Some(first) => build_config_via(p, first, split, &opts),
+                    None => build_config(p, split, &opts),
+                },
             },
-            Target::Selector { .. } => {
-                build_selector_config_with(&selector, active.as_deref().unwrap_or_default(), split, &opts, &members)
+            Target::Selector { first_hops, .. } => {
+                build_selector_config_with(&selector, active.as_deref().unwrap_or_default(), split, &opts, &members, first_hops)
             }
         }
         .map_err(|e| format!("{e}"))?;
@@ -1094,6 +1103,9 @@ impl Supervisor {
     #[allow(clippy::type_complexity)]
     pub fn urltest(
         profiles: &[(String, Profile)],
+        first_hops: &BTreeMap<String, FirstHop>,
+        remote_dns: &str,
+        probe_url: &str,
         engine_dir: &Path,
         run_dir: &Path,
     ) -> Result<Vec<(String, Result<u32, String>)>, String> {
@@ -1127,7 +1139,8 @@ impl Supervisor {
             return Ok(failed);
         }
         let engine = TempEngine::spawn("urltest", engine_dir, run_dir, |clash_port, secret, log_path| {
-            build_urltest_config_with(&refs, clash_port, secret, log_path, &members).map_err(|e| e.to_string())
+            build_urltest_config_with_via(&refs, clash_port, secret, log_path, &members, first_hops, remote_dns)
+                .map_err(|e| e.to_string())
         })?;
         let (clash_port, secret) = (engine.clash_port, engine.secret.clone());
 
@@ -1140,7 +1153,7 @@ impl Supervisor {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| {
-                    probe_worker(&clash, &ids, &next, "https://www.gstatic.com/generate_204", |i, res| {
+                    probe_worker(&clash, &ids, &next, probe_url, |i, res| {
                         *lock_or_recover(&slots[i]) = Some(res);
                         true
                     });

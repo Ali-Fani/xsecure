@@ -384,7 +384,11 @@ impl Profile {
 
     /// Whether this profile's underlying transport/sidecar supports UDP forwarding.
     pub fn supports_udp(&self) -> bool {
-        !matches!(&self.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. })
+        !matches!(
+            &self.protocol,
+            Protocol::Tor { .. } | Protocol::Psiphon { .. } | Protocol::Http { .. }
+                | Protocol::Ssh { .. } | Protocol::ShadowTls { .. }
+        )
     }
 
     /// Whether starting an engine with this profile logs in to the server straight away. Such

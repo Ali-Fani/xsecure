@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Connect through a first server with supported sing-box profiles in proxy or TUN mode.
 - View and edit any server's settings from its card. Secrets stay hidden until you reveal them; subscription servers are saved as a copy.
 - IKEv2 form in Add VPN, and `.ovpn` import from both file pickers and the drop zone.
 - A sign-in prompt when an imported `.ovpn` file needs a username and password.

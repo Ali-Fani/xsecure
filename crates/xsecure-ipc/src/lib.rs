@@ -137,6 +137,8 @@ pub struct ProfileSummary {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     #[serde(default)]
     pub tcp_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,6 +189,20 @@ pub struct UpdateProfileParams {
     /// Save as a new server and leave the original as it is.
     #[serde(default)]
     pub as_copy: bool,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetViaParams {
+    pub id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(schema_with = "nullable_via_schema"))]
+    pub via: Option<String>,
+}
+
+#[cfg(feature = "schema")]
+fn nullable_via_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": ["string", "null"]})
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -651,6 +667,7 @@ pub fn schema() -> Value {
             "profiles.export": m(s::<IdParams>(), s::<ExportResult>()),
             "profiles.get": m(s::<IdParams>(), s::<ProfileDetail>()),
             "profiles.update": m(s::<UpdateProfileParams>(), s::<IdParams>()),
+            "profiles.set_via": m(s::<SetViaParams>(), s::<IdParams>()),
             "routing.list": m(s::<Empty>(), s::<RoutingSet>()),
             "routing.set": m(s::<RoutingSet>(), s::<ApplyResult>()),
             "routing.upsert": m(s::<RoutingProfile>(), s::<ApplyResult>()),

@@ -251,7 +251,7 @@ fn check_refs(name: &str, cfg: &Value) {
             must(&sets, t, "rule_set");
         }
     };
-    for r in cfg["route"]["rules"].as_array().unwrap() {
+    for r in cfg["route"]["rules"].as_array().into_iter().flatten() {
         if !r["outbound"].is_null() {
             must(&outs, &r["outbound"], "route outbound");
         }
@@ -262,16 +262,189 @@ fn check_refs(name: &str, cfg: &Value) {
         must(&dns_servers, &r["server"], "dns rule server");
         rule_sets(r);
     }
-    must(&dns_servers, &cfg["dns"]["final"], "dns.final");
+    if let Some(final_server) = cfg["dns"].get("final") {
+        must(&dns_servers, final_server, "dns.final");
+    }
+    if let Some(resolver) = cfg["route"].get("default_domain_resolver") {
+        must(&dns_servers, resolver, "route.default_domain_resolver");
+    }
     for s in cfg["dns"]["servers"].as_array().unwrap() {
         if !s["detour"].is_null() {
             must(&outs, &s["detour"], "dns detour");
+        }
+        if let Some(resolver) = s.get("domain_resolver") {
+            must(&dns_servers, resolver, "dns domain resolver");
+        }
+    }
+    let tagged = |key| cfg[key].as_array().into_iter().flatten();
+    for outbound in tagged("outbounds").chain(tagged("endpoints")) {
+        if let Some(detour) = outbound.get("detour") {
+            must(&outs, detour, "outbound detour");
+        }
+        for member in outbound["outbounds"].as_array().into_iter().flatten() {
+            must(&outs, member, "group member");
+        }
+        if let Some(default) = outbound.get("default") {
+            must(&outs, default, "group default");
+        }
+        if let Some(resolver) = outbound.get("domain_resolver") {
+            must(&dns_servers, resolver, "outbound domain resolver");
         }
     }
     for s in cfg["route"]["rule_set"].as_array().into_iter().flatten() {
         if s["type"] == "remote" {
             must(&outs, &s["download_detour"], "download_detour");
         }
+    }
+}
+
+fn check_chain_config(name: &str, cfg: &Value, bin: Option<&std::ffi::OsStr>) {
+    check_refs(name, cfg);
+    let Some(bin) = bin else { return };
+    let path = std::env::temp_dir().join(format!("xsecure-check-chain-{}-{name}.json", std::process::id()));
+    std::fs::write(&path, serde_json::to_vec(cfg).unwrap()).unwrap();
+    let result = std::process::Command::new(bin).arg("check").arg("-c").arg(&path).output().unwrap();
+    let _ = std::fs::remove_file(path);
+    assert!(result.status.success(), "{name}: sing-box check failed: {}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn chains_resolve_references_and_bypass_only_first_hops() {
+    use std::collections::BTreeMap;
+
+    let exit = parse_link("socks5://exit.example:1080").unwrap();
+    let first = parse_link("http://first.example:3128").unwrap();
+    let extra = parse_link("socks5://192.0.2.3:1080").unwrap();
+    let hop = FirstHop { id: "first".into(), profile: first.clone() };
+    let first_hops = BTreeMap::from([("exit".into(), hop.clone())]);
+    let profiles = [("exit", &exit), ("extra", &extra)];
+    let split = split(SplitMode::Off);
+    let bin = singbox_bin();
+    for (mode, label) in [(ConnectMode::Tun, "tun"), (ConnectMode::SystemProxy, "proxy")] {
+        let mut opts = opts(mode);
+        opts.remote_dns = "udp://192.0.2.42".into();
+        let single = build_config_via(&exit, &first, &split, &opts).unwrap();
+        assert_eq!(single["outbounds"][0]["detour"], "via");
+        assert_eq!(single["outbounds"][0]["network"], "tcp");
+        assert_eq!(single["dns"]["servers"][0]["type"], "tcp");
+        let selector =
+            build_selector_config_with(&profiles, "exit", &split, &opts, &BTreeMap::new(), &first_hops).unwrap();
+        assert_eq!(selector["outbounds"][0]["outbounds"], serde_json::json!(["p-exit", "p-extra"]));
+        assert_eq!(selector["outbounds"][1]["detour"], "via-first");
+        for (kind, cfg) in [("single", single), ("selector", selector)] {
+            assert!(cfg["route"]["rules"].to_string().contains("first.example"));
+            assert!(cfg["dns"]["rules"].to_string().contains("first.example"));
+            assert!(!cfg["route"]["rules"].to_string().contains("exit.example"));
+            assert!(!cfg["dns"]["rules"].to_string().contains("exit.example"));
+            check_chain_config(&format!("{label}-{kind}"), &cfg, bin.as_deref());
+        }
+    }
+    let cfg = build_urltest_config_with_via(&profiles, 19090, "s", "l.log", &BTreeMap::new(), &first_hops, "1.1.1.1").unwrap();
+    assert_eq!(cfg["outbounds"][0]["detour"], "via-first");
+    check_chain_config("urltest", &cfg, bin.as_deref());
+
+    let first_hops = BTreeMap::from([("exit".into(), hop.clone()), ("extra".into(), hop)]);
+    let profiles = [("first", &first), ("exit", &exit), ("extra", &extra)];
+    let cfg = build_selector_config_with(
+        &profiles, "first", &split, &opts(ConnectMode::Tun), &BTreeMap::new(), &first_hops,
+    ).unwrap();
+    assert_eq!(cfg["outbounds"][0]["outbounds"], serde_json::json!(["p-first", "p-exit", "p-extra"]));
+    assert_eq!(cfg["outbounds"][1]["outbounds"], serde_json::json!(["via-first"]));
+    assert_eq!(cfg["outbounds"][2]["detour"], "via-first");
+    assert_eq!(cfg["outbounds"][3]["tag"], "via-first");
+    assert_eq!(cfg["outbounds"][4]["detour"], "via-first");
+    assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 6);
+    check_chain_config("shared-first-hop", &cfg, bin.as_deref());
+}
+
+#[test]
+fn native_chain_protocols_work_in_both_positions() {
+    let socks = parse_link("socks5://first.example:1080").unwrap();
+    let http = parse_link("http://first.example:3128").unwrap();
+    let profiles = parse_many(concat!(
+        "vless://11111111-2222-3333-4444-555555555555@exit.example:443\n",
+        "vless://11111111-2222-3333-4444-555555555555@exit.example:443?security=tls&type=quic\n",
+        "trojan://pw@exit.example:443?sni=exit.example\n",
+        "ss://YWVzLTEyOC1nY206cHc@exit.example:443\n",
+        "hysteria://exit.example:443?upmbps=20&downmbps=100\n",
+        "hysteria2://pw@exit.example:443\n",
+        "tuic://11111111-2222-3333-4444-555555555555:pw@exit.example:443\n",
+        "ssh://user:pw@exit.example:22\n",
+        "anytls://pw@exit.example:443?sni=exit.example\n",
+        "http://exit.example:3128\n",
+        "socks5://exit.example:1080\n",
+    ));
+    assert!(profiles.1.is_empty(), "{:?}", profiles.1);
+    let mut profiles = profiles.0;
+    profiles.push(profile(
+        "exit.example",
+        Protocol::Vmess {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            alter_id: 0,
+            cipher: "auto".into(),
+            security: Security::None,
+            transport: Transport::Tcp,
+            mux: false,
+            fragment: None,
+        },
+    ));
+    profiles.push(profile(
+        "exit.example",
+        Protocol::WireGuard {
+            private_key: "cHJpdmF0ZQ==".into(),
+            peer_public_key: "cHVibGlj".into(),
+            pre_shared_key: None,
+            local_addresses: vec!["10.8.0.2/32".into()],
+            mtu: Some(1280),
+            reserved: None,
+        },
+    ));
+    let tcp_ovpn = parse_openvpn_conf(&format!("client\nremote vpn.example 443 tcp\n<ca>\n{TEST_CA}\n</ca>\n"), "tcp").unwrap();
+    let mixed_ovpn = parse_openvpn_conf(
+        &format!("client\nproto tcp-client\nremote vpn.example 443 tcp\nremote 198.51.100.55 1194 udp\n<ca>\n{TEST_CA}\n</ca>\n"),
+        "mixed",
+    ).unwrap();
+    profiles.push(tcp_ovpn.clone());
+    profiles.push(mixed_ovpn.clone());
+    let oc = parse_link("openconnect://user:pw@exit.example:443").unwrap();
+    profiles.push(oc.clone());
+
+    let split = split(SplitMode::Off);
+    let opts = opts(ConnectMode::Tun);
+    let bin = singbox_bin();
+    for (i, p) in profiles.iter().enumerate() {
+        for (role, exit, first) in [("exit", p, &socks), ("hop", &socks, p)] {
+            let cfg = build_config_via(exit, first, &split, &opts).unwrap();
+            check_chain_config(&format!("{i}-{}-{role}", p.protocol_name()), &cfg, bin.as_deref());
+        }
+    }
+    for p in &profiles {
+        let udp = matches!(
+            p.protocol,
+            Protocol::Vless { transport: Transport::Quic, .. } | Protocol::Hysteria { .. }
+                | Protocol::Hysteria2 { .. } | Protocol::Tuic { .. } | Protocol::WireGuard { .. }
+        ) || p == &mixed_ovpn;
+        assert_eq!(validate_chain(p, &http).is_err(), udp, "{}", p.protocol_name());
+    }
+    assert!(validate_chain(&tcp_ovpn, &http).is_ok());
+    let cfg = build_config_via(&oc, &http, &split, &opts).unwrap();
+    assert_eq!(cfg["endpoints"][0]["no_udp"], true);
+    assert_eq!(cfg["endpoints"][0]["domain_resolver"], "dns-via");
+    assert_eq!(cfg["dns"]["servers"][2]["detour"], "via");
+    check_chain_config("openconnect-via-http", &cfg, bin.as_deref());
+    let cfg = build_config_via(&socks, &mixed_ovpn, &split, &opts).unwrap();
+    assert!(cfg["route"]["rules"].to_string().contains("198.51.100.55/32"));
+    assert!(cfg["dns"]["rules"].to_string().contains("vpn.example"));
+
+    for unsupported in [
+        "shadowtls://pw@exit.example:443?version=3&sni=exit.example",
+        "naive+quic://u:p@exit.example",
+        "ikev2://u:p@exit.example",
+        "vless://11111111-2222-3333-4444-555555555555@exit.example:443?type=xhttp",
+    ] {
+        let p = parse_link(unsupported).unwrap();
+        assert!(validate_chain(&p, &socks).is_err(), "{unsupported}");
+        assert!(validate_chain(&socks, &p).is_err(), "{unsupported}");
     }
 }
 

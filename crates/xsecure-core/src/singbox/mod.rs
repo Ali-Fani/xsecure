@@ -78,6 +78,12 @@ pub struct SidecarEndpoint {
     pub udp: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct FirstHop {
+    pub id: String,
+    pub profile: Profile,
+}
+
 /// URL templates; `{name}` is replaced by the country code / geosite name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSetUrls {
@@ -228,6 +234,18 @@ fn dns_server_with_resolver(spec: &str, tag: &str, detour: Option<&str>, domain_
 
 fn dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Result<Value, BuildError> {
     dns_server_with_resolver(spec, tag, detour, detour.map(|_| "local"))
+}
+
+fn chained_dns_server(spec: &str, tag: &str, detour: &str, udp: bool) -> Result<Value, BuildError> {
+    let mut server = dns_server(spec, tag, Some(detour))?;
+    if !udp {
+        match server["type"].as_str() {
+            Some("udp") => server["type"] = json!("tcp"),
+            Some("quic") => server["type"] = json!("tls"),
+            _ => {}
+        }
+    }
+    Ok(server)
 }
 
 /// Validate a DNS server URL/host without building a full sing-box config.
@@ -476,6 +494,18 @@ fn build_with_proxies(
     opts: &BuildOptions,
     udp_proxy: bool,
 ) -> Result<Value, BuildError> {
+    build_with_chain_dns(server_hosts, proxies, split, opts, udp_proxy, Vec::new(), true)
+}
+
+fn build_with_chain_dns(
+    server_hosts: &[&str],
+    proxies: Vec<Proxy>,
+    split: &SplitTunnel,
+    opts: &BuildOptions,
+    udp_proxy: bool,
+    chain_dns: Vec<Value>,
+    udp_dns: bool,
+) -> Result<Value, BuildError> {
     let m = collect(split)?;
 
     // Inbound.
@@ -666,10 +696,11 @@ fn build_with_proxies(
         Some(spec) => dns_server_with_resolver(spec, "local", None, Some("local-bootstrap"))?,
         None => json!({"type": "local", "tag": "local"}),
     };
-    let mut servers = vec![dns_server(&opts.remote_dns, "remote", Some("proxy"))?, local];
+    let mut servers = vec![chained_dns_server(&opts.remote_dns, "remote", "proxy", udp_dns)?, local];
     if servers[1].get("domain_resolver").is_some() {
         servers.push(json!({"type": "local", "tag": "local-bootstrap"}));
     }
+    servers.extend(chain_dns);
     let mut dns_rules = vec![];
     let mut dns_act = |fields: Value, server: &str| {
         let mut r = fields;
@@ -814,6 +845,147 @@ fn group_member(
     }
 }
 
+/// Whether clients can send UDP through this pair. SOCKS5 and non-multiplexed
+/// Shadowsocks need UDP on their outer dialer to relay UDP traffic.
+pub fn chain_supports_udp(exit: &Profile, first: &Profile) -> bool {
+    exit.supports_udp()
+        && (first.supports_udp()
+            || !matches!(exit.protocol, Protocol::Socks { .. } | Protocol::Shadowsocks { mux: false, .. }))
+}
+
+/// Validate the capabilities of a two-hop connection without exposing profile data in errors.
+pub fn validate_chain(exit: &Profile, first: &Profile) -> Result<(), BuildError> {
+    chain_proxies(exit, first, "proxy", "via").map(|_| ())
+}
+
+fn chain_proxies(exit: &Profile, first: &Profile, exit_tag: &str, first_tag: &str) -> Result<(Proxy, Proxy), BuildError> {
+    let build = |p: &Profile, tag, error| {
+        if p.kind() != ProtocolKind::SingBox || matches!(p.protocol, Protocol::ShadowTls { .. }) {
+            return Err(BuildError::Unsupported(error));
+        }
+        outbound::build_tagged(p, tag).map_err(|_| BuildError::Unsupported(error))
+    };
+    let mut exit_proxy = build(exit, exit_tag, "this server protocol cannot be chained")?;
+    let first_proxy = build(first, first_tag, "this server protocol cannot act as a first hop")?;
+    let exit_json = exit_proxy.value_mut();
+    let needs_udp = matches!(
+        exit.protocol,
+        Protocol::Hysteria { .. } | Protocol::Hysteria2 { .. } | Protocol::Tuic { .. } | Protocol::WireGuard { .. }
+    ) || exit_json["transport"]["type"] == "quic"
+        || exit_json["servers"].as_array().is_some_and(|servers| servers.iter().any(|s| s["network"] == "udp"));
+    if needs_udp && !first.supports_udp() {
+        return Err(BuildError::Unsupported("this server needs a first hop that supports UDP"));
+    }
+    exit_json["detour"] = json!(first_tag);
+    if matches!(exit.protocol, Protocol::OpenConnect { .. }) {
+        // Keep OpenConnect's secondary DTLS/ESP channel off when using a proxy dialer.
+        exit_json["no_udp"] = json!(true);
+    }
+    if !chain_supports_udp(exit, first)
+        && matches!(exit.protocol, Protocol::Socks { .. } | Protocol::Shadowsocks { .. })
+    {
+        exit_json["network"] = json!("tcp");
+    }
+    Ok((exit_proxy, first_proxy))
+}
+
+fn native_hosts<'a>(profile: &'a Profile, proxy: &'a Proxy) -> Vec<&'a str> {
+    if matches!(profile.protocol, Protocol::OpenVpn { .. }) {
+        return proxy.value()["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["server"].as_str())
+            .collect();
+    }
+    vec![profile.server.as_str()]
+}
+
+fn build_chain(
+    exit: &Profile,
+    first: &Profile,
+    exit_tag: &str,
+    first_tag: &str,
+    remote_dns: &str,
+    dns: &mut Vec<Value>,
+) -> Result<(Proxy, Proxy, Vec<String>), BuildError> {
+    let (mut exit_proxy, first_proxy) = chain_proxies(exit, first, exit_tag, first_tag)?;
+    // IP tunnel endpoints resolve hostnames themselves. Use an explicit resolver
+    // reached through the first hop so they never need to resolve the exit locally.
+    if (matches!(exit_proxy, Proxy::Endpoint(_)) || matches!(first_proxy, Proxy::Endpoint(_)))
+        && native_hosts(exit, &exit_proxy).iter().any(|h| h.parse::<IpAddr>().is_err())
+    {
+        let dns_tag = format!("dns-{first_tag}");
+        if !dns.iter().any(|s| s["tag"] == dns_tag) {
+            dns.push(chained_dns_server(remote_dns, &dns_tag, first_tag, first.supports_udp())?);
+        }
+        exit_proxy.value_mut()["domain_resolver"] = json!(dns_tag);
+    }
+    let direct = native_hosts(first, &first_proxy).into_iter().map(str::to_string).collect();
+    Ok((exit_proxy, first_proxy, direct))
+}
+
+struct GroupProxies {
+    proxies: Vec<Proxy>,
+    member_tags: Vec<String>,
+    direct_hosts: Vec<String>,
+    dns: Vec<Value>,
+    udp_proxy: bool,
+    udp_dns: bool,
+}
+
+fn build_group_members(
+    profiles: &[(&str, &Profile)],
+    sidecars: &BTreeMap<String, SidecarEndpoint>,
+    first_hops: &BTreeMap<String, FirstHop>,
+    remote_dns: &str,
+) -> Result<GroupProxies, BuildError> {
+    let hop_ids: BTreeSet<_> = profiles.iter().filter_map(|(id, _)| first_hops.get(*id).map(|h| h.id.as_str())).collect();
+    let mut group = GroupProxies {
+        proxies: Vec::with_capacity(profiles.len() + 1),
+        member_tags: Vec::with_capacity(profiles.len()),
+        direct_hosts: Vec::new(),
+        dns: Vec::new(),
+        udp_proxy: false,
+        udp_dns: true,
+    };
+    let mut built = BTreeSet::new();
+    for (id, p) in profiles {
+        non_empty(id, "profile id")?;
+        let tag = format!("p-{id}");
+        let udp = if let Some(first) = first_hops.get(*id) {
+            let first_tag = format!("via-{}", first.id);
+            let (exit, hop, direct) = build_chain(p, &first.profile, &tag, &first_tag, remote_dns, &mut group.dns)?;
+            group.proxies.push(exit);
+            if built.insert(&first.id) {
+                group.proxies.push(hop);
+                group.direct_hosts.extend(direct);
+            }
+            chain_supports_udp(p, &first.profile)
+        } else {
+            if hop_ids.contains(*id) {
+                // The profile is independently selectable. Reuse the same tunnel
+                // instance so a second session cannot displace the first hop.
+                group.proxies.push(Proxy::Outbound(json!({
+                    "type": "selector", "tag": tag, "outbounds": [format!("via-{id}")],
+                })));
+            } else {
+                group.proxies.push(group_member(id, p, &tag, sidecars)?);
+                if p.kind() == ProtocolKind::Sidecar {
+                    group.direct_hosts.extend(sidecar_direct_hosts(p).into_iter().map(str::to_string));
+                } else {
+                    group.direct_hosts.push(p.server.clone());
+                }
+            }
+            p.supports_udp()
+        };
+        group.udp_proxy |= udp;
+        group.udp_dns &= udp;
+        group.member_tags.push(tag);
+    }
+    Ok(group)
+}
+
 /// Direct hosts that a sidecar connects to upstream (keeps Windows DNS Client lookups & sockets loop-free).
 fn sidecar_direct_hosts(profile: &Profile) -> Vec<&str> {
     if matches!(&profile.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. }) {
@@ -853,8 +1025,22 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         }
         ProtocolKind::SingBox => outbound::build(profile)?,
     };
-    let servers: Vec<&str> = if sidecar { sidecar_direct_hosts(profile) } else { vec![profile.server.as_str()] };
+    let servers = if sidecar { sidecar_direct_hosts(profile) } else { vec![profile.server.as_str()] };
     build_with_proxies(&servers, vec![proxy], split, opts, udp_proxy)
+}
+
+/// A single exit whose transport uses the first hop instead of a direct dialer.
+pub fn build_config_via(
+    exit: &Profile,
+    first: &Profile,
+    split: &SplitTunnel,
+    opts: &BuildOptions,
+) -> Result<Value, BuildError> {
+    let mut dns = Vec::new();
+    let (exit_proxy, first_proxy, direct) = build_chain(exit, first, "proxy", "via", &opts.remote_dns, &mut dns)?;
+    let hosts: Vec<&str> = direct.iter().map(String::as_str).collect();
+    let udp = chain_supports_udp(exit, first);
+    build_with_chain_dns(&hosts, vec![exit_proxy, first_proxy], split, opts, udp, dns, udp)
 }
 
 /// Config for a server reached over a VPN link Windows already holds (IKEv2): `proxy` is a direct
@@ -930,55 +1116,38 @@ pub fn build_selector_config(
     split: &SplitTunnel,
     opts: &BuildOptions,
 ) -> Result<Value, BuildError> {
-    build_selector_config_with(profiles, default_id, split, opts, &BTreeMap::new())
+    build_selector_config_with(profiles, default_id, split, opts, &BTreeMap::new(), &BTreeMap::new())
 }
 
-/// [`build_selector_config`] whose group may also hold sidecar profiles, each reached through its
-/// endpoint in `sidecars` (keyed by profile id).
+/// [`build_selector_config`] with sidecar endpoints and first hops keyed by member profile id.
+/// A first hop used by a member gets a separate outbound tag and is omitted from the selector.
 pub fn build_selector_config_with(
     profiles: &[(&str, &Profile)],
     default_id: &str,
     split: &SplitTunnel,
     opts: &BuildOptions,
     sidecars: &BTreeMap<String, SidecarEndpoint>,
+    first_hops: &BTreeMap<String, FirstHop>,
 ) -> Result<Value, BuildError> {
     if profiles.is_empty() {
         return Err(BuildError::Empty("profiles"));
     }
     non_empty(default_id, "default profile id")?;
-    let mut member_tags = Vec::with_capacity(profiles.len());
-    let mut proxies = Vec::with_capacity(profiles.len() + 1);
-    let mut servers = Vec::with_capacity(profiles.len());
-    let mut udp_proxy = true;
-    let mut found_default = false;
-    for (id, p) in profiles {
-        non_empty(id, "profile id")?;
-        if *id == default_id {
-            found_default = true;
-        }
-        let tag = format!("p-{id}");
-        proxies.push(group_member(id, p, &tag, sidecars)?);
-        member_tags.push(tag);
-        if p.kind() == ProtocolKind::Sidecar {
-            servers.extend(sidecar_direct_hosts(p));
-        } else {
-            servers.push(p.server.as_str());
-        }
-        udp_proxy &= p.supports_udp();
-    }
-    if !found_default {
+    if !profiles.iter().any(|(id, _)| *id == default_id) {
         return Err(BuildError::Empty("default profile id"));
     }
-    proxies.insert(
+    let mut group = build_group_members(profiles, sidecars, first_hops, &opts.remote_dns)?;
+    group.proxies.insert(
         0,
         Proxy::Outbound(json!({
             "type": "selector",
             "tag": "proxy",
-            "outbounds": member_tags,
+            "outbounds": group.member_tags,
             "default": format!("p-{default_id}"),
         })),
     );
-    build_with_proxies(&servers, proxies, split, opts, udp_proxy)
+    let servers: Vec<&str> = group.direct_hosts.iter().map(String::as_str).collect();
+    build_with_chain_dns(&servers, group.proxies, split, opts, group.udp_proxy, group.dns, group.udp_dns)
 }
 
 /// Build a minimal sing-box config with no inbounds and Clash API enabled for probing
@@ -1000,18 +1169,32 @@ pub fn build_urltest_config_with(
     log_path: &str,
     sidecars: &BTreeMap<String, SidecarEndpoint>,
 ) -> Result<Value, BuildError> {
+    build_urltest_config_with_via(profiles, clash_api_port, clash_api_secret, log_path, sidecars, &BTreeMap::new(), "")
+}
+
+/// Build URL tests with the same detours as the live selector.
+pub fn build_urltest_config_with_via(
+    profiles: &[(&str, &Profile)],
+    clash_api_port: u16,
+    clash_api_secret: &str,
+    log_path: &str,
+    sidecars: &BTreeMap<String, SidecarEndpoint>,
+    first_hops: &BTreeMap<String, FirstHop>,
+    remote_dns: &str,
+) -> Result<Value, BuildError> {
     if profiles.is_empty() {
         return Err(BuildError::Empty("profiles"));
     }
     non_empty(clash_api_secret, "clash api secret")?;
     non_empty(log_path, "log path")?;
 
-    let mut outbounds = Vec::with_capacity(profiles.len() + 1);
+    let group = build_group_members(profiles, sidecars, first_hops, remote_dns)?;
+    let mut outbounds = Vec::with_capacity(group.proxies.len() + 1);
     let mut endpoints = Vec::new();
-    for (id, p) in profiles {
-        non_empty(id, "profile id")?;
-        let tag = format!("p-{id}");
-        match group_member(id, p, &tag, sidecars)? {
+    let mut dns = vec![json!({"type": "local", "tag": "local"})];
+    dns.extend(group.dns);
+    for proxy in group.proxies {
+        match proxy {
             Proxy::Outbound(o) => outbounds.push(o),
             Proxy::Endpoint(e) => endpoints.push(e),
         }
@@ -1020,7 +1203,7 @@ pub fn build_urltest_config_with(
 
     let mut cfg = json!({
         "log": {"level": "info", "timestamp": true, "output": log_path},
-        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "dns": {"servers": dns},
         "inbounds": [],
         "outbounds": outbounds,
         "route": {"final": "direct", "default_domain_resolver": "local"},

@@ -1597,9 +1597,13 @@ struct AutoRig {
 
 impl AutoRig {
     fn new() -> Self {
+        Self::with_probe_url(&http_204())
+    }
+
+    fn with_probe_url(probe_url: &str) -> Self {
         let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
         let state = tmp("state");
-        let config = Config::privileged(pipe.clone(), true, engine_dir()).with_probe_url(&http_204());
+        let config = Config::privileged(pipe.clone(), true, engine_dir()).with_probe_url(probe_url);
         let server = Server::new(Store::open(state.clone()).unwrap(), config).unwrap();
         let handle = server.handle();
         let thread = std::thread::spawn(move || server.run().unwrap());
@@ -1622,6 +1626,146 @@ impl AutoRig {
         self.handle.stop();
         self.thread.join().unwrap();
     }
+}
+
+#[test]
+fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
+    use std::io::{self, Read};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(45);
+
+    fn read_request(stream: &mut BufReader<TcpStream>) -> io::Result<String> {
+        let mut first = String::new();
+        stream.read_line(&mut first)?;
+        let mut header = String::new();
+        loop {
+            if stream.read_line(&mut header)? == 0 || header == "\r\n" {
+                return Ok(first);
+            }
+            header.clear();
+        }
+    }
+
+    // The test names cannot resolve locally. Each proxy recognizes only the next
+    // destination in the chain, so a response requires both proxy handshakes.
+    let exit = TcpListener::bind("127.0.0.1:0").unwrap();
+    let exit_address = exit.local_addr().unwrap();
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_address = first.local_addr().unwrap();
+    let (observed, hops) = std::sync::mpsc::channel();
+    for (listener, next) in [(first, Some(exit_address)), (exit, None)] {
+        let observed = observed.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let observed = observed.clone();
+                std::thread::spawn(move || -> io::Result<()> {
+                    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                    let mut stream = BufReader::new(stream);
+                    let request = read_request(&mut stream)?;
+                    let exit_target = format!("CONNECT exit.invalid:{} ", exit_address.port());
+                    let probe = request.starts_with("CONNECT destination.invalid:443 ");
+                    let accepted = if next.is_some() {
+                        request.starts_with(&exit_target)
+                    } else {
+                        probe || request.starts_with("CONNECT destination.invalid:80 ")
+                    };
+                    if !accepted {
+                        stream.get_mut().write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")?;
+                        return Ok(());
+                    }
+                    let _ = observed.send(request);
+                    stream.get_mut().write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+                    if let Some(address) = next {
+                        let mut upstream = TcpStream::connect(address)?;
+                        upstream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                        let mut upstream_write = upstream.try_clone()?;
+                        let mut downstream = stream.get_ref().try_clone()?;
+                        std::thread::scope(|scope| {
+                            scope.spawn(move || {
+                                let _ = io::copy(&mut stream, &mut upstream_write);
+                                let _ = upstream_write.shutdown(Shutdown::Write);
+                            });
+                            let _ = io::copy(&mut upstream, &mut downstream);
+                            let _ = downstream.shutdown(Shutdown::Write);
+                        });
+                    } else if !probe {
+                        read_request(&mut stream)?;
+                        stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nboth hops OK")?;
+                    }
+                    Ok(())
+                });
+            }
+        });
+    }
+
+    // Clash URL tests require HTTPS. The exit records the CONNECT for that
+    // probe and closes it without TLS so the test needs no trusted test CA.
+    let mut rig = AutoRig::with_probe_url("https://destination.invalid/probe");
+    let text = format!("http://{first_address}#first\nhttp://exit.invalid:{}#exit", exit_address.port());
+    let imported = rig.c.call("profiles.import", json!({ "text": text })).unwrap();
+    let ids = imported["added"].as_array().unwrap();
+    let (first, exit) = (ids[0].as_str().unwrap(), ids[1].as_str().unwrap());
+    let st = rig.connect(exit);
+    assert_manual(&st, exit);
+    assert_eq!(st["state"], "running");
+    let old_instance = clash_secret(&rig.state);
+    assert_eq!(rig.c.call("profiles.set_via", json!({"id": exit, "via": first})).unwrap(), json!({"id": exit}));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let port = loop {
+        let st = rig.c.call("status", json!({})).unwrap();
+        if st["state"] == "running"
+            && let Some(port) = st["proxy_port"].as_u64()
+            && clash_secret(&rig.state) != old_instance
+        {
+            break port as u16;
+        }
+        assert!(Instant::now() < deadline, "connection was not reloaded: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let list = rig.c.call("profiles.list", json!({})).unwrap();
+    assert_eq!(list[1]["via"], first);
+    assert!(list[0].get("via").is_none());
+    let ping = rig.c.call("profiles.ping", json!({"ids": [exit]})).unwrap();
+    assert!(ping[0]["ms"].is_null());
+    assert_eq!(ping[0]["error"], "use the URL test for chained servers");
+    rig.c.call("quality.start", json!({"ids": [exit]})).unwrap();
+    let quality = rig.c.call("quality.status", json!({})).unwrap();
+    assert_eq!(quality["results"][0]["reports"], json!({}));
+    assert_eq!(quality["results"][0]["error"], "quality check is unavailable for chained servers");
+
+    let active_instance = clash_secret(&rig.state);
+    rig.switch(first);
+    rig.switch(exit);
+    assert!(clash_secret(&rig.state) == active_instance, "live switch restarted the engine");
+    // A status request performs a delay check of its own.
+    while hops.try_recv().is_ok() {}
+
+    let mut request = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    request.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    request.write_all(b"GET http://destination.invalid/traffic HTTP/1.1\r\nHost: destination.invalid\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    request.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("both hops OK"), "{response}");
+    assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT exit.invalid:"));
+    assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT destination.invalid:"));
+
+    let tested = rig.c.call("profiles.urltest", json!({"ids": [exit]})).unwrap();
+    assert!(tested[0]["ms"].is_null(), "{tested}");
+    assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT exit.invalid:"));
+    assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT destination.invalid:443 "));
+
+    rig.c.call("connect", json!({"profile_id": "__auto__", "mode": "system_proxy"})).unwrap();
+    assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT exit.invalid:"));
+    assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT destination.invalid:443 "));
+    assert_eq!(rig.c.call("status", json!({})).unwrap()["active_profile_id"], "__auto__");
+    assert_eq!(rig.c.call("profiles.set_via", json!({"id": exit, "via": null})).unwrap(), json!({"id": exit}));
+    rig.finish();
 }
 
 fn assert_manual(st: &Value, id: &str) {
