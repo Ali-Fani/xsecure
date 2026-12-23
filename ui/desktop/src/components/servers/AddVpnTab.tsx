@@ -60,13 +60,10 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
   const ActiveFields = activeForm?.Fields;
 
   const importText = async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
     setBusy(true);
     try {
       if (await onImportText(text)) setText("");
     } finally {
-      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -74,13 +71,10 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
   const readFile = async (file: File | undefined) => {
     if (!file) return;
     const content = await file.text();
-    if (busyRef.current) return;
-    busyRef.current = true;
     setBusy(true);
     try {
       await onImportText(content);
     } finally {
-      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -97,14 +91,14 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
       toast.error(t("tor_err_bad_name"));
       return;
     }
-    const submission = form.prepare(drafts[form.id] ?? form.initial, label);
-    if ("error" in submission) {
-      toast.error(t(submission.error));
-      return;
-    }
     busyRef.current = true;
     setBusy(true);
     try {
+      const submission = form.prepare(drafts[form.id] ?? form.initial, label);
+      if ("error" in submission) {
+        toast.error(t(submission.error));
+        return;
+      }
       if ("custom" in submission) {
         const id = await ipc.addCustomProfile(submission.custom);
         setName("");

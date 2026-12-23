@@ -2,12 +2,13 @@
 
 import { needsOvpnAuth, withOvpnAuth } from "@/lib/ovpn-auth";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { I18nProvider, en } from "@/i18n";
 import { AddVpnTab } from "@/components/servers/AddVpnTab";
 import { ipc } from "@/lib/ipc";
 import { buildIkeV2Link, formatIkeV2Host } from "@/lib/ikev2-link";
+import openconnectProvider from "@/providers/openconnect";
 
 function renderTab(opts?: {
   onImportText?: (text: string) => Promise<boolean>;
@@ -64,6 +65,7 @@ describe("Add VPN tab", () => {
     const { onImportText } = renderTab();
     fireEvent.click(screen.getByTestId("addvpn-tile-ikev2"));
     const submit = screen.getByTestId("addvpn-submit");
+    expect(screen.getByLabelText("Password")).toHaveAttribute("type", "password");
 
     type("Host", "vpn.example.com");
     fireEvent.click(submit); // no credentials
@@ -71,14 +73,18 @@ describe("Add VPN tab", () => {
     type("Password", "s3cret!");
     expect(onImportText).not.toHaveBeenCalled();
 
+    fireEvent.change(screen.getByPlaceholderText(en.ikev2_name_placeholder), {
+      target: { value: "Work IKE" },
+    });
     type("Host", "vpn.example.com");
     fireEvent.click(submit);
     await waitFor(() =>
       expect(onImportText).toHaveBeenCalledWith(
-        "ikev2://alice:s3cret!@vpn.example.com?auth=eap-mschapv2"
+        "ikev2://alice:s3cret!@vpn.example.com?auth=eap-mschapv2#Work%20IKE"
       )
     );
     await waitFor(() => expect(screen.getByLabelText("Password")).toHaveValue(""));
+    expect(screen.getByPlaceholderText(en.ikev2_name_placeholder)).toHaveValue("");
   });
 
   it("accepts and imports a whole .ovpn file unchanged", async () => {
@@ -193,7 +199,7 @@ describe("Add VPN tab", () => {
     const addedGate = new Promise<void>((resolve) => {
       releaseAdded = resolve;
     });
-    const { container, onCustomAdded } = renderTab({ onCustomAdded: () => addedGate });
+    const { onCustomAdded } = renderTab({ onCustomAdded: () => addedGate });
 
     // Populate Tor bridges first, then switch to OpenConnect.
     fireEvent.click(screen.getByTestId("addvpn-tile-tor"));
@@ -203,10 +209,18 @@ describe("Add VPN tab", () => {
     });
 
     fireEvent.click(screen.getByTestId("addvpn-tile-openconnect"));
+    const userField = screen.getByText(en.oc_user_label).parentElement!;
+    const userInput = within(userField).getByPlaceholderText(en.oc_user_placeholder);
+    expect(userInput).not.toHaveAttribute("type", "password");
+
+    const passField = screen.getByText(en.oc_pass_label).parentElement!;
+    const passInput = passField.querySelector<HTMLInputElement>("input")!;
+    expect(passInput).toHaveAttribute("type", "password");
+
     fireEvent.change(screen.getByPlaceholderText(en.oc_name_placeholder), { target: { value: "Work OC" } });
     fireEvent.change(screen.getByPlaceholderText(en.oc_host_placeholder), { target: { value: " vpn.corp.test " } });
-    fireEvent.change(screen.getByPlaceholderText(en.oc_user_placeholder), { target: { value: " alice " } });
-    fireEvent.change(container.querySelector<HTMLInputElement>('input[type="password"]')!, {
+    fireEvent.change(userInput, { target: { value: " alice " } });
+    fireEvent.change(passInput, {
       target: { value: " keep spaces " },
     });
     fireEvent.change(screen.getByPlaceholderText(en.oc_authgroup_placeholder), { target: { value: " staff " } });
@@ -231,7 +245,7 @@ describe("Add VPN tab", () => {
 
     // Cleared BEFORE onCustomAdded resolves.
     expect(screen.getByPlaceholderText(en.oc_name_placeholder)).toHaveValue("");
-    expect(container.querySelector<HTMLInputElement>('input[type="password"]')!).toHaveValue("");
+    expect(passInput).toHaveValue("");
     expect(screen.getByPlaceholderText(en.oc_host_placeholder)).toHaveValue(" vpn.corp.test ");
 
     releaseAdded();
@@ -240,6 +254,99 @@ describe("Add VPN tab", () => {
     fireEvent.click(screen.getByTestId("addvpn-tile-tor"));
     expect(screen.getByRole("switch")).toHaveAttribute("aria-checked", "true");
     expect(screen.getByPlaceholderText(en.tor_bridges_placeholder)).toHaveValue("");
+  });
+
+  it("maps every OpenConnect protocol option to its exact value and submits the chosen protocol", async () => {
+    const Fields = openconnectProvider.addServer!.Fields;
+    const expectedOptions: readonly [string, string][] = [
+      ["GlobalProtect", "gp"],
+      ["AnyConnect", "anyconnect"],
+      ["Fortinet", "fortinet"],
+      ["Pulse", "pulse"],
+      ["Juniper NC", "nc"],
+      ["F5", "f5"],
+      ["Array", "array"],
+    ];
+
+    const patch = vi.fn();
+    let currentProtocol = "anyconnect";
+    const { rerender, unmount } = render(
+      <I18nProvider initialLanguage="en">
+        <Fields draft={{ ...openconnectProvider.addServer!.initial, protocol: currentProtocol }} patch={patch} />
+      </I18nProvider>
+    );
+
+    const trigger = screen.getByRole("combobox");
+    for (const [label, value] of expectedOptions) {
+      patch.mockClear();
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("option", { name: label }));
+      expect(patch).toHaveBeenCalledWith({ protocol: value });
+      currentProtocol = value;
+      rerender(
+        <I18nProvider initialLanguage="en">
+          <Fields draft={{ ...openconnectProvider.addServer!.initial, protocol: currentProtocol }} patch={patch} />
+        </I18nProvider>
+      );
+    }
+    unmount();
+
+    const addCustom = vi.spyOn(ipc, "addCustomProfile").mockResolvedValue("oc-pulse");
+    const { onCustomAdded } = renderTab();
+    fireEvent.click(screen.getByTestId("addvpn-tile-openconnect"));
+    fireEvent.change(screen.getByPlaceholderText(en.oc_host_placeholder), { target: { value: "pulse.corp.test" } });
+    fireEvent.click(screen.getByRole("combobox"));
+    fireEvent.click(screen.getByRole("option", { name: "Pulse" }));
+    fireEvent.click(screen.getByTestId("addvpn-submit"));
+
+    await waitFor(() => expect(onCustomAdded).toHaveBeenCalledWith("oc-pulse"));
+    expect(addCustom).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "openconnect",
+        host: "pulse.corp.test",
+        protocol: "pulse",
+      })
+    );
+  });
+
+  it("still imports a chosen or dropped file while another submission is pending", async () => {
+    let resolveCustom!: (id: string) => void;
+    vi.spyOn(ipc, "addCustomProfile").mockImplementation(
+      () => new Promise<string>((resolve) => (resolveCustom = resolve))
+    );
+    const { onImportText, onCustomAdded, container } = renderTab();
+
+    fireEvent.click(screen.getByTestId("addvpn-tile-tor"));
+    fireEvent.click(screen.getByTestId("addvpn-submit"));
+    expect(screen.getByTestId("addvpn-submit")).toBeDisabled();
+
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const content = "[Interface]\nPrivateKey = abc\n";
+    const file = new File([content], "wg0.conf");
+    Object.defineProperty(file, "text", { value: async () => content });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => expect(onImportText).toHaveBeenCalledWith(content));
+
+    resolveCustom("tor-done");
+    await waitFor(() => expect(onCustomAdded).toHaveBeenCalledWith("tor-done"));
+  });
+
+  it("catches and toasts errors thrown by prepare (e.g. lone surrogate in IKEv2 password)", async () => {
+    const errToast = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const { onImportText } = renderTab();
+
+    fireEvent.click(screen.getByTestId("addvpn-tile-ikev2"));
+    type("Host", "vpn.example.com");
+    type("Username", "alice");
+    type("Password", "\uD800");
+
+    const submit = screen.getByTestId("addvpn-submit");
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(errToast).toHaveBeenCalledWith(expect.stringMatching(/URIError/i)));
+    expect(onImportText).not.toHaveBeenCalled();
+    expect(submit).not.toBeDisabled();
   });
 
   it("keeps name and IKEv2 password when onImportText returns false", async () => {
@@ -260,7 +367,7 @@ describe("Add VPN tab", () => {
     expect(screen.getByTestId("addvpn-submit")).not.toBeDisabled();
   });
 
-  it("blocks duplicate submissions while a request is pending", async () => {
+  it("blocks duplicate submissions while a request is pending even before React disables the button", async () => {
     let resolveCustom!: (id: string) => void;
     const addCustom = vi.spyOn(ipc, "addCustomProfile").mockImplementation(
       () => new Promise<string>((resolve) => (resolveCustom = resolve))
@@ -268,10 +375,15 @@ describe("Add VPN tab", () => {
     const { onCustomAdded } = renderTab();
 
     fireEvent.click(screen.getByTestId("addvpn-tile-tor"));
-    const submit = screen.getByTestId("addvpn-submit");
-    fireEvent.click(submit);
+    const submit = screen.getByTestId("addvpn-submit") as HTMLButtonElement;
+
+    // Two synchronous clicks in one act batch both fire before `disabled={busy}` flushes to the DOM.
+    act(() => {
+      submit.click();
+      expect(submit.disabled).toBe(false);
+      submit.click();
+    });
     expect(submit).toBeDisabled();
-    fireEvent.click(submit);
     expect(addCustom).toHaveBeenCalledTimes(1);
 
     resolveCustom("tor-slow");
@@ -279,7 +391,7 @@ describe("Add VPN tab", () => {
     await waitFor(() => expect(submit).not.toBeDisabled());
   });
 
-  it("recovers busy state and keeps drafts when IPC or link import rejects", async () => {
+  it("recovers busy state and keeps drafts when custom IPC rejects", async () => {
     const errToast = vi.spyOn(toast, "error").mockImplementation(() => "");
     const addCustom = vi
       .spyOn(ipc, "addCustomProfile")
@@ -307,6 +419,33 @@ describe("Add VPN tab", () => {
     expect(addCustom).toHaveBeenCalledTimes(2);
     expect(screen.getByPlaceholderText(en.oc_name_placeholder)).toHaveValue("");
     expect(container.querySelector<HTMLInputElement>('input[type="password"]')!).toHaveValue("");
+  });
+
+  it("reports link-import rejection via toast and recovers on retry", async () => {
+    const errToast = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const importSpy = vi
+      .fn<(text: string) => Promise<boolean>>()
+      .mockRejectedValueOnce(new Error("import failed"))
+      .mockResolvedValueOnce(true);
+    renderTab({ onImportText: importSpy });
+
+    fireEvent.click(screen.getByTestId("addvpn-tile-ikev2"));
+    fireEvent.change(screen.getByPlaceholderText(en.ikev2_name_placeholder), { target: { value: "Retry IKE" } });
+    type("Host", "vpn.example.com");
+    type("Username", "alice");
+    type("Password", "s3cret!");
+
+    const submit = screen.getByTestId("addvpn-submit");
+    fireEvent.click(submit);
+    await waitFor(() => expect(errToast).toHaveBeenCalledWith("Error: import failed"));
+    expect(submit).not.toBeDisabled();
+    expect(screen.getByPlaceholderText(en.ikev2_name_placeholder)).toHaveValue("Retry IKE");
+    expect(screen.getByLabelText("Password")).toHaveValue("s3cret!");
+
+    fireEvent.click(submit);
+    await waitFor(() => expect(importSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByLabelText("Password")).toHaveValue(""));
+    expect(screen.getByPlaceholderText(en.ikev2_name_placeholder)).toHaveValue("");
   });
 });
 
