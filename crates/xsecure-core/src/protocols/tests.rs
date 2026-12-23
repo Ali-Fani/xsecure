@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 
 use super::*;
 use crate::singbox::{chain_supports_udp, validate_chain, validate_chain_hop};
@@ -10,7 +13,7 @@ use crate::singbox::{chain_supports_udp, validate_chain, validate_chain_hop};
 const BASELINE: &str = include_str!("../../tests/golden/baseline_profiles.json");
 const OPENVPN: &str = include_str!("../../tests/golden/baseline_openvpn_profiles.json");
 
-fn fixtures() -> BTreeMap<String, Profile> {
+pub(super) fn fixtures() -> BTreeMap<String, Profile> {
     let mut cases: BTreeMap<String, Profile> =
         serde_json::from_str(BASELINE).expect("baseline fixtures");
     let openvpn: BTreeMap<String, Profile> =
@@ -30,7 +33,7 @@ fn input(link: &str) -> (String, &str, &str) {
     (scheme.to_ascii_lowercase(), full, rest)
 }
 
-fn check_parse(id: &str, link: &str) {
+pub(super) fn check_parse(id: &str, link: &str) {
     let (scheme, full, rest) = input(link);
     let codec = by_scheme(&scheme).unwrap_or_else(|| panic!("{id}: missing scheme {scheme}"));
     let got = codec.parse(LinkInput {
@@ -139,7 +142,7 @@ fn parses_aliases_with_original_payload() {
     assert_eq!(driver(&decoded.protocol).name(), "wireguard");
 }
 
-fn check_hop(id: &str, profile: &Profile, hop: Hop, entry: bool) {
+pub(super) fn check_hop(id: &str, profile: &Profile, hop: Hop, entry: bool) {
     let expected = match hop {
         Hop::Disabled(reason) => Err(BuildError::Unsupported(reason)),
         Hop::Native => outbound::build_tagged(profile, "hop")
@@ -172,7 +175,7 @@ fn check_hop(id: &str, profile: &Profile, hop: Hop, entry: bool) {
     }
 }
 
-fn check_native(id: &str, codec: &dyn Driver, profile: &Profile, tag: &str) {
+pub(super) fn check_native(id: &str, codec: &dyn Driver, profile: &Profile, tag: &str) {
     let result = codec.native(profile, tag);
     match (&result, outbound::build_tagged(profile, tag)) {
         (Ok(Native::Endpoint(got)), Ok(outbound::Proxy::Endpoint(expected)))
@@ -198,7 +201,7 @@ fn check_native(id: &str, codec: &dyn Driver, profile: &Profile, tag: &str) {
     }
 }
 
-fn check_pair(id: &str, profile: &Profile, first: &Profile, dial: Dial) {
+pub(super) fn check_pair(id: &str, profile: &Profile, first: &Profile, dial: Dial) {
     let expected = validate_chain_hop(first, true)
         .and_then(|()| validate_chain_hop(profile, false))
         .and_then(|()| {
@@ -260,6 +263,11 @@ fn drivers_match_legacy_fixtures() {
                 codec.check_edit(&edited) == validate_edit(&edited),
                 "{id}: edit guards"
             );
+            assert_eq!(
+                check_edit_fields(&edited).err(),
+                validate_edit(&edited).err(),
+                "{id}: shared edit guards"
+            );
         }
 
         assert_eq!(facts.engine, profile.engine(), "{id}: engine");
@@ -304,6 +312,9 @@ fn drivers_match_legacy_fixtures() {
         );
         for tag in ["proxy", "custom-exit"] {
             check_native(id, codec, profile, tag);
+            let mut empty_server = profile.clone();
+            empty_server.server.clear();
+            check_native(&format!("{id} (empty server)"), codec, &empty_server, tag);
         }
         for first in [no_udp_entry, &cases["vless-tcp"], &cases["ikev2-eap"]] {
             check_pair(id, profile, first, facts.dial);
@@ -376,4 +387,167 @@ fn udp_path_edge_cases() {
         &cases["http-plain"],
         Dial::InspectNative,
     );
+}
+
+/// Independent import samples from the link integration suite.
+#[test]
+fn imports_link_samples_and_rejects_malformed_aliases() {
+    for link in [
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&sni=a.com&pbk=abc&sid=01&fp=chrome&flow=xtls-rprx-vision&type=tcp#r",
+        "trojan://p%40ss@host.io:443?sni=host.io&type=ws&path=/t#T",
+        "ss://aes-128-gcm:pw@h.example:1",
+        "hysteria2://pw@h.example:443?sni=x&insecure=1&obfs=salamander&obfs-password=o#H",
+        "hysteria://hy.example:443?auth=secret&upmbps=20&downmbps=100&obfs=x&peer=s.example&alpn=h3&insecure=1#Hy1",
+        "tuic://11111111-2222-3333-4444-555555555555:pw@h.example:443?congestion_control=bbr&alpn=h3&sni=s&allow_insecure=1",
+        "wireguard://PRIV%3D@h.example:51820?publickey=PUB%2BK%3D&presharedkey=PSK&address=10.0.0.2/32&mtu=1280&reserved=1,2,3#WG",
+        "ssh://root:p%3Aw@h.example:2222#S",
+        "ssh://root@h.example",
+        "anytls://p%3Aw@a.example:443?sni=a.example&fp=chrome&alpn=h2,http/1.1&insecure=1#A",
+        "shadowtls://pw@st.example:443?version=3&sni=cdn.example#ST3",
+        "shadowtls://st.example:443?version=1&sni=cdn.example#ST1",
+        "naive+quic://u:p@n.example:443?sni=n.example&insecure=1#NQ",
+        "naive+https://n.example#NH",
+        "socks5://u:p@m.example:1080#SK",
+        "http://u:p@proxy.example#HP",
+        "https://proxy.example:8443?sni=proxy.example#HPS",
+        "tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20FINGERPRINT%20cert%3Dabc%20iat-mode%3D0#TorBridge",
+        "psiphon://?region=DE&sponsor=abcd",
+        "openconnect://alice:s%40cret@vpn.example.com:8443?protocol=gp&authgroup=corp&servercert=pin-sha256%3Aabc%3D#CorpVPN",
+        "openvpn://user:secret@ovpn.example.com:443?proto=tcp&dco=0#Corporate",
+        "ikev2://alice:p%40ss@ikev2.example.com:500?remote_id=ike.corp.com&ca_cert=CA_PEM&auth=eap-mschapv2#Work",
+    ] {
+        let (scheme, _, _) = input(link);
+        assert!(parse_link(link).is_ok(), "{scheme}: import sample rejected");
+        check_parse(&scheme, link);
+    }
+    for payload in [
+        r#"{"v":"2","ps":"vm","add":"1.2.3.4","port":443,"id":"abc","aid":0,"scy":"auto","net":"ws","host":"h","path":"/p","tls":"tls","sni":"s"}"#,
+        r#"{"ps":"vm","add":"1.2.3.4","port":"443","id":"abc","aid":"2","net":"grpc","path":"svc"}"#,
+    ] {
+        check_parse(
+            "vmess-import",
+            &format!("vmess://{}", STANDARD.encode(payload)),
+        );
+    }
+    for (id, link) in [
+        (
+            "ss-sip002",
+            format!(
+                "ss://{}@1.1.1.1:8388#plain",
+                STANDARD.encode("aes-256-gcm:pw")
+            ),
+        ),
+        (
+            "ss-legacy",
+            format!(
+                "ss://{}#Legacy",
+                STANDARD.encode("aes-128-gcm:pw@legacy.example:999")
+            ),
+        ),
+    ] {
+        assert!(parse_link(&link).is_ok(), "{id}: import sample rejected");
+        check_parse(id, &link);
+    }
+    for codec in ALL {
+        for scheme in codec.schemes() {
+            let payload = if *scheme == "psiphon" {
+                "USA"
+            } else {
+                "[::broken"
+            };
+            let link = format!("{scheme}://{payload}");
+            assert!(
+                parse_link(&link).is_err(),
+                "{scheme}: malformed sample accepted"
+            );
+            check_parse(scheme, &link);
+        }
+    }
+}
+
+#[test]
+fn edits_pass_common_guards_and_fail_protocol_validation() {
+    let mut seen = BTreeSet::new();
+    for (id, profile) in fixtures() {
+        if validate_edit(&profile).is_err() {
+            continue;
+        }
+        let codec = driver(&profile.protocol);
+        let mut edited = profile;
+        match &mut edited.protocol {
+            Protocol::OpenConnect { username, .. } => *username = Some("alice\nadmin".into()),
+            Protocol::Tor { bridges, .. } => bridges.push("obfs4 bad\nControlPort 9051".into()),
+            Protocol::Psiphon { region, .. } => *region = Some("USA".into()),
+            Protocol::OpenVpn { ovpn_config, .. } => *ovpn_config = "client".into(),
+            _ => edited.port = 0,
+        }
+        assert!(
+            check_edit_fields(&edited).is_ok(),
+            "{id}: common edit guards"
+        );
+        let expected = validate_edit(&edited);
+        assert!(
+            expected.is_err(),
+            "{id}: invalid protocol edit accepted by oracle"
+        );
+        assert!(
+            codec.check_edit(&edited) == expected,
+            "{id}: invalid protocol edit"
+        );
+        seen.insert(codec.name());
+    }
+    assert_eq!(seen, ALL.iter().map(|driver| driver.name()).collect());
+}
+
+#[test]
+fn xray_udp_and_download_hosts_across_v2ray_protocols() {
+    let cases = fixtures();
+    for source in [
+        "vless-xhttp-h3",
+        "vless-xhttp-download",
+        "vless-fragment-quic",
+    ] {
+        let Protocol::Vless {
+            security,
+            transport,
+            fragment,
+            ..
+        } = &cases[source].protocol
+        else {
+            panic!("{source}: expected VLESS");
+        };
+        for id in ["vmess-tcp", "trojan-tls"] {
+            let mut profile = cases[id].clone();
+            let (Protocol::Vmess {
+                security: sec,
+                transport: tr,
+                fragment: frag,
+                ..
+            }
+            | Protocol::Trojan {
+                security: sec,
+                transport: tr,
+                fragment: frag,
+                ..
+            }) = &mut profile.protocol
+            else {
+                panic!("{id}: expected VMess or Trojan");
+            };
+            *sec = security.clone();
+            *tr = transport.clone();
+            *frag = fragment.clone();
+            let codec = driver(&profile.protocol);
+            let facts = codec.facts(&profile);
+            assert_eq!(facts.exit, Hop::XrayBridge, "{id}: {source} exit");
+            assert_eq!(facts.dial, Dial::NeedsUdp, "{id}: {source} dial");
+            let mut hosts = vec![profile.server.as_str()];
+            if source == "vless-xhttp-download" {
+                hosts.push("download.example.test");
+            }
+            assert!(
+                codec.upstream_hosts(&profile, None) == hosts,
+                "{id}: {source} hosts"
+            );
+        }
+    }
 }

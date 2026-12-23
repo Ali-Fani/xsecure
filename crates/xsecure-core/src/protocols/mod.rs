@@ -191,6 +191,21 @@ pub(crate) fn by_scheme(lower: &str) -> Option<&'static dyn Driver> {
         .find(|driver| driver.schemes().contains(&lower))
 }
 
+fn check_edit_fields(profile: &Profile) -> Result<&str, LinkError> {
+    let name = profile.name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(LinkError::BadValue("name"));
+    }
+    if profile
+        .server
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(LinkError::BadValue("server"));
+    }
+    Ok(name)
+}
+
 struct Legacy {
     name: &'static str,
     schemes: &'static [&'static str],
