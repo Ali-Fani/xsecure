@@ -12,11 +12,13 @@ const builtVersion = mockBackend.appVersion;
 async function openSettings() {
   render(<App />);
   fireEvent.click(screen.getByTestId("nav-settings"));
+  fireEvent.mouseDown(screen.getByTestId("settings-tab-general"));
   return screen.findByTestId("updates-build-badge");
 }
 
 describe("release kind of the installed build", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     mockBackend.uiSettings = { ...DEFAULT_UI_SETTINGS };
   });
   afterEach(() => {

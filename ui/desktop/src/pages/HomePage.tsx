@@ -29,6 +29,7 @@ import type { Mode } from "@/lib/ipc";
 import { effectiveServerId, isAuto } from "@/lib/auto";
 import { AUTO_PROFILE_ID } from "@/lib/ipc-types";
 import { isStable } from "@/lib/quality";
+import { rememberSettingsTab } from "@/pages/settings/tab-memory";
 
 export function HomePage() {
   const { t } = useI18n();
@@ -195,7 +196,11 @@ export function HomePage() {
                 {/* Hybrid mode pill */}
                 <button
                   type="button"
-                  onClick={() => (isUserMode ? void upgradeToService() : setPage("settings"))}
+                  onClick={() => {
+                    if (isUserMode) return void upgradeToService();
+                    rememberSettingsTab("system");
+                    setPage("settings");
+                  }}
                   className="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors hover:bg-accent cursor-pointer"
                 >
                   {isUserMode ? (

@@ -91,7 +91,8 @@ interface AppContextValue extends ChainState {
   saveRouting: (profile: RoutingProfile) => Promise<void>;
   activateRouting: (id: string | null) => Promise<void>;
   removeRouting: (id: string) => Promise<void>;
-  saveSettings: (next: Settings) => Promise<void>;
+  /** Writes only the given fields over the latest settings. */
+  saveSettings: (patch: Partial<Settings>) => Promise<void>;
   updateUiSettings: (patch: Partial<UiSettings>) => Promise<void>;
   resetUsage: (scope: UsageResetScope) => Promise<void>;
   upgradeToService: () => Promise<void>;
@@ -581,15 +582,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshRouting]
   );
 
+  // Saves run one at a time, each on top of the one before: the service takes the whole
+  // object, so a save built from an older copy would undo another tab's change.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const settingsSaveRef = useRef<Promise<unknown>>(Promise.resolve());
   const saveSettings = useCallback(
-    async (next: Settings) => {
-      const res = await ipc.setSettings(next);
-      setSettings(next);
-      toast.success(
-        res.applied === "live"
-          ? formatTemplate(t("wire_applied_live"), t("settings_saved"))
-          : formatTemplate(t("wire_apply_next_connect"), t("settings_saved"))
-      );
+    (patch: Partial<Settings>) => {
+      const save = settingsSaveRef.current
+        .catch(() => {})
+        .then(async () => {
+          const next = { ...settingsRef.current, ...patch };
+          const res = await ipc.setSettings(next);
+          settingsRef.current = next;
+          setSettings(next);
+          toast.success(
+            res.applied === "live"
+              ? formatTemplate(t("wire_applied_live"), t("settings_saved"))
+              : formatTemplate(t("wire_apply_next_connect"), t("settings_saved"))
+          );
+        });
+      settingsSaveRef.current = save;
+      return save;
     },
     [t]
   );

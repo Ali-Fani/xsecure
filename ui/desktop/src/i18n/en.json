@@ -862,5 +862,13 @@
   "ikev2_pass_label": "Password",
   "ikev2_auth_label": "Authentication",
   "ikev2_hint": "Only username and password (EAP-MSCHAPv2) sign-in is supported. Windows connects over UDP 500/4500; a server on another port cannot be used.",
-  "ikev2_err_credentials": "Enter both a username and a password."
+  "ikev2_err_credentials": "Enter both a username and a password.",
+  "settings_group_app": "App",
+  "settings_group_protocols": "Protocols",
+  "settings_tab_general": "General",
+  "settings_tab_connection": "Connection",
+  "settings_tab_chaining": "Chaining",
+  "settings_tab_system": "System",
+  "path_entry_server": "Entry server",
+  "settings_chaining_udp_note": "Some entry servers, such as HTTP and SSH, cannot carry UDP. Servers that need UDP cannot be used behind them, and apps that rely on UDP may not work."
 }

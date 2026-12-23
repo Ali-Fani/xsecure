@@ -862,5 +862,13 @@
   "ikev2_pass_label": "گذرواژه",
   "ikev2_auth_label": "روش احراز هویت",
   "ikev2_hint": "فقط ورود با نام کاربری و گذرواژه (EAP-MSCHAPv2) پشتیبانی می‌شود. ویندوز از طریق UDP 500/4500 وصل می‌شود و سروری روی درگاه دیگر قابل استفاده نیست.",
-  "ikev2_err_credentials": "نام کاربری و گذرواژه را وارد کنید."
+  "ikev2_err_credentials": "نام کاربری و گذرواژه را وارد کنید.",
+  "settings_group_app": "برنامه",
+  "settings_group_protocols": "پروتکل‌ها",
+  "settings_tab_general": "عمومی",
+  "settings_tab_connection": "اتصال",
+  "settings_tab_chaining": "زنجیره",
+  "settings_tab_system": "سیستم",
+  "path_entry_server": "سرور ورودی",
+  "settings_chaining_udp_note": "برخی سرورهای ورودی، مانند HTTP و SSH، نمی‌توانند UDP را منتقل کنند. سرورهایی که به UDP نیاز دارند پشت آن‌ها قابل استفاده نیستند و برنامه‌های وابسته به UDP ممکن است کار نکنند."
 }

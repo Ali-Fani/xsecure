@@ -30,6 +30,7 @@ async function start() {
 
 describe("background update check", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     vi.useFakeTimers();
     mockBackend.uiSettings = { ...DEFAULT_UI_SETTINGS };
   });
@@ -78,6 +79,7 @@ describe("background update check", () => {
     vi.spyOn(ipc, "checkUpdates").mockResolvedValue(info({ error: "offline" }));
     await start();
     fireEvent.click(screen.getByTestId("nav-settings"));
+    fireEvent.mouseDown(screen.getByTestId("settings-tab-general"));
     fireEvent.click(screen.getByText("Check now"));
     await advance(500);
     expect(screen.getByText("Update check failed: offline")).toBeInTheDocument();
