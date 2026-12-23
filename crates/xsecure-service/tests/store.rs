@@ -177,6 +177,88 @@ fn unknown_record_fields_survive_and_a_malformed_record_blocks_only_its_source()
 
 #[cfg(windows)]
 #[test]
+fn a_damaged_record_owns_every_server_no_subscription_owns() {
+    use serde_json::json;
+
+    let dir = tmp("provider-damaged");
+    let mut s = Store::open(dir.clone()).unwrap();
+    let sub = s.add_subscription("sub".into(), "https://sub.invalid/".into()).unwrap();
+    s.apply_refresh(&sub, Ok(vec![server("trojan://pw@sub.example:443#s")]), 1).unwrap();
+    let subscribed = s.list()[0].id.clone();
+    let warp = s.put_provider_server("warp", "main", server(WARP_SERVER)).unwrap();
+    let (ids, _) = s.add_from_links("trojan://pw@own.example:443#own").unwrap();
+    drop(s);
+
+    for record in [
+        json!([warp]),
+        json!("damaged"),
+        json!(null),
+        json!({ "servers": [warp] }),
+        json!({ "servers": warp }),
+        json!({ "servers": null }),
+        json!({ "servers": { "main": [warp] } }),
+        json!({ "servers": { "main": 5 } }),
+    ] {
+        edit_state(&dir, |state| state["providers"]["warp"] = record.clone());
+        let s = Store::open(dir.clone()).unwrap();
+        assert_eq!(s.provider_of(&warp), Some("warp"), "{record}");
+        assert_eq!(s.provider_of(&ids[0]), Some("warp"), "it could be the damaged record's: {record}");
+        assert_eq!(s.provider_of(&subscribed), None, "{record}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_server_of_a_newer_version_keeps_its_owner() {
+    let dir = tmp("provider-downgrade");
+    let mut s = Store::open(dir.clone()).unwrap();
+    let id = s.put_provider_server("warp", "main", server(WARP_SERVER)).unwrap();
+    drop(s);
+
+    // Downgrade: the stored protocol is one this version does not know.
+    let mut newer = serde_json::Value::Null;
+    let mut known = serde_json::Value::Null;
+    edit_state(&dir, |state| {
+        let protocol = &mut state["profiles"][0]["profile"]["protocol"];
+        known = std::mem::replace(protocol, serde_json::json!({ "Future": {} }));
+        newer = state["profiles"][0].clone();
+    });
+
+    // A provider refresh neither remaps nor replaces it.
+    let mut s = Store::open(dir.clone()).unwrap();
+    assert!(s.provider_server("warp", "main").is_none());
+    let err = s.put_provider_server("warp", "main", server(WARP_SERVER)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    s.set_provider_data("warp", serde_json::json!({ "n": 1 })).unwrap();
+    // Nothing is removed, so the mapping stays.
+    assert!(!s.remove(&id).unwrap());
+    assert_eq!(s.provider_of(&id), Some("warp"));
+    drop(s);
+    let state = read_state(&dir);
+    assert_eq!(state["profiles"], serde_json::json!([newer]));
+    assert_eq!(state["providers"]["warp"]["servers"]["main"], id.as_str());
+
+    // Upgrade: the same server, still owned.
+    edit_state(&dir, |state| state["profiles"][0]["profile"]["protocol"] = known);
+    let s = Store::open(dir).unwrap();
+    assert_eq!(s.provider_server("warp", "main").unwrap().id, id);
+    assert_eq!(s.provider_of(&id), Some("warp"));
+}
+
+#[test]
+fn a_failed_remove_keeps_the_mapping() {
+    let dir = tmp("provider-failed-remove");
+    let mut s = Store::open(dir.clone()).unwrap();
+    let id = s.put_provider_server("warp", "main", server(WARP_SERVER)).unwrap();
+    // A directory squatting on the tmp name makes the save fail.
+    std::fs::create_dir(dir.join("state.bin.tmp")).unwrap();
+    assert!(s.remove(&id).is_err());
+    assert_eq!(s.provider_of(&id), Some("warp"));
+    assert_eq!(s.provider_server("warp", "main").unwrap().id, id);
+}
+
+#[cfg(windows)]
+#[test]
 fn dpapi_round_trip() {
     use xsecure_service::store::dpapi::{protect, unprotect};
     let blob = protect(b"hunter2-plain").unwrap();

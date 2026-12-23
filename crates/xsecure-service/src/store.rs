@@ -147,9 +147,12 @@ pub struct State {
 
 type Record = serde_json::Map<String, Value>;
 
-/// `None` when the record or its `servers` is not an object: such a source must not be written.
+/// `None` when the record is damaged: it or its `servers` is not an object, or a mapping is not a
+/// profile id. Such a source must not be written, and what it owns is unknown.
 fn well_formed(record: &Value) -> Option<&Record> {
-    record.as_object().filter(|r| r.get("servers").is_none_or(Value::is_object))
+    record.as_object().filter(|r| {
+        r.get("servers").is_none_or(|s| s.as_object().is_some_and(|s| s.values().all(Value::is_string)))
+    })
 }
 
 fn server_ids(record: &Value) -> impl Iterator<Item = &str> {
@@ -167,7 +170,8 @@ impl State {
     }
 
     fn drop_provider_servers(&mut self, gone: impl Fn(&str) -> bool) {
-        for servers in self.providers.values_mut().filter_map(|r| r.get_mut("servers")?.as_object_mut()) {
+        let intact = self.providers.values_mut().filter(|r| well_formed(r).is_some());
+        for servers in intact.filter_map(|r| r.get_mut("servers")?.as_object_mut()) {
             servers.retain(|_, id| !id.as_str().is_some_and(&gone));
         }
     }
@@ -186,6 +190,12 @@ struct Profiles {
 impl Profiles {
     fn len(&self) -> usize {
         self.readable.len() + self.unknown.len()
+    }
+
+    /// Readable or preserved from a newer version.
+    fn holds(&self, id: &str) -> bool {
+        self.readable.iter().any(|p| p.id == id)
+            || self.unknown.iter().any(|(_, raw)| raw.get("id").and_then(Value::as_str) == Some(id))
     }
 }
 
@@ -510,8 +520,11 @@ impl Store {
         self.mutate(|s| {
             let n = s.profiles.len();
             s.profiles.readable.retain(|p| p.id != id);
-            // Only the mapping: the provider's data, such as an identity, stays.
-            s.drop_provider_servers(|mapped| mapped == id);
+            // A profile of a newer version is not removed, so it keeps its owner. Only the mapping
+            // goes: the provider's data, such as an identity, stays.
+            if s.profiles.len() != n {
+                s.drop_provider_servers(|mapped| mapped == id);
+            }
             for sub in &mut s.subscriptions {
                 sub.profile_ids.retain(|p| p != id);
             }
@@ -555,11 +568,20 @@ impl Store {
             return Err(err("invalid provider server name"));
         }
         self.check_record(provider)?;
-        let existing = self.provider_server(provider, key).map(|p| p.id.clone());
+        let servers = self.state.record(provider).and_then(|r| r.get("servers")?.as_object());
+        let existing = match servers.and_then(|s| s.get(key)?.as_str()) {
+            Some(id) if self.get(id).is_some() => Some(id.to_string()),
+            // Remapping would leave the newer version's profile without an owner.
+            Some(id) if self.state.profiles.holds(id) => {
+                return Err(invalid("this provider's server was saved by a newer version"));
+            }
+            _ => None,
+        };
         if existing.is_none() {
-            let servers = self.state.record(provider).and_then(|r| r.get("servers")?.as_object());
             let others = servers.map_or(0, |s| {
-                s.iter().filter(|(k, id)| *k != key && id.as_str().is_some_and(|id| self.get(id).is_some())).count()
+                s.iter()
+                    .filter(|(k, id)| *k != key && id.as_str().is_some_and(|id| self.state.profiles.holds(id)))
+                    .count()
             });
             if others >= MAX_PROVIDER_SERVERS {
                 return Err(err("this provider has too many servers"));
@@ -588,8 +610,18 @@ impl Store {
     }
 
     /// Which provider owns this profile. Scans the `servers` of every record, readable `data` or not.
+    ///
+    /// Fails closed: a damaged record could own any server that no subscription owns, so it is
+    /// named for all of those.
     pub fn provider_of(&self, profile_id: &str) -> Option<&str> {
-        let owner = self.state.providers.iter().find(|(_, record)| server_ids(record).any(|id| id == profile_id));
+        let records = &self.state.providers;
+        let owner = records
+            .iter()
+            .find(|(_, record)| server_ids(record).any(|id| id == profile_id))
+            .or_else(|| {
+                let damaged = || records.iter().find(|(_, record)| well_formed(record).is_none());
+                if self.is_managed(profile_id) { None } else { damaged() }
+            });
         owner.map(|(provider, _)| provider.as_str())
     }
 

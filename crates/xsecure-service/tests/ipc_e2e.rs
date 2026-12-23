@@ -183,6 +183,43 @@ fn providers_are_listed_as_reserved_and_their_servers_cannot_be_read_back() {
 }
 
 #[test]
+fn a_damaged_provider_record_refuses_access_to_servers() {
+    use xsecure_service::store::{protect, unprotect};
+
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("providers-damaged");
+    let link = "trojan://provider-KEY-UNIQUE@example.com:443?sni=example.com#warp";
+    let id = Store::open(state.clone())
+        .unwrap()
+        .put_provider_server("warp", "main", xsecure_core::parse_link(link).unwrap())
+        .unwrap();
+    let path = state.join("state.bin");
+    let mut data: Value = serde_json::from_slice(&unprotect(&std::fs::read(&path).unwrap()).unwrap()).unwrap();
+    data["providers"]["warp"]["servers"] = json!([id]);
+    std::fs::write(path, protect(&serde_json::to_vec(&data).unwrap()).unwrap()).unwrap();
+
+    let server = start_in(&pipe, state, engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+    let mut c = Conn::open(&pipe);
+    c.hello();
+    let edit = serde_json::to_value(xsecure_core::parse_link("trojan://x@example.net:443#e").unwrap()).unwrap();
+    for (method, params) in [
+        ("profiles.get", json!({ "id": id })),
+        ("profiles.export", json!({ "id": id })),
+        ("profiles.update", json!({ "id": id, "profile": edit, "as_copy": false })),
+        ("profiles.update", json!({ "id": id, "profile": edit, "as_copy": true })),
+    ] {
+        let reply = c.call_raw(method, params);
+        assert!(reply.contains("managed by its provider"), "{method}: {reply}");
+        assert!(!reply.contains("provider-KEY-UNIQUE"), "{method} leaked: {reply}");
+    }
+    drop(c);
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
 fn pipe_end_to_end() {
     if !e2e_or_skip() {
         return;
@@ -1029,12 +1066,12 @@ fn kill_client_xray(state: &std::path::Path) {
 }
 
 /// The engine's own answer for one member's delay probe.
-fn member_delay(state: &std::path::Path, id: &str) -> String {
+fn member_delay(state: &std::path::Path, id: &str, url: &str) -> String {
     let cfg: Value = serde_json::from_slice(&std::fs::read(state.join("run").join("config.json")).unwrap()).unwrap();
     let api = &cfg["experimental"]["clash_api"];
     let mut s = std::net::TcpStream::connect(api["external_controller"].as_str().unwrap()).unwrap();
     let req = format!(
-        "GET /proxies/p-{id}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000 HTTP/1.0\r\nAuthorization: Bearer {}\r\n\r\n",
+        "GET /proxies/p-{id}/delay?url={url}&timeout=5000 HTTP/1.0\r\nAuthorization: Bearer {}\r\n\r\n",
         api["secret"].as_str().unwrap()
     );
     s.write_all(req.as_bytes()).unwrap();
@@ -1053,8 +1090,11 @@ fn auto_uses_xray_servers_and_restarts_the_shared_xray() {
         return;
     }
     watchdog(150);
-    let server = XrayServer::start(None);
-    let mut rig = AutoRig::new();
+    // Xray refuses private targets, so the server hands every stream to the check target.
+    let url = http_204();
+    let target: u16 = url.rsplit_once(':').unwrap().1.split('/').next().unwrap().parse().unwrap();
+    let server = XrayServer::start(Some(target));
+    let mut rig = AutoRig::with_probe_url(&url);
     let import = |c: &mut Conn, link: &str| {
         c.call("profiles.import", json!({ "text": link })).unwrap()["added"][0].as_str().unwrap().to_string()
     };
@@ -1071,7 +1111,7 @@ fn auto_uses_xray_servers_and_restarts_the_shared_xray() {
         st = rig.c.call("status", json!({})).unwrap();
     }
     if st.get("quality").is_none() {
-        println!("engine's own probe of the xray member: {}", member_delay(&rig.state, &id));
+        println!("engine's own probe of the xray member: {}", member_delay(&rig.state, &id, &url));
     }
     assert_eq!(st["resolved_profile_id"], id.as_str(), "{st}");
     assert_eq!(st["engine"], "xray", "{st}");
@@ -1080,7 +1120,7 @@ fn auto_uses_xray_servers_and_restarts_the_shared_xray() {
     assert_eq!(engine_now(&rig.state), id);
 
     kill_client_xray(&rig.state);
-    let delay = |state: &std::path::Path| member_delay(state, &id).contains("\"delay\"");
+    let delay = |state: &std::path::Path| member_delay(state, &id, &url).contains("\"delay\"");
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!((0..20).any(|_| delay(&rig.state) || { std::thread::sleep(std::time::Duration::from_millis(500)); false }));
     assert_eq!(rig.c.call("status", json!({})).unwrap()["state"], "running");
@@ -1601,18 +1641,32 @@ fn free_port() -> u16 {
 
 /// Latency check target on this machine, so the tests need no internet.
 fn http_204() -> String {
+    counting_204().0
+}
+
+/// [`http_204`] and the number of checks that reached it.
+///
+/// The scheme is upper case on purpose: sing-box's API drops a `url` that starts with `http://` and
+/// asks www.gstatic.com instead. Each reply waits a little, because sing-box reports a check that
+/// took 0 ms as failed.
+fn counting_204() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = hits.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut s in listener.incoming().flatten() {
+            let seen = seen.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
                 let _ = std::io::Read::read(&mut s, &mut buf);
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             });
         }
     });
-    format!("http://127.0.0.1:{port}/generate_204")
+    (format!("HTTP://127.0.0.1:{port}/generate_204"), hits)
 }
 
 /// A server that accepts connections and never answers, so its probe runs into the timeout.
@@ -2104,6 +2158,22 @@ fn assert_manual(st: &Value, id: &str) {
     for k in ["resolved_profile_id", "quality", "auto_candidates", "auto_group"] {
         assert!(st.get(k).is_none(), "{k} in manual mode: {st}");
     }
+}
+
+#[test]
+fn latency_checks_stay_on_this_machine() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(60);
+    let server = LocalServer::start();
+    let (url, hits) = counting_204();
+    let mut rig = AutoRig::with_probe_url(&url);
+    let id = add_server(&mut rig.c, server.port);
+    let res = rig.c.call("profiles.urltest", json!({ "ids": [id] })).unwrap();
+    assert!(res[0]["ms"].is_u64(), "{res}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    rig.finish();
 }
 
 #[test]
