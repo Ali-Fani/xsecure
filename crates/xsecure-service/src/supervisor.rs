@@ -22,7 +22,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, FirstHop, RuleSetUrls, SidecarEndpoint, TUN_NAME, add_proxy_inbound, build_config, build_link_config,
+    BuildOptions, ConnectMode, FirstHop, RuleSetUrls, SidecarEndpoint, TUN_NAME, add_proxy_inbound, add_service_inbound, build_config, build_link_config,
     build_selector_config_with, build_urltest_config_with_via, build_user_rule_sets,
 };
 use xsecure_core::{EngineKind, Profile, SidecarKind, SplitMode, SplitTunnel};
@@ -314,6 +314,7 @@ pub struct Supervisor {
     tun_name: String,
     mixed_port: Option<u16>,
     pub(crate) path_probe: PathProbe,
+    service_proxy: String,
     active_mode: SplitMode,
     active_geoip: Vec<String>,
     active_geosite: Vec<String>,
@@ -824,6 +825,12 @@ impl Supervisor {
         self.mixed_port
     }
 
+    /// The proxy for the service's own downloads, with its password: never log it or send it to a
+    /// client.
+    pub(crate) fn service_proxy(&self) -> &str {
+        &self.service_proxy
+    }
+
     /// Profile IDs mounted inside the live `selector` outbound group (empty for single/group targets).
     pub fn selector_ids(&self) -> &[String] {
         &self.selector_ids
@@ -1030,6 +1037,7 @@ impl Supervisor {
             .then(|| reserve_loopback(&[mixed_port, clash_port])).transpose()?;
         let bridge_endpoint = bridge.as_ref().map(|(_, ep)| ep);
         let (path_listener, path_endpoint) = reserve_loopback(&[mixed_port, clash_port])?;
+        let (service_listener, service_endpoint) = reserve_loopback(&[mixed_port, clash_port])?;
         let (job, sidecar) = if let Some((j, sc)) = prestarted {
             (j, Some(sc))
         } else {
@@ -1131,13 +1139,14 @@ impl Supervisor {
         add_entry_bridge(&mut cfg, bridge_endpoint, entry, &opts.remote_dns)?;
         add_proxy_inbound(&mut cfg, "path-probe", "proxy", &path_endpoint, Some(("https://1.1.1.1/dns-query", true)))
             .map_err(|e| e.to_string())?;
+        add_service_inbound(&mut cfg, &service_endpoint).map_err(|e| e.to_string())?;
 
         std::fs::write(run_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
 
         let _ = std::fs::remove_file(run_dir.join("sing-box.log")); // so a failure shows only this attempt
         let lines = Arc::new(Mutex::new(VecDeque::new()));
-        drop((bridge, path_listener));
+        drop((bridge, path_listener, service_listener));
         let child = spawn_engine(&exe, run_dir, &job, &lines)?;
         log_info!("sing-box spawned pid {} (+{:?})", child.id(), t0.elapsed());
         let pid = Arc::new(AtomicU32::new(child.id()));
@@ -1177,6 +1186,12 @@ impl Supervisor {
             tun_name: tun_name.to_string(),
             mixed_port: matches!(start_opts.mode, ConnectMode::SystemProxy).then_some(mixed_port),
             path_probe: PathProbe::new(path_endpoint),
+            service_proxy: format!(
+                "http://{}:{}@127.0.0.1:{}",
+                service_endpoint.username.unwrap_or_default(),
+                service_endpoint.password.unwrap_or_default(),
+                service_endpoint.port
+            ),
             active_mode: split.mode,
             active_geoip: split.geoip.clone(),
             active_geosite: split.geosite.clone(),

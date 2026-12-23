@@ -25,13 +25,14 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cloudflare's device API refuses some TLS 1.3 clients; the known third-party client uses 1.2.
 const TLS12_ONLY_HOST: &str = "api.cloudflareclient.com";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FetchOptions {
     pub user_agent: String,
     pub timeout: Duration,
     pub max_bytes: usize,
     pub allow_http: bool,
-    /// Optional HTTP proxy (`http://127.0.0.1:port`) used when fetching through the active engine.
+    /// Optional HTTP proxy (`http://[user:password@]127.0.0.1:port`) used when fetching through the
+    /// active engine.
     pub proxy: Option<String>,
 }
 
@@ -293,7 +294,8 @@ fn open_session(ua: &str, timeout: Duration, proxy: Option<&str>) -> Result<Hand
 pub fn fetch(url: &str, opts: &FetchOptions) -> Result<String, FetchError> {
     let deadline = Instant::now() + opts.timeout;
     let mut target = validate_url(url, opts.allow_http)?;
-    let session = open_session(&opts.user_agent, opts.timeout, opts.proxy.as_deref())?;
+    let (proxy, _) = split_proxy(opts.proxy.as_deref());
+    let session = open_session(&opts.user_agent, opts.timeout, proxy.as_deref())?;
     for _ in 0..=MAX_REDIRECTS {
         // When routing through the active local proxy (e.g. SystemProxy + Kill Switch), local OS
         // DNS is blocked by WFP and could leak or be poisoned; validate literals in validate_url
@@ -331,6 +333,8 @@ struct Opened {
 }
 
 struct Outgoing<'a> {
+    /// Answered to the proxy only, never to the server.
+    proxy_auth: Option<(&'a str, &'a str)>,
     https: bool,
     host: &'a str,
     port: u16,
@@ -340,6 +344,16 @@ struct Outgoing<'a> {
     body: &'a [u8],
     /// `WINHTTP_DISABLE_*` flags.
     disable: u32,
+}
+
+/// Splits `http://user:password@host:port` into the address WinHTTP takes and the credentials.
+fn split_proxy(proxy: Option<&str>) -> (Option<String>, Option<(&str, &str)>) {
+    let Some(proxy) = proxy else { return (None, None) };
+    let rest = proxy.strip_prefix("http://").unwrap_or(proxy);
+    match rest.rsplit_once('@') {
+        Some((userinfo, address)) => (Some(format!("http://{address}")), userinfo.split_once(':')),
+        None => (Some(proxy.to_string()), None),
+    }
 }
 
 fn open_request(session: &Handle, out: &Outgoing<'_>) -> Result<Opened, FetchError> {
@@ -355,8 +369,13 @@ fn open_request(session: &Handle, out: &Outgoing<'_>) -> Result<Opened, FetchErr
     if req.0.is_null() {
         return Err(last_err());
     }
-    let off = out.disable;
-    if unsafe { WinHttpSetOption(req.0, WINHTTP_OPTION_DISABLE_FEATURE, &off as *const u32 as *const c_void, 4) } == 0 {
+    // WinHTTP drops credentials the caller sets while authentication is disabled. It still signs in
+    // only with what `WinHttpSetCredentials` is given, which here is the proxy's password.
+    let off = match out.proxy_auth {
+        Some(_) => out.disable & !WINHTTP_DISABLE_AUTHENTICATION,
+        None => out.disable,
+    };
+    if off != 0 && unsafe { WinHttpSetOption(req.0, WINHTTP_OPTION_DISABLE_FEATURE, &off as *const u32 as *const c_void, 4) } == 0 {
         return Err(last_err());
     }
     for (name, value) in out.headers {
@@ -368,25 +387,43 @@ fn open_request(session: &Handle, out: &Outgoing<'_>) -> Result<Opened, FetchErr
     }
     let len = u32::try_from(out.body.len()).map_err(|_| FetchError::TooLarge(u32::MAX as usize))?;
     let body = if out.body.is_empty() { null() } else { out.body.as_ptr() as *const c_void };
-    if unsafe { WinHttpSendRequest(req.0, null(), 0, body, len, len, 0) } == 0
-        || unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0
+    let exchange = || -> Result<u32, FetchError> {
+        // SAFETY: a live request; `body` outlives the call and `len` is its length.
+        if unsafe { WinHttpSendRequest(req.0, null(), 0, body, len, len, 0) } == 0
+            || unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0
+        {
+            return Err(last_err());
+        }
+        let mut status: u32 = 0;
+        let mut size: u32 = 4;
+        if unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut size,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_err());
+        }
+        Ok(status)
+    };
+    let mut status = exchange()?;
+    if status == 407
+        && let Some((user, password)) = out.proxy_auth
     {
-        return Err(last_err());
-    }
-    let mut status: u32 = 0;
-    let mut len: u32 = 4;
-    if unsafe {
-        WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            &mut status as *mut u32 as *mut c_void,
-            &mut len,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(last_err());
+        let (user, password) = (wide(user), wide(password));
+        // SAFETY: a live request and two null-terminated strings.
+        if unsafe {
+            WinHttpSetCredentials(req.0, WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC, user.as_ptr(), password.as_ptr(), null_mut())
+        } == 0
+        {
+            return Err(last_err());
+        }
+        status = exchange()?;
     }
     Ok(Opened { req, _conn: conn, status })
 }
@@ -416,6 +453,7 @@ fn fetch_once(session: &Handle, t: &ParsedUrl, opts: &FetchOptions, deadline: In
     let opened = open_request(
         session,
         &Outgoing {
+            proxy_auth: split_proxy(opts.proxy.as_deref()).1,
             https: t.https,
             host: &t.host,
             port: t.port,
@@ -462,7 +500,8 @@ pub(crate) fn send(request: &HttpRequest, proxy: Option<&str>) -> Result<HttpRes
     if proxy.is_none() {
         verify_resolved_host(&target.host, target.port)?;
     }
-    let session = open_session(request.user_agent, request.timeout, proxy)?;
+    let (address, proxy_auth) = split_proxy(proxy);
+    let session = open_session(request.user_agent, request.timeout, address.as_deref())?;
     if request.host == TLS12_ONLY_HOST {
         let protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         // SAFETY: a live session and a u32 option of its own size.
@@ -483,6 +522,7 @@ pub(crate) fn send(request: &HttpRequest, proxy: Option<&str>) -> Result<HttpRes
     let opened = open_request(
         &session,
         &Outgoing {
+            proxy_auth,
             https: target.https,
             host: &target.host,
             port: target.port,
@@ -607,6 +647,57 @@ mod tests {
         (port, server)
     }
 
+    /// With the flags `send` uses, which turn WinHTTP's automatic authentication off. HTTPS matters
+    /// separately: the password then has to go on the CONNECT, not inside the tunnel.
+    #[test]
+    fn a_proxy_that_asks_for_the_password_gets_it() {
+        const ASK: &str = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\n\r\n";
+        const DONE: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for https in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let proxy = std::thread::spawn(move || {
+                let mut seen: Vec<String> = Vec::new();
+                // WinHTTP may answer on the same connection or open another.
+                while seen.len() < 2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut got = [0u8; 4096];
+                    while seen.len() < 2 {
+                        let n = stream.read(&mut got).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        seen.push(String::from_utf8_lossy(&got[..n]).into_owned());
+                        let _ = stream.write_all(if seen.len() == 1 { ASK } else { DONE }.as_bytes());
+                    }
+                }
+                seen
+            });
+            let address = format!("http://user:secret@127.0.0.1:{port}");
+            let (address, proxy_auth) = split_proxy(Some(&address));
+            let session = open_session("test-agent/1", Duration::from_secs(5), address.as_deref()).unwrap();
+            // The reply to the tunnel request is an error either way; what was sent is what counts.
+            let _ = open_request(
+                &session,
+                &Outgoing {
+                    proxy_auth,
+                    https,
+                    host: "example.invalid",
+                    port: if https { 443 } else { 80 },
+                    path: "/a",
+                    verb: "GET",
+                    headers: &[],
+                    body: &[],
+                    disable: WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
+                },
+            );
+            let seen = proxy.join().unwrap();
+            assert!(!seen[0].contains("Proxy-Authorization"), "{}", seen[0]);
+            // base64 of `user:secret`
+            assert!(seen[1].contains("Proxy-Authorization: Basic dXNlcjpzZWNyZXQ="), "https={https}: {}", seen[1]);
+        }
+    }
+
     /// `open_request` then `read_body`, as `send` uses them, but over plain HTTP to loopback.
     fn exchange(reply: &'static str, verb: &str, max: usize) -> (u32, Result<Vec<u8>, FetchError>, String) {
         let (port, server) = serve(reply);
@@ -615,6 +706,7 @@ mod tests {
         let opened = open_request(
             &session,
             &Outgoing {
+                proxy_auth: None,
                 https: false,
                 host: "127.0.0.1",
                 port,

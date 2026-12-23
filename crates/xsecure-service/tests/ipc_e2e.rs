@@ -3142,6 +3142,9 @@ fn a_subscription_refresh_during_a_rebuild_stays_in_the_tunnel() {
     let url = "https://198.51.100.7/list";
     let sub = rig.c.call("subscriptions.add", json!({"name": "s", "url": url})).unwrap()["id"].clone();
     rig.connect(&id);
+    let inbounds = run_config(&rig.state)["inbounds"].clone();
+    let service = inbounds.as_array().unwrap().iter().find(|i| i["tag"] == "service-in").expect("private inbound");
+    assert!(service["users"][0]["password"].as_str().is_some_and(|p| p.len() >= 32), "not password protected");
     let mut settings = rig.c.call("settings.get", json!({})).unwrap();
     settings["remote_dns"] = json!("https://9.9.9.9/dns-query");
     assert_eq!(rig.c.call("settings.set", settings).unwrap()["applied"], "restarting");

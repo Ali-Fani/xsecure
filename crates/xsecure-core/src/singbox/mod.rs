@@ -1225,6 +1225,31 @@ pub fn add_proxy_inbound(
     Ok(())
 }
 
+/// Add the authenticated loopback inbound the service sends its own downloads through. Unlike
+/// [`add_proxy_inbound`] the usual rules decide where they go. A download made through it fails when
+/// the engine stops, where an ordinary socket would leave outside the tunnel. Private addresses are
+/// refused: the caller no longer resolves names itself, so this is where that is checked.
+pub fn add_service_inbound(config: &mut Value, endpoint: &SidecarEndpoint) -> Result<(), BuildError> {
+    const TAG: &str = "service-in";
+    let (Some(user), Some(password)) = (&endpoint.username, &endpoint.password) else {
+        return Err(BuildError::Empty("loopback proxy credentials"));
+    };
+    config["inbounds"].as_array_mut().expect("sing-box inbounds").push(json!({
+        "type": "mixed", "tag": TAG, "listen": "127.0.0.1", "listen_port": endpoint.port,
+        "users": [{"username": user, "password": password}],
+    }));
+    let existing = &mut config["route"]["rules"];
+    let mut rules = vec![
+        json!({"inbound": [TAG], "action": "resolve"}),
+        json!({"inbound": [TAG], "ip_is_private": true, "action": "reject"}),
+    ];
+    if let Some(existing) = existing.as_array_mut() {
+        rules.append(existing);
+    }
+    *existing = json!(rules);
+    Ok(())
+}
+
 /// One profile to probe and the loopback port that reaches it.
 pub struct ProbeInbound<'a> {
     pub id: &'a str,

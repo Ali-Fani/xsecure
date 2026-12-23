@@ -1191,12 +1191,13 @@ fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The proxy for the service's own downloads: the current connection's, or none when they already go
-/// the right way (TUN mode, or not connected). `Err` while a connection is being made, rebuilt or
-/// restarted: a direct request would then leave outside the tunnel.
+/// The proxy for the service's own downloads: the current connection's private one in every mode, or
+/// none when not connected. TUN mode needs it too: an engine torn down mid-download must fail the
+/// request rather than let it carry on outside the tunnel. `Err` while a connection is being made,
+/// rebuilt or restarted.
 fn route(inner: &Inner) -> Result<Option<String>, ()> {
     match &inner.sup {
-        Some(sup) if sup.state() == EngineState::Running => Ok(inner.mixed_port.map(|p| format!("http://127.0.0.1:{p}"))),
+        Some(sup) if sup.state() == EngineState::Running => Ok(Some(sup.service_proxy().to_string())),
         None if inner.connected_target.is_none() => Ok(None),
         _ => Err(()),
     }
