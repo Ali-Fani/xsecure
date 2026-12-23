@@ -56,6 +56,8 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. Fil
 
 - **Xray in groups:** Auto and `profiles.urltest` run one shared `xray.exe` (`RunningSidecar::start_xray_hub`, one SOCKS port per profile) behind `socks` members of the sing-box group. Profiles Xray refuses (`run -test`) are left out, so the engine's `selector_ids()` can be fewer than requested. Only the shared process is restarted on exit; a single-profile sidecar still fails the connection.
 - **Locking during `connect`:** `ipc_server::connect` clones state, sets `connect_gen` + `cancel`, **drops `sh.inner`**, then acquires `sh.connect_op` and calls `Supervisor::start_with`. Never hold `sh.inner` across engine startup, or `status`, `disconnect`, and other RPCs freeze.
+- **Lock order:** `probes`, `connect_op`, `inner`, `auto`, `book`. Anything that tests, changes or removes a provider's server takes `probes` first; a test reads the servers only after that.
+- **Downloads by the service:** ask `wait_for_route` for each one, never `inner.mixed_port`: it is `None` during a rebuild, not only when disconnected.
 - **`sing-box 1.14.10` specifics:**
   - `WireGuard` uses the top-level `"endpoints"` array (not `"outbounds"`).
   - `Protocol::Naive` parses/exports in `xsecure-core` but returns `BuildError::Unsupported("naive outbound requires libcronet.dll, which xsecure does not bundle")`.

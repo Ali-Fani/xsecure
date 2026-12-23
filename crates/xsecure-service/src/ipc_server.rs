@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,7 @@ use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 use crate::auto_select::{self, Book, Candidate, Decider, Decision, Scheduler};
 use crate::clash;
 use crate::bypass;
-use crate::quality::Quality;
+use crate::quality::{Plan, Quality};
 use crate::sources::{self, HttpRequest, HttpResponse, Jobs, SourceError, SourceHost};
 use crate::killswitch::Allow;
 use crate::log;
@@ -192,8 +192,12 @@ const MAX_PING_IDS: usize = 200;
 const PING_THREADS: usize = 8;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_INFLIGHT_MAX: usize = 32;
-/// How long an endpoint test waits for another test of a provider's server.
+/// How long a client's request waits for a test of a provider's server.
 const PROBE_WAIT: Duration = Duration::from_secs(60);
+const PROBE_BUSY: &str = "another server test is running; try again later";
+/// How long a download waits for a connection that is being made.
+const ROUTE_WAIT: Duration = Duration::from_secs(45);
+const ROUTE_BUSY: &str = "the connection is still starting; try again when it is up";
 const DELAY_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 const CHAIN_QUALITY_UNAVAILABLE: &str = "quality check is unavailable for chained servers";
 const AUTO_PROFILE_ID: &str = ipc::AUTO_PROFILE_ID;
@@ -203,7 +207,8 @@ struct Shared {
     /// Serializes connect/disconnect/switch engine lifecycle transitions without holding `inner`.
     connect_op: Mutex<()>,
     /// Held while a temporary engine tests a provider's server, so one identity is never in two
-    /// tests at once. Taken before `connect_op`.
+    /// tests at once, and while such a server is changed or removed, so no test outlives its keys.
+    /// Taken before `connect_op`. A test reads the servers only once it holds this.
     probes: Arc<Mutex<()>>,
     connect_gen: AtomicU64,
     ipv6_tun_failed: AtomicBool,
@@ -1177,13 +1182,70 @@ fn refresher(sh: &Arc<Shared>) {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
-        let _ = refresh(sh, None);
-        wait = REFRESH_EVERY;
+        // A connection that was still starting is asked again soon, not in 12 hours.
+        wait = if refresh(sh, None).is_err_and(|e| e == ROUTE_BUSY) { REFRESH_FIRST } else { REFRESH_EVERY };
     }
 }
 
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The proxy for the service's own downloads: the current connection's, or none when they already go
+/// the right way (TUN mode, or not connected). `Err` while a connection is being made, rebuilt or
+/// restarted: a direct request would then leave outside the tunnel.
+fn route(inner: &Inner) -> Result<Option<String>, ()> {
+    match &inner.sup {
+        Some(sup) if sup.state() == EngineState::Running => Ok(inner.mixed_port.map(|p| format!("http://127.0.0.1:{p}"))),
+        None if inner.connected_target.is_none() => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// Waits until there is a [`route`]. Call it for every download, holding no lock.
+fn wait_for_route(sh: &Shared, cancel: &AtomicBool) -> Result<Option<String>, SourceError> {
+    let deadline = Instant::now() + ROUTE_WAIT;
+    loop {
+        if let Ok(proxy) = route(&lock_or_recover(&sh.inner)) {
+            return Ok(proxy);
+        }
+        check_waiting(sh, cancel)?;
+        if Instant::now() >= deadline {
+            return Err(SourceError::Refused(ROUTE_BUSY));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Takes `probes`, waiting for a running test to end, for ever when there is no `limit`. Holding
+/// `connect_op` or `inner` here would deadlock.
+fn claim_probes<'a>(sh: &'a Shared, cancel: &AtomicBool, limit: Option<Duration>) -> Result<MutexGuard<'a, ()>, SourceError> {
+    let start = Instant::now();
+    loop {
+        match sh.probes.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        check_waiting(sh, cancel)?;
+        if limit.is_some_and(|limit| start.elapsed() >= limit) {
+            return Err(SourceError::Refused(PROBE_BUSY));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn check_waiting(sh: &Shared, cancel: &AtomicBool) -> Result<(), SourceError> {
+    if sh.stop.load(Ordering::SeqCst) {
+        return Err(SourceError::Host("service is stopping".into()));
+    }
+    if cancel.load(Ordering::SeqCst) { Err(SourceError::Cancelled) } else { Ok(()) }
+}
+
+/// [`claim_probes`] for a client's request that changes server `id`; None when no provider owns it.
+fn claim_probes_for<'a>(sh: &'a Shared, id: Option<&str>) -> Result<Option<MutexGuard<'a, ()>>, String> {
+    let owned = id.is_some_and(|id| lock_or_recover(&sh.inner).store.provider_of(id).is_some());
+    owned.then(|| claim_probes(sh, &AtomicBool::new(false), Some(PROBE_WAIT))).transpose().map_err(|e| e.to_string())
 }
 
 /// Fetch, parse and apply one subscription (or all). Never refreshes concurrently with itself;
@@ -1195,10 +1257,9 @@ fn refresh(sh: &Arc<Shared>, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, 
         user_agent: Option<String>,
     }
     let _one_at_a_time = lock_or_recover(&sh.refresh_lock);
-    let (targets, proxy) = {
+    let targets = {
         let inner = lock_or_recover(&sh.inner);
-        let proxy = inner.mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
-        let targets = match id {
+        match id {
             Some(i) => {
                 let s = inner.store.subscription(i).ok_or("unknown subscription")?;
                 vec![RefreshTarget { id: s.id.clone(), url: s.url.clone(), user_agent: s.user_agent.clone() }]
@@ -1209,13 +1270,14 @@ fn refresh(sh: &Arc<Shared>, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, 
                 .iter()
                 .map(|s| RefreshTarget { id: s.id.clone(), url: s.url.clone(), user_agent: s.user_agent.clone() })
                 .collect(),
-        };
-        (targets, proxy)
+        }
     };
     log_info!("refreshing {} subscription(s)", targets.len());
     let mut out = Vec::new();
     for RefreshTarget { id, url, user_agent } in targets {
-        let mut opts = FetchOptions { proxy: proxy.clone(), ..FetchOptions::default() };
+        // For each one: applying the last one, or the user, may have changed the connection.
+        let proxy = wait_for_route(sh, &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+        let mut opts = FetchOptions { proxy, ..FetchOptions::default() };
         if let Some(u) = user_agent.filter(|s| !s.trim().is_empty()) {
             opts.user_agent = u;
         }
@@ -1306,16 +1368,19 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     let mut compat: Vec<(String, xsecure_core::Profile)> = Vec::new();
     let mut seen_compat = BTreeSet::new();
 
-    // Before reading the servers, so a test that waited uses them as they are now.
-    let provider_probe = {
-        let inner = lock_or_recover(&sh.inner);
-        let entry = inner.store.settings().entry.as_ref();
-        ids.iter().chain(entry).any(|id| inner.store.provider_of(id).is_some())
-    };
-    let _probes = provider_probe.then(|| lock_or_recover(&sh.probes));
-
+    // Taken before reading the servers, so a test that waited uses them as they are now. Asked again
+    // under the lock that reads them: the entry may have become a provider's server meanwhile.
+    let mut probes = None;
     let (remote_dns, entry) = {
-        let inner = lock_or_recover(&sh.inner);
+        let inner = loop {
+            let inner = lock_or_recover(&sh.inner);
+            let mut used = ids.iter().chain(inner.store.settings().entry.as_ref());
+            if probes.is_some() || !used.any(|id| inner.store.provider_of(id).is_some()) {
+                break inner;
+            }
+            drop(inner);
+            probes = Some(lock_or_recover(&sh.probes));
+        };
         if inner.store.entry_unavailable() {
             return Err(ENTRY_UNAVAILABLE.into());
         }
@@ -1385,20 +1450,29 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
 }
 
 /// Starts a background quality check; results are read with `quality.status`.
-fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
+fn quality_start(sh: &Arc<Shared>, ids: Vec<String>) -> Result<(), String> {
     if ids.len() > MAX_PING_IDS || !ids.iter().all(|i| valid_id(i)) {
         return Err("invalid ids".into());
     }
+    let mut seen = BTreeSet::new();
+    let ids: Vec<String> = ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+    let provider_probe = {
+        let inner = lock_or_recover(&sh.inner);
+        ids.iter().any(|id| inner.store.provider_of(id).is_some())
+    };
+    let gate = provider_probe.then(|| sh.probes.clone());
+    let total = ids.len();
+    let shared = sh.clone();
+    Quality::start(&sh.quality, total, gate, move || quality_plan(&shared, ids))
+}
+
+/// The servers as they are now. Called when the check starts, not when it is asked for.
+fn quality_plan(sh: &Shared, ids: Vec<String>) -> Plan {
     let mut targets = Vec::new();
     let mut rejected = Vec::new();
-    let mut provider_probe = false;
     let remote_dns = {
         let inner = lock_or_recover(&sh.inner);
-        let mut seen = BTreeSet::new();
         for id in ids {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
             match inner.store.get(&id) {
                 None => rejected.push((id, "unknown profile")),
                 Some(_) if inner.store.settings().entry.is_some() => rejected.push((id, CHAIN_QUALITY_UNAVAILABLE)),
@@ -1406,16 +1480,12 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
                 Some(s) if !is_probeable(&id, &s.profile) => {
                     rejected.push((id, "unsupported protocol for quality check"))
                 }
-                Some(s) => {
-                    provider_probe |= inner.store.provider_of(&id).is_some();
-                    targets.push((id, s.profile.clone()));
-                }
+                Some(s) => targets.push((id, s.profile.clone())),
             }
         }
         inner.store.settings().remote_dns.clone()
     };
-    let gate = provider_probe.then(|| sh.probes.clone());
-    Quality::start(&sh.quality, targets, rejected, remote_dns, gate)
+    Plan { targets, rejected, remote_dns }
 }
 
 static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -1693,6 +1763,7 @@ fn save_server(
     profile: Profile,
     save: impl FnOnce(&mut Store, Profile) -> io::Result<String>,
 ) -> Result<String, String> {
+    let _probes = claim_probes_for(sh, replaces)?;
     let _op = lock_or_recover(&sh.connect_op);
     let mut inner = lock_or_recover(&sh.inner);
     let changed_entry = replaces.filter(|id| inner.store.settings().entry.as_deref() == Some(*id));
@@ -1720,6 +1791,7 @@ fn save_server(
 
 /// Removes a server. False when there is no such server.
 fn delete_server(sh: &Arc<Shared>, id: &str) -> Result<bool, String> {
+    let _probes = claim_probes_for(sh, Some(id))?;
     let _op = lock_or_recover(&sh.connect_op);
     let mut inner = lock_or_recover(&sh.inner);
     let removed_entry = inner.store.settings().entry.as_deref() == Some(id);
@@ -1816,7 +1888,13 @@ impl SourceHost for Host {
         }
     }
 
-    fn commit(&self, id: ProviderId, data: Value, servers: Vec<(&'static str, Option<Profile>)>) -> Result<(), SourceError> {
+    fn commit(
+        &self,
+        id: ProviderId,
+        data: Value,
+        servers: Vec<(&'static str, Option<Profile>)>,
+        cancel: &AtomicBool,
+    ) -> Result<(), SourceError> {
         self.check_running()?;
         let servers = servers
             .into_iter()
@@ -1825,6 +1903,17 @@ impl SourceHost for Host {
                 Ok((key, profile.map_err(|e| SourceError::Host(e.to_string()))?))
             })
             .collect::<Result<Vec<_>, SourceError>>()?;
+        // Until this action ends only the user can touch these servers, by removing them, so what is
+        // asked here still holds below. No time limit: giving up would lose a new registration.
+        let retires_keys = {
+            let inner = lock_or_recover(&self.0.inner);
+            servers.iter().any(|(key, profile)| {
+                inner.store.provider_server(id.as_str(), key).is_some_and(|old| {
+                    profile.as_ref().is_none_or(|p| connects_differently(&old.profile, p))
+                })
+            })
+        };
+        let _probes = retires_keys.then(|| claim_probes(&self.0, cancel, None)).transpose()?;
         let _op = lock_or_recover(&self.0.connect_op);
         let mut inner = lock_or_recover(&self.0.inner);
         let (mut stale, mut entry_removed) = (false, false);
@@ -1853,26 +1942,16 @@ impl SourceHost for Host {
         Ok(())
     }
 
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
+    fn fetch(&self, request: &HttpRequest, cancel: &AtomicBool) -> Result<HttpResponse, SourceError> {
         // As in `refresh`: through the current connection when there is one.
-        let proxy = lock_or_recover(&self.0.inner).mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
+        let proxy = wait_for_route(&self.0, cancel)?;
         subscriptions::send(request, proxy.as_deref()).map_err(SourceError::Fetch)
     }
 
-    fn probe(&self, profile: &Profile) -> Result<Option<u32>, SourceError> {
+    fn probe(&self, profile: &Profile, cancel: &AtomicBool) -> Result<Option<u32>, SourceError> {
+        self.check_running()?;
         // Waits for a URL test or quality check of a provider's server to end.
-        let deadline = Instant::now() + PROBE_WAIT;
-        let _probes = loop {
-            self.check_running()?;
-            match self.0.probes.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-                Err(TryLockError::WouldBlock) => {
-                    return Err(SourceError::Refused("another server test is running; try again later"));
-                }
-            }
-        };
+        let _probes = claim_probes(&self.0, cancel, Some(PROBE_WAIT))?;
         // Held for the test, so no connection starts with the same identity meanwhile.
         let _op = lock_or_recover(&self.0.connect_op);
         let remote_dns = {
@@ -3677,6 +3756,132 @@ fn validate_routing(r: &ipc::RoutingSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WARP_LINK: &str = "trojan://pw@192.0.2.1:443?sni=example.com#warp";
+
+    /// A server that never runs: no pipe clients and no engine binaries. Holds one WARP server.
+    fn idle_server() -> (Server, String) {
+        let name = format!("xsecure-unit-{}", store::new_id());
+        let dir = std::env::temp_dir().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(dir.clone()).unwrap();
+        let id = store.put_provider_server("warp", "main", xsecure_core::parse_link(WARP_LINK).unwrap()).unwrap();
+        let config = Config::user_mode(format!(r"\\.\pipe\{name}"), dir.join("no-engines"));
+        (Server::new(store, config).unwrap(), id)
+    }
+
+    fn soon(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Long enough for a thread that does not wait to be done.
+    fn still_waiting<T>(thread: &JoinHandle<T>) -> bool {
+        std::thread::sleep(Duration::from_millis(400));
+        !thread.is_finished()
+    }
+
+    #[test]
+    fn a_queued_quality_check_does_not_use_a_removed_identity() {
+        let (server, id) = idle_server();
+        let sh = &server.shared;
+        let test = lock_or_recover(&sh.probes);
+        quality_start(sh, vec![id.clone(), id.clone()]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((sh.quality.state().total, sh.quality.state().done), (1, 0));
+        lock_or_recover(&sh.inner).store.remove(&id).unwrap();
+        drop(test);
+        soon("the check ends", || !sh.quality.state().running);
+        let results = sh.quality.state().results;
+        assert_eq!((results.len(), results[0].error.as_deref()), (1, Some("unknown profile")));
+    }
+
+    #[test]
+    fn an_identity_changes_only_after_the_test_that_uses_it() {
+        let (server, id) = idle_server();
+        let sh = &server.shared;
+        let stored = || lock_or_recover(&sh.inner).store.get(&id).map(|s| s.profile.clone());
+        let commit = |profile: Option<Profile>, cancel: &Arc<AtomicBool>| {
+            let (host, cancel) = (Host(sh.clone()), cancel.clone());
+            std::thread::spawn(move || host.commit(ProviderId::Warp, serde_json::json!({}), vec![("main", profile)], &cancel))
+        };
+        let (go, cancelled) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let old = stored().unwrap();
+        let new = xsecure_core::parse_link(&WARP_LINK.replace("pw@", "other@")).unwrap();
+
+        // Replaced by its provider, removed by its provider, removed by the user.
+        let test = lock_or_recover(&sh.probes);
+        let replace = commit(Some(new.clone()), &go);
+        assert!(still_waiting(&replace) && stored() == Some(old.clone()));
+        // Nothing else stalls meanwhile.
+        drop(sh.connect_op.try_lock().expect("a waiting change holds no other lock"));
+        drop(test);
+        replace.join().unwrap().unwrap();
+        assert!(stored() == Some(new.clone()));
+
+        let test = lock_or_recover(&sh.probes);
+        let remove = commit(None, &cancelled);
+        assert!(still_waiting(&remove));
+        cancelled.store(true, Ordering::SeqCst);
+        assert!(matches!(remove.join().unwrap(), Err(SourceError::Cancelled)));
+        assert!(stored() == Some(new.clone()), "cancelled while waiting: nothing changes");
+
+        // The same keys under another name are no reason to wait.
+        let renamed = Profile { name: "renamed".into(), ..new };
+        Host(sh.clone()).commit(ProviderId::Warp, serde_json::json!({}), vec![("main", Some(renamed))], &go).unwrap();
+
+        let (shared, server_id) = (sh.clone(), id.clone());
+        let remove = std::thread::spawn(move || delete_server(&shared, &server_id));
+        assert!(still_waiting(&remove) && stored().is_some());
+        drop(test);
+        assert_eq!(remove.join().unwrap(), Ok(true));
+        assert!(stored().is_none());
+    }
+
+    #[test]
+    fn downloads_wait_while_a_connection_is_rebuilt() {
+        let (server, id) = idle_server();
+        let sh = &server.shared;
+        // Loopback is refused before anything is sent, so this test stays on this machine.
+        let request = || HttpRequest {
+            verb: sources::Verb::Get,
+            host: "127.0.0.1",
+            path: "/".into(),
+            user_agent: "test",
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout: Duration::from_secs(1),
+            max_bytes: 1,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let fetch = || {
+            let (host, cancel, request) = (Host(sh.clone()), cancel.clone(), request());
+            std::thread::spawn(move || host.fetch(&request, &cancel).map(|_| ()))
+        };
+        // As `trigger_restart_in_place` leaves it until the new engine runs.
+        let rebuilding = |on: bool| {
+            let target = ipc::ConnectParams { profile_id: id.clone(), mode: ipc::Mode::SystemProxy, group: None };
+            lock_or_recover(&sh.inner).connected_target = on.then_some(target);
+        };
+
+        let sub = lock_or_recover(&sh.inner).store.add_subscription("s".into(), "https://127.0.0.1/s".into()).unwrap();
+        rebuilding(true);
+        let provider = fetch();
+        let shared = sh.clone();
+        let subscription = std::thread::spawn(move || refresh(&shared, Some(&sub)));
+        assert!(still_waiting(&provider) && !subscription.is_finished());
+        cancel.store(true, Ordering::SeqCst);
+        assert!(matches!(provider.join().unwrap(), Err(SourceError::Cancelled)));
+
+        // Disconnected: directly again.
+        rebuilding(false);
+        assert!(subscription.join().unwrap().unwrap()[0].error.is_some());
+        cancel.store(false, Ordering::SeqCst);
+        assert!(matches!(fetch().join().unwrap(), Err(SourceError::Fetch(_))));
+    }
 
     #[test]
     fn named_groups_are_bounded_and_checked() {

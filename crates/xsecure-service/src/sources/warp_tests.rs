@@ -63,6 +63,7 @@ impl SourceHost for Fake {
         _: ProviderId,
         data: Value,
         servers: Vec<(&'static str, Option<Profile>)>,
+        _: &AtomicBool,
     ) -> Result<(), SourceError> {
         if self.reject.load(Ordering::SeqCst) {
             return Err(SourceError::Host("storage error".into()));
@@ -81,7 +82,7 @@ impl SourceHost for Fake {
         *self.data.lock().unwrap() = Some(data);
         Ok(())
     }
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
+    fn fetch(&self, request: &HttpRequest, _: &AtomicBool) -> Result<HttpResponse, SourceError> {
         assert_eq!(request.host, "api.cloudflareclient.com");
         self.sent.lock().unwrap().push(Sent {
             verb: request.verb,
@@ -92,7 +93,7 @@ impl SourceHost for Fake {
         let (status, body) = self.replies.lock().unwrap().pop_front().expect("no request expected");
         Ok(HttpResponse { status, body: body.into_bytes() })
     }
-    fn probe(&self, profile: &Profile) -> Result<Option<u32>, SourceError> {
+    fn probe(&self, profile: &Profile, _: &AtomicBool) -> Result<Option<u32>, SourceError> {
         let endpoint = join_endpoint(&profile.server, profile.port);
         self.probed.lock().unwrap().push(endpoint.clone());
         Ok(self.delays.get(&endpoint).copied())
@@ -476,4 +477,28 @@ fn a_long_hand_ipv6_endpoint_is_usable() {
     let fake = registered();
     fake.run(options(|o| o.endpoint = Some("[2606:4700:00d0:0000:0000:0000:a29f:c009]:2408".into()))).unwrap();
     assert_eq!(fake.server("main").server, "2606:4700:d0::a29f:c009");
+}
+
+#[test]
+fn an_imported_identity_is_stored_in_the_form_the_engine_accepts() {
+    for (written, stored) in [
+        ("10.0.0.1", &["10.0.0.1/32"][..]),
+        ("10.0.0.1/032", &["10.0.0.1/32"]),
+        ("10.0.0.1/+32", &["10.0.0.1/32"]),
+        ("10.0.0.1/24", &["10.0.0.1/24"]),
+        ("FD00:0:0::0001", &["fd00::1/128"]),
+        ("10.0.0.1, fd00::1/064", &["10.0.0.1/32", "fd00::1/64"]),
+        // The engine refuses the same address twice, whatever its prefix.
+        ("10.0.0.1/32, 10.0.0.1, 10.0.0.1/24, 10.0.0.2", &["10.0.0.1/32", "10.0.0.2/32"]),
+    ] {
+        let fake = Fake::default();
+        fake.run(import_action(conf(written, ""))).unwrap();
+        assert_eq!(wireguard(&fake.server("main")).local_addresses, stored, "{written}");
+    }
+
+    let key = PEER.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+    let fake = Fake::default();
+    fake.run(import_action(format!("wireguard://%20{key}@162.159.192.1:2408?publickey={key}&address=10.0.0.1/%2B32"))).unwrap();
+    let wg = wireguard(&fake.server("main"));
+    assert_eq!((wg.private_key.as_str(), wg.local_addresses), (PEER, vec!["10.0.0.1/32".to_string()]));
 }

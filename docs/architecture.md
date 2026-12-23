@@ -98,6 +98,10 @@ VPN Gate records consent before any fetch. A manual refresh uses the fixed HTTPS
 atomically replaces a bounded cache of validated relay metadata and generated OpenVPN settings.
 Selecting a cached relay adds a provider-owned profile. Connecting uses the existing OpenVPN policy.
 
+A provider's server is changed or removed only after a URL test, quality check or endpoint scan that
+uses it has ended, and a waiting test reads the servers again when its turn comes. Downloads by
+sources and subscriptions wait while a connection is being made or rebuilt; they never go direct then.
+
 Servers a source owns can be used but never viewed, exported or edited over IPC.
 
 Clients use four fixed methods: `providers.list`, `providers.get`, `providers.run`,

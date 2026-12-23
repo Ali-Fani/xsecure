@@ -3058,3 +3058,96 @@ fn a_url_test_and_an_endpoint_scan_never_share_an_identity() {
     });
     rig.finish();
 }
+
+/// The engine refuses an address without a prefix. Such an identity used to replace the working one
+/// and stop the connection.
+#[test]
+fn an_identity_with_a_bare_address_keeps_the_connection_running() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(60);
+    let mut rig = AutoRig::with_probe_url("http://198.51.100.1/probe");
+    let id = import_warp(&mut rig.c, WG_CLIENT_PRIVATE, "127.0.0.1:9", false);
+    rig.connect(&id);
+    let text = WireGuardServer::identity(WG_OTHER_PRIVATE, "127.0.0.1:9")
+        .replace("172.16.0.2/32", "172.16.0.2, 172.16.0.2/032, fd00::2/+128");
+    let status = warp(&mut rig.c, json!({"type": "import", "outer": false, "text": text}));
+    assert!(status.get("error").is_none(), "{status}");
+    wait_until("the engine runs with the new identity", || {
+        let state = rig.c.call("status", json!({})).unwrap()["state"].clone();
+        assert_ne!(state, "failed");
+        state == "running" && run_config_text(&rig.state).contains(WG_OTHER_PRIVATE)
+    });
+    assert_eq!(run_config(&rig.state)["endpoints"][0]["address"], json!(["172.16.0.2/32", "fd00::2/128"]));
+    rig.finish();
+}
+
+#[test]
+fn removing_an_identity_leaves_no_test_running_with_its_key() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(90);
+    // Never answers, so the test lasts until its timeout.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut rig = AutoRig::with_probe_url("http://198.51.100.1/probe");
+    let run = rig.state.join("run");
+    let engines = move || {
+        let dirs = std::fs::read_dir(&run).into_iter().flatten().flatten();
+        dirs.filter(|d| d.file_name().to_string_lossy().starts_with("urltest-")).count()
+    };
+    for by_user in [false, true] {
+        let id = import_warp(&mut rig.c, WG_CLIENT_PRIVATE, &silent.local_addr().unwrap().to_string(), false);
+        let (pipe, tested) = (rig.pipe.clone(), id.clone());
+        let test = std::thread::spawn(move || {
+            let mut c = Conn::open(&pipe);
+            c.hello();
+            c.call("profiles.urltest", json!({"ids": [tested]})).unwrap()
+        });
+        wait_until("the test starts an engine", || engines() == 1);
+        if by_user {
+            rig.c.call("profiles.remove", json!({"id": id})).unwrap();
+        } else {
+            warp(&mut rig.c, json!({"type": "remove"}));
+        }
+        assert_eq!(engines(), 0, "a test still holds the removed key");
+        test.join().unwrap();
+    }
+    rig.finish();
+}
+
+/// A download asked for during a rebuild goes through the new engine. 198.51.100.7 is a documentation
+/// address: nothing leaves this machine through the tunnel, and nothing answers outside it.
+#[test]
+fn a_subscription_refresh_during_a_rebuild_stays_in_the_tunnel() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(90);
+    let (seen, asked) = std::sync::mpsc::channel();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = stream.read_line(&mut line);
+            let _ = seen.send(line);
+            let _ = stream.get_mut().write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let mut rig = AutoRig::new();
+    let id = import_all(&mut rig.c, &format!("http://127.0.0.1:{port}#tunnel")).remove(0);
+    let url = "https://198.51.100.7/list";
+    let sub = rig.c.call("subscriptions.add", json!({"name": "s", "url": url})).unwrap()["id"].clone();
+    rig.connect(&id);
+    let mut settings = rig.c.call("settings.get", json!({})).unwrap();
+    settings["remote_dns"] = json!("https://9.9.9.9/dns-query");
+    assert_eq!(rig.c.call("settings.set", settings).unwrap()["applied"], "restarting");
+    let result = rig.c.call("subscriptions.refresh", json!({"id": sub})).unwrap();
+    assert!(result[0]["error"].is_string(), "{result}");
+    let asked: Vec<String> = asked.try_iter().collect();
+    assert!(asked.iter().any(|line| line.starts_with("CONNECT 198.51.100.7:443 ")), "not through the tunnel: {asked:?}");
+    rig.finish();
+}

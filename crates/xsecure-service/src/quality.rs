@@ -36,6 +36,14 @@ struct Job {
     cancel: CancelToken,
 }
 
+/// What a check runs on.
+pub struct Plan {
+    pub targets: Vec<(String, Profile)>,
+    /// Ids that cannot be checked, and why.
+    pub rejected: Vec<(String, &'static str)>,
+    pub remote_dns: String,
+}
+
 pub struct Quality {
     data_dir: PathBuf,
     engine_dir: PathBuf,
@@ -57,13 +65,15 @@ impl Quality {
     }
 
     /// Replaces the previous results. Fails while a check is still running.
+    ///
+    /// `gate` is held for the whole check when it tests a provider's server. `plan` reads the servers
+    /// only after that, so a check that waited never uses one that was replaced or removed meanwhile.
+    /// It accounts for each of the `total` servers.
     pub fn start(
         this: &Arc<Self>,
-        targets: Vec<(String, Profile)>,
-        rejected: Vec<(String, &str)>,
-        remote_dns: String,
-        // Held for the whole check when it tests a provider's server.
+        total: usize,
         gate: Option<Arc<Mutex<()>>>,
+        plan: impl FnOnce() -> Plan + Send + 'static,
     ) -> Result<(), String> {
         let cancel = CancelToken::new();
         {
@@ -71,11 +81,8 @@ impl Quality {
             if job.state.running {
                 return Err("a quality check is already running".into());
             }
-            let results: Vec<ipc::QualityEntry> =
-                rejected.into_iter().map(|(id, why)| failed(id, why.to_string())).collect();
-            let done = count(results.len());
             job.cancel = cancel.clone();
-            job.state = ipc::QualityState { running: true, done, total: done + count(targets.len()), results };
+            job.state = ipc::QualityState { running: true, done: 0, total: count(total), results: Vec::new() };
         }
         let this = Arc::clone(this);
         std::thread::spawn(move || {
@@ -89,6 +96,10 @@ impl Quality {
             let guard = Finished(this);
             let _probes = gate.as_deref().map(lock_or_recover);
             if !cancel.is_cancelled() {
+                let Plan { targets, rejected, remote_dns } = plan();
+                for (id, why) in rejected {
+                    guard.0.push(failed(id, why.to_string()));
+                }
                 guard.0.run(&targets, &remote_dns, &cancel);
             }
         });
@@ -323,9 +334,8 @@ mod tests {
         let quality = Arc::new(Quality::new(dir.clone(), dir.clone(), dir));
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().unwrap();
-        let (mut profiles, _) = xsecure_core::parse_many("socks5://127.0.0.1:1");
-        let targets = vec![("a".to_string(), profiles.remove(0))];
-        Quality::start(&quality, targets, Vec::new(), "1.1.1.1".into(), Some(gate.clone())).unwrap();
+        let plan = || -> Plan { panic!("the servers are read before the other test ended") };
+        Quality::start(&quality, 1, Some(gate.clone()), plan).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!((quality.state().running, quality.state().done), (true, 0));
 

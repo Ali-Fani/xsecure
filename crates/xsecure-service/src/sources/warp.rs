@@ -229,15 +229,25 @@ fn keep(cx: &SourceCx<'_>, outer: bool, identity: Stored) -> Result<(), SourceEr
     save(cx, &data)
 }
 
-fn base64_key(text: &str) -> bool {
-    decode_wireguard_bytes::<32>(text).is_some()
+/// A key as the engine reads it: plain base64, nothing around it.
+fn base64_key(text: &str) -> Option<String> {
+    decode_wireguard_bytes::<32>(text).map(|key| encode_wireguard_bytes(&key))
 }
 
-fn address(text: &str) -> bool {
-    let (ip, prefix) = text.split_once('/').map_or((text, None), |(ip, prefix)| (ip, Some(prefix)));
-    let Ok(ip) = ip.parse::<IpAddr>() else { return false };
-    let bits = if ip.is_ipv4() { 32 } else { 128 };
-    prefix.is_none_or(|p| p.parse::<u8>().is_ok_and(|p| p <= bits))
+/// Tunnel addresses as the engine reads them: `ip/bits` without leading zeros or a sign, and each
+/// address once. A bare address stands for that one host.
+fn addresses(texts: &[String]) -> Option<Vec<String>> {
+    let mut out: Vec<(IpAddr, u8)> = Vec::new();
+    for text in texts {
+        let (ip, prefix) = text.split_once('/').map_or((text.as_str(), None), |(ip, prefix)| (ip, Some(prefix)));
+        let ip: IpAddr = ip.parse().ok()?;
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.map_or(Some(bits), |p| p.parse().ok().filter(|p| *p <= bits))?;
+        if !out.iter().any(|(seen, _)| *seen == ip) {
+            out.push((ip, prefix));
+        }
+    }
+    (!out.is_empty()).then(|| out.iter().map(|(ip, prefix)| format!("{ip}/{prefix}")).collect())
 }
 
 /// An address field of an API answer: absent, or an address of the family the field is for.
@@ -265,15 +275,20 @@ fn import(cx: &SourceCx<'_>, text: &str, outer: bool) -> Result<(), SourceError>
         return refused(BAD);
     };
     let endpoint = join_endpoint(server.trim_matches(['[', ']']), port);
-    if !base64_key(&private_key)
-        || !base64_key(&peer_public_key)
-        || pre_shared_key.as_deref().is_some_and(|k| !base64_key(k))
-        || local_addresses.is_empty()
-        || !local_addresses.iter().all(|a| address(a))
-        || split_endpoint(&endpoint).is_none()
-    {
+    // The engine is stricter than the parsers, and it only says so once this has replaced a working
+    // identity, so everything is stored in the one form it accepts.
+    let (Some(private_key), Some(peer_public_key), Some(addresses), Some(_)) = (
+        base64_key(&private_key),
+        base64_key(&peer_public_key),
+        addresses(&local_addresses),
+        split_endpoint(&endpoint),
+    ) else {
         return refused(BAD);
-    }
+    };
+    let pre_shared_key = match pre_shared_key.map(|k| base64_key(&k)) {
+        Some(None) => return refused(BAD),
+        key => key.flatten(),
+    };
     keep(
         cx,
         outer,
@@ -282,7 +297,7 @@ fn import(cx: &SourceCx<'_>, text: &str, outer: bool) -> Result<(), SourceError>
             private_key,
             peer_public_key,
             pre_shared_key,
-            addresses: local_addresses,
+            addresses,
             endpoint,
             v4: None,
             v6: None,
@@ -369,7 +384,7 @@ fn read_account(identity: &mut Stored, account: &Value) {
 fn parse_registration(private_key: String, reply: &Value) -> Option<Stored> {
     let config = &reply["config"];
     let peer = &config["peers"][0];
-    let peer_public_key = peer["public_key"].as_str().filter(|k| base64_key(k))?.to_string();
+    let peer_public_key = peer["public_key"].as_str().and_then(base64_key)?;
     let interface = &config["interface"]["addresses"];
     let v4 = api_address::<Ipv4Addr>(&interface["v4"])?.map(|ip| format!("{ip}/32"));
     let v6 = api_address::<Ipv6Addr>(&interface["v6"])?.map(|ip| format!("{ip}/128"));

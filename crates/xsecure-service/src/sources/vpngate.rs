@@ -478,7 +478,7 @@ mod tests {
             unreachable!()
         }
 
-        fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
+        fn fetch(&self, request: &HttpRequest, _: &AtomicBool) -> Result<HttpResponse, SourceError> {
             assert_eq!(request.host, "www.vpngate.net");
             assert_eq!(request.path, "/api/iphone/");
             assert_eq!(request.verb, Verb::Get);

@@ -93,15 +93,24 @@ pub(crate) trait SourceHost {
     fn server_id(&self, id: ProviderId, key: &str) -> Option<String>;
     fn put_server(&self, id: ProviderId, key: &str, profile: Profile) -> Result<String, SourceError>;
     fn remove_server(&self, id: ProviderId, key: &str) -> Result<(), SourceError>;
-    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError>;
+    /// While a connection is being made or rebuilt this waits for it. `cancel` ends the waiting here
+    /// and in the methods below, not what follows it.
+    fn fetch(&self, request: &HttpRequest, cancel: &AtomicBool) -> Result<HttpResponse, SourceError>;
     /// Saves the source's data and servers together: all of it is stored, or nothing changes.
-    /// `None` removes that server. A running connection that uses a changed server is rebuilt.
-    fn commit(&self, _id: ProviderId, _data: Value, _servers: Vec<(&'static str, Option<Profile>)>) -> Result<(), SourceError> {
+    /// `None` removes that server. A running connection that uses a changed server is rebuilt, and a
+    /// test that uses one ends first.
+    fn commit(
+        &self,
+        _id: ProviderId,
+        _data: Value,
+        _servers: Vec<(&'static str, Option<Profile>)>,
+        _cancel: &AtomicBool,
+    ) -> Result<(), SourceError> {
         Err(SourceError::Unavailable)
     }
     /// Delay of one server with real traffic through a temporary engine, without storing it.
     /// None when it did not answer.
-    fn probe(&self, _profile: &Profile) -> Result<Option<u32>, SourceError> {
+    fn probe(&self, _profile: &Profile, _cancel: &AtomicBool) -> Result<Option<u32>, SourceError> {
         Err(SourceError::Unavailable)
     }
 }
@@ -173,7 +182,7 @@ impl<'a> SourceCx<'a> {
 
     /// See [`SourceHost::commit`]. The caller loaded `data` from [`Self::view`] in this action.
     pub fn commit<T: Serialize>(&self, data: &T, servers: Vec<(&'static str, Option<Profile>)>) -> Result<(), SourceError> {
-        self.view.host.commit(self.view.id, stored(data)?, servers)
+        self.view.host.commit(self.view.id, stored(data)?, servers, self.cancel)
     }
 
     /// Adds the server this source calls `key`, or replaces it and keeps its id. The same rules as
@@ -188,16 +197,17 @@ impl<'a> SourceCx<'a> {
         self.view.host.remove_server(self.view.id, key)
     }
 
-    /// Through the current connection when there is one, else direct. Never retried the other way.
+    /// Through the current connection when there is one, else direct. Never retried the other way, and
+    /// never direct while a connection is being rebuilt.
     pub fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
         self.check_cancelled()?;
-        self.view.host.fetch(request)
+        self.view.host.fetch(request, self.cancel)
     }
 
     /// See [`SourceHost::probe`].
     pub fn probe(&self, profile: &Profile) -> Result<Option<u32>, SourceError> {
         self.check_cancelled()?;
-        self.view.host.probe(profile)
+        self.view.host.probe(profile, self.cancel)
     }
 }
 
@@ -394,7 +404,7 @@ mod tests {
         fn remove_server(&self, _: ProviderId, _: &str) -> Result<(), SourceError> {
             unreachable!()
         }
-        fn fetch(&self, _: &HttpRequest) -> Result<HttpResponse, SourceError> {
+        fn fetch(&self, _: &HttpRequest, _: &AtomicBool) -> Result<HttpResponse, SourceError> {
             unreachable!()
         }
     }
