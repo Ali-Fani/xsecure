@@ -1,6 +1,6 @@
 [package]
 name = "xsecure-client"
-version = "0.2.8"
+version = "0.2.9"
 description = "Cross-platform IPC client and server identity verifier for xsecure"
 edition.workspace = true
 license = "MIT OR GPL-2.0-or-later"
