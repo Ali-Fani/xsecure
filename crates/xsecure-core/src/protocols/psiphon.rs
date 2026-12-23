@@ -211,3 +211,45 @@ mod tests {
         assert!(PSIPHON.upstream_hosts(&profile, None).is_empty());
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::PSIPHON;
+    use crate::protocols::tests::parse_with;
+    use crate::{LinkError, Profile, Protocol};
+
+    fn profile(sponsor: Option<&str>, propagation: Option<&str>) -> Profile {
+        Profile {
+            name: "n".into(),
+            server: "psiphon.local".into(),
+            port: 1080,
+            protocol: Protocol::Psiphon {
+                region: Some("DE".into()),
+                sponsor_id: sponsor.map(String::from),
+                propagation_channel_id: propagation.map(String::from),
+            },
+        }
+    }
+
+    #[test]
+    fn id_aliases_and_refusals() {
+        assert!(
+            parse_with(&PSIPHON, "psiphon://DE?propagation=a%22b#n")
+                == Err(LinkError::BadValue("psiphon propagation")),
+            "quote"
+        );
+        for (query, expected) in [
+            (
+                "propagation=%20p%20&propagation_channel_id=q",
+                profile(None, Some("p")),
+            ),
+            ("sponsor=a&sponsor_id=b", profile(Some("a"), None)),
+            // An empty first name still hides the second.
+            ("sponsor=&sponsor_id=b", profile(None, None)),
+            ("propagation=&propagation_channel_id=b", profile(None, None)),
+        ] {
+            let link = format!("psiphon://DE?{query}#n");
+            assert!(parse_with(&PSIPHON, &link) == Ok(expected), "{query}");
+        }
+    }
+}

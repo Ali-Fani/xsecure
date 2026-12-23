@@ -216,3 +216,28 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::OPENVPN;
+    use crate::protocols::tests::parse_with;
+    use crate::{OpenVpnProto, Profile, Protocol};
+
+    #[test]
+    fn tcp6_link_becomes_plain_tcp() {
+        let expected = Profile {
+            name: "n".into(),
+            server: "h.example".into(),
+            port: 443,
+            protocol: Protocol::OpenVpn {
+                proto: OpenVpnProto::Tcp,
+                ovpn_config: "client\ndev tun\nproto tcp\nremote h.example 443\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n".into(),
+                username: None,
+                password: None,
+                prefer_dco: true,
+            },
+        };
+        let link = "openvpn://h.example:443?proto=tcp6#n";
+        assert!(parse_with(&OPENVPN, link) == Ok(expected), "tcp6");
+    }
+}

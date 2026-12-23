@@ -467,3 +467,77 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use serde_json::json;
+
+    use super::{HYSTERIA, HYSTERIA2, TUIC};
+    use crate::protocols::tests::parse_with;
+    use crate::protocols::{Driver, Native};
+    use crate::{Profile, Protocol};
+
+    fn profile(protocol: Protocol) -> Profile {
+        Profile {
+            name: "n".into(),
+            server: "h.example".into(),
+            port: 443,
+            protocol,
+        }
+    }
+
+    #[test]
+    fn hysteria2_ignores_allow_insecure() {
+        let expected = profile(Protocol::Hysteria2 {
+            password: "pw".into(),
+            sni: None,
+            insecure: false,
+            obfs_password: None,
+        });
+        let link = "hy2://pw@h.example:443?allowInsecure=1#n";
+        assert!(parse_with(&HYSTERIA2, link) == Ok(expected), "insecure");
+    }
+
+    #[test]
+    fn hysteria_precedence_and_alpn() {
+        let expected = profile(Protocol::Hysteria {
+            auth: Some("q".into()),
+            up_mbps: 50,
+            down_mbps: 100,
+            obfs: None,
+            sni: Some("a".into()),
+            alpn: vec!["h3".into(), "hq".into()],
+            insecure: false,
+        });
+        let link = "hysteria://tok@h.example:443?auth=q&sni=a&peer=b&alpn=h3,%20hq#n";
+        assert!(parse_with(&HYSTERIA, link) == Ok(expected.clone()), "parse");
+        assert!(
+            HYSTERIA.export(&expected)
+                == "hysteria://h.example:443?auth=q&upmbps=50&downmbps=100&sni=a&alpn=h3,hq#n",
+            "export"
+        );
+        let Ok(Native::Outbound(out)) = HYSTERIA.native(&expected, "proxy") else {
+            panic!("native");
+        };
+        assert!(out["tls"]["alpn"] == json!(["h3", "hq"]), "alpn");
+    }
+
+    #[test]
+    fn tuic_prefers_allow_insecure() {
+        for (query, insecure) in [
+            ("allow_insecure=0&insecure=1", false),
+            ("allow_insecure=1&insecure=0", true),
+        ] {
+            let expected = profile(Protocol::Tuic {
+                uuid: "u".into(),
+                password: "p".into(),
+                congestion_control: None,
+                alpn: Vec::new(),
+                sni: None,
+                insecure,
+            });
+            let link = format!("tuic://u:p@h.example:443?{query}#n");
+            assert!(parse_with(&TUIC, &link) == Ok(expected), "{query}");
+        }
+    }
+}

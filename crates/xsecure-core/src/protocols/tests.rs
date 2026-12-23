@@ -7,7 +7,11 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 
+use serde_json::{Value, json};
+
 use super::*;
+use crate::links::validate_edit;
+use crate::parse_link;
 use crate::singbox::{chain_supports_udp, validate_chain, validate_chain_hop};
 
 const BASELINE: &str = include_str!("../../tests/golden/baseline_profiles.json");
@@ -33,15 +37,65 @@ fn input(link: &str) -> (String, &str, &str) {
     (scheme.to_ascii_lowercase(), full, rest)
 }
 
-pub(super) fn check_parse(id: &str, link: &str) {
+/// Literal results recorded from the code that the drivers replaced. Never rewritten: a
+/// difference is a change in behaviour.
+const EXPECTED: &str = include_str!("expected.json");
+
+fn recorded(kind: &str, key: &str) -> Value {
+    static ALL_RECORDS: std::sync::LazyLock<Value> =
+        std::sync::LazyLock::new(|| serde_json::from_str(EXPECTED).expect("expected.json"));
+    ALL_RECORDS[kind]
+        .get(key)
+        .unwrap_or_else(|| panic!("{kind} {key}: not recorded"))
+        .clone()
+}
+
+/// A changed profile (`<fixture> <change>`) stores only what differs from `<fixture>`.
+fn expect(kind: &str, key: &str, got: &Value) {
+    let mut expected = recorded(kind, key);
+    if kind == "profiles"
+        && let Some((fixture, _)) = key.split_once(' ')
+    {
+        let delta = expected;
+        expected = recorded(kind, fixture);
+        for (field, value) in delta.as_object().expect("delta") {
+            expected[field.as_str()] = value.clone();
+        }
+    }
+    assert!(*got == expected, "{kind} {key}");
+}
+
+fn verdict(result: &Result<Profile, LinkError>, original: Option<&Profile>) -> Value {
+    match result {
+        Ok(profile) if Some(profile) == original => json!("same"),
+        Ok(profile) => json!({ "ok": profile }),
+        // Debug keeps the variant and its payload.
+        Err(error) => json!(format!("{error:?}")),
+    }
+}
+
+pub(super) fn parse_with(codec: &dyn Driver, link: &str) -> Result<Profile, LinkError> {
     let (scheme, full, rest) = input(link);
-    let codec = by_scheme(&scheme).unwrap_or_else(|| panic!("{id}: missing scheme {scheme}"));
-    let got = codec.parse(LinkInput {
+    codec.parse(LinkInput {
         scheme: &scheme,
         full,
         rest,
-    });
-    assert!(got == parse_link(link), "{id}: parse via {scheme}");
+    })
+}
+
+fn native_json(result: &Result<Native, BuildError>) -> Value {
+    match result {
+        Ok(Native::Outbound(value)) => json!({ "outbound": value }),
+        Ok(Native::Endpoint(value)) => json!({ "endpoint": value }),
+        Err(error) => json!(format!("{error:?}")),
+    }
+}
+
+pub(super) fn check_parse(id: &str, link: &str) {
+    let (scheme, _, _) = input(link);
+    let codec = by_scheme(&scheme).unwrap_or_else(|| panic!("{id}: missing scheme {scheme}"));
+    let got = parse_with(codec, link);
+    expect("links", link, &verdict(&got, None));
     if let Ok(profile) = got
         && scheme != "vpn"
     {
@@ -142,180 +196,90 @@ fn parses_aliases_with_original_payload() {
     assert_eq!(driver(&decoded.protocol).name(), "wireguard");
 }
 
-pub(super) fn check_hop(id: &str, profile: &Profile, hop: Hop, entry: bool) {
-    let expected = match hop {
-        Hop::Disabled(reason) => Err(BuildError::Unsupported(reason)),
-        Hop::Native => outbound::build_tagged(profile, "hop")
-            .map(|_| ())
-            .map_err(|_| BuildError::Unsupported("This server has unsupported protocol settings")),
-        Hop::XrayBridge => crate::sidecar::build_xray_config(profile, 1, "user", "password")
-            .map(|_| ())
-            .map_err(|_| BuildError::Unsupported("This Xray server has unsupported settings")),
-    };
-    assert_eq!(
-        expected,
-        validate_chain_hop(profile, entry),
-        "{id}: hop (entry={entry})"
-    );
-    match hop {
-        Hop::Native => assert_eq!(profile.engine(), EngineKind::SingBox, "{id}: native engine"),
-        Hop::XrayBridge => assert_eq!(
-            profile.engine(),
-            EngineKind::Sidecar(SidecarKind::Xray),
-            "{id}: bridge engine"
-        ),
-        Hop::Disabled(reason) => assert!(
-            !matches!(
-                reason,
-                "This server has unsupported protocol settings"
-                    | "This Xray server has unsupported settings"
-            ),
-            "{id}: build failure classified as disabled"
-        ),
-    }
+/// Everything a driver, and the code around it, says about one profile.
+fn observe(codec: &dyn Driver, profile: &Profile, cases: &BTreeMap<String, Profile>) -> Value {
+    let link = codec.export(profile);
+    let mut empty = profile.clone();
+    empty.server.clear();
+    let native = codec.native(profile, "proxy");
+    let no_udp_entry = &cases["http-plain"];
+    let pairs = [no_udp_entry, &cases["vless-tcp"], &cases["ikev2-eap"]]
+        .map(|first| format!("{:?}", validate_chain(profile, first)));
+    json!({
+        "link": link,
+        "reparse": verdict(&parse_with(codec, &link), Some(profile)),
+        "edit": verdict(&codec.check_edit(profile), Some(profile)),
+        "empty_edit": verdict(&codec.check_edit(&empty), Some(&empty)),
+        "facts": format!("{:?}", codec.facts(profile)),
+        "hosts": codec.upstream_hosts(profile, None),
+        "native": native_json(&native),
+        "native_hosts": native.as_ref().ok().map(|n| codec.upstream_hosts(profile, Some(n))),
+        "as_entry": format!("{:?}", validate_chain_hop(profile, true)),
+        "as_exit": format!("{:?}", validate_chain_hop(profile, false)),
+        "udp_via_http": chain_supports_udp(profile, no_udp_entry),
+        "pairs": pairs,
+    })
 }
 
-pub(super) fn check_native(id: &str, codec: &dyn Driver, profile: &Profile, tag: &str) {
-    let result = codec.native(profile, tag);
-    match (&result, outbound::build_tagged(profile, tag)) {
-        (Ok(Native::Endpoint(got)), Ok(outbound::Proxy::Endpoint(expected)))
-        | (Ok(Native::Outbound(got)), Ok(outbound::Proxy::Outbound(expected))) => {
-            assert!(got == &expected, "{id}: native payload for {tag}");
-            let hosts = if let Protocol::OpenVpn { .. } = profile.protocol {
-                expected["servers"]
-                    .as_array()
-                    .expect("OpenVPN servers")
-                    .iter()
-                    .map(|server| server["server"].as_str().expect("OpenVPN hostname"))
-                    .collect()
-            } else {
-                vec![profile.server.as_str()]
-            };
-            assert!(
-                codec.upstream_hosts(profile, result.as_ref().ok()) == hosts,
-                "{id}: native hosts for {tag}"
-            );
-        }
-        (Err(got), Err(expected)) => assert!(got == &expected, "{id}: native error for {tag}"),
-        _ => panic!("{id}: native result kind for {tag}"),
-    }
-}
-
-pub(super) fn check_pair(id: &str, profile: &Profile, first: &Profile, dial: Dial) {
-    let expected = validate_chain_hop(first, true)
-        .and_then(|()| validate_chain_hop(profile, false))
-        .and_then(|()| {
-            let needs_udp = match dial {
-                Dial::Stream => false,
-                Dial::NeedsUdp => true,
-                Dial::InspectNative => {
-                    let built = driver(&profile.protocol).native(profile, "exit")?;
-                    let (Native::Outbound(value) | Native::Endpoint(value)) = built;
-                    value["transport"]["type"] == "quic"
-                        || value["servers"].as_array().is_some_and(|servers| {
-                            servers.iter().any(|server| server["network"] == "udp")
-                        })
-                }
-            };
-            if needs_udp && !first.supports_udp() {
-                return Err(BuildError::Unsupported(
-                    "This server needs an entry that carries UDP",
-                ));
-            }
-            Ok(())
-        });
-    assert_eq!(
-        expected,
-        validate_chain(profile, first),
-        "{id}: chain through {}",
-        first.name
-    );
-}
-
-/// Compares every method of the registered driver with today's code for one profile.
+/// Checks every method of the registered driver for one profile against the recorded values.
 /// `cases` is [`fixtures`]; it supplies the entry servers for the pair checks.
 pub(super) fn check_driver(id: &str, profile: &Profile, cases: &BTreeMap<String, Profile>) {
     let codec = driver(&profile.protocol);
-    let facts = codec.facts(profile);
+    let got = observe(codec, profile, cases);
+    expect("profiles", id, &got);
     assert_eq!(
         codec.name(),
         profile.protocol_name(),
         "{id}: canonical name"
     );
 
-    let link = codec.export(profile);
-    assert!(link == to_link(profile), "{id}: export");
-    check_parse(id, &link);
-    assert!(
-        codec.check_edit(profile) == validate_edit(profile),
-        "{id}: edit"
-    );
-    for (name, server) in [(" ", "valid.example.test"), ("valid", "bad host")] {
+    for (name, server, what) in [
+        (" ", "valid.example.test", "name"),
+        ("valid", "bad host", "server"),
+    ] {
         let edited = Profile {
             name: name.into(),
             server: server.into(),
             ..profile.clone()
         };
         assert!(
-            codec.check_edit(&edited) == validate_edit(&edited),
+            codec.check_edit(&edited) == Err(LinkError::BadValue(what)),
             "{id}: edit guards"
         );
         assert_eq!(
             check_edit_fields(&edited).err(),
-            validate_edit(&edited).err(),
+            Some(LinkError::BadValue(what)),
             "{id}: shared edit guards"
         );
     }
 
-    assert_eq!(facts.engine, profile.engine(), "{id}: engine");
-    assert_eq!(facts.udp, profile.supports_udp(), "{id}: UDP");
-    assert_eq!(
-        facts.logs_in_on_start,
-        profile.logs_in_on_start(),
-        "{id}: eager login"
-    );
-    assert_eq!(
-        facts.ip_tunnel,
-        matches!(codec.name(), "wireguard" | "openvpn" | "openconnect"),
-        "{id}: IP tunnel"
-    );
-    let no_udp_entry = &cases["http-plain"];
-    assert_eq!(
-        facts.udp_needs_udp_path,
-        facts.udp && !chain_supports_udp(profile, no_udp_entry),
-        "{id}: expects UDP path",
-    );
-    check_hop(id, profile, facts.entry, true);
-    check_hop(id, profile, facts.exit, false);
-
-    let expected_dial = match facts.exit {
-        Hop::Disabled(_) => Dial::Stream,
-        Hop::XrayBridge if xray_transport_needs_udp(profile) => Dial::NeedsUdp,
-        Hop::XrayBridge => Dial::Stream,
-        Hop::Native
-            if matches!(
-                codec.name(),
-                "hysteria" | "hysteria2" | "tuic" | "wireguard"
-            ) =>
-        {
-            Dial::NeedsUdp
+    // Only the tag differs from the recorded `proxy` config.
+    let mut tagged = got["native"].clone();
+    for placement in ["outbound", "endpoint"] {
+        if let Some(config) = tagged.get_mut(placement) {
+            config["tag"] = json!("custom-exit");
         }
-        Hop::Native => Dial::InspectNative,
-    };
-    assert_eq!(facts.dial, expected_dial, "{id}: dial");
+    }
+    let custom = codec.native(profile, "custom-exit");
+    assert!(native_json(&custom) == tagged, "{id}: custom tag");
+    let custom_hosts = custom
+        .as_ref()
+        .ok()
+        .map(|n| codec.upstream_hosts(profile, Some(n)));
     assert!(
-        codec.upstream_hosts(profile, None) == sidecar_direct_hosts(profile),
-        "{id}: sidecar hosts"
+        json!(custom_hosts) == got["native_hosts"],
+        "{id}: custom tag hosts"
     );
+    let mut empty = profile.clone();
+    empty.server.clear();
     for tag in ["proxy", "custom-exit"] {
-        check_native(id, codec, profile, tag);
-        let mut empty_server = profile.clone();
-        empty_server.server.clear();
-        check_native(&format!("{id} (empty server)"), codec, &empty_server, tag);
+        assert_eq!(
+            codec.native(&empty, tag).err(),
+            Some(BuildError::Empty("profile server")),
+            "{id}: empty server"
+        );
     }
-    for first in [no_udp_entry, &cases["vless-tcp"], &cases["ikev2-eap"]] {
-        check_pair(id, profile, first, facts.dial);
-    }
+
     for effective_udp in [false, true] {
         let mut config = json!({"detour": "first", "tag": "exit"});
         codec.behind_entry(&mut config, ExitContext { effective_udp });
@@ -334,7 +298,7 @@ pub(super) fn check_driver(id: &str, profile: &Profile, cases: &BTreeMap<String,
 }
 
 #[test]
-fn drivers_match_legacy_fixtures() {
+fn drivers_match_recorded_fixtures() {
     let cases = fixtures();
     let mut seen = BTreeSet::new();
     for (id, profile) in &cases {
@@ -345,38 +309,49 @@ fn drivers_match_legacy_fixtures() {
 }
 
 #[test]
-fn shared_helpers_match_legacy() {
+fn shared_helpers_match_recorded_values() {
     for (id, original) in fixtures() {
         let mut empty = original.clone();
         empty.server.clear();
         let mut invalid = original.clone();
         invalid.port = 0;
+        let codec = driver(&original.protocol);
+        if codec.name() != "openvpn" {
+            let record = recorded("profiles", &id);
+            assert!(
+                verdict(&check_round_trip(codec, &original), Some(&original)) == record["edit"],
+                "{id}: round trip"
+            );
+            assert!(
+                verdict(&check_round_trip(codec, &empty), Some(&empty)) == record["empty_edit"],
+                "{id}: round trip without a server"
+            );
+        }
         for profile in [&original, &empty, &invalid] {
-            let codec = driver(&profile.protocol);
-            if codec.name() != "openvpn" {
-                assert!(
-                    check_round_trip(codec, profile) == validate_edit(profile),
-                    "{id}: round trip"
-                );
-            }
-            if !matches!(codec.name(), "tor" | "psiphon") {
-                let mut hosts = sidecar_direct_hosts(profile);
-                hosts.retain(|host| *host == profile.server); // XHTTP may add a download address.
-                assert!(server_hosts(profile, None) == hosts, "{id}: server hosts");
-            }
-            match (
-                native_outbound(profile, "hop", "kind"),
-                outbound::build_tagged(profile, "hop"),
-            ) {
-                (Ok(common), Ok(outbound::Proxy::Outbound(full))) => {
-                    for key in ["tag", "server", "server_port"] {
-                        assert!(common[key] == full[key], "{id}: {key}");
-                    }
-                    assert_eq!(common["type"], "kind");
-                    assert_eq!(common.len(), 4);
+            let hosts: &[&str] = if profile.server.is_empty() {
+                &[]
+            } else {
+                &[profile.server.as_str()]
+            };
+            assert!(server_hosts(profile, None) == hosts, "{id}: server hosts");
+            match native_outbound(profile, "hop", "kind") {
+                Ok(common) => {
+                    assert!(!profile.server.is_empty(), "{id}: empty server accepted");
+                    assert!(
+                        Value::Object(common)
+                            == json!({
+                                "type": "kind",
+                                "tag": "hop",
+                                "server": profile.server,
+                                "server_port": profile.port,
+                            }),
+                        "{id}: common fields"
+                    );
                 }
-                (Err(got), expected) => assert_eq!(Some(got), expected.err(), "{id}: server"),
-                _ => assert!(!profile.server.is_empty(), "{id}: empty server accepted"),
+                Err(error) => {
+                    assert!(profile.server.is_empty(), "{id}: server refused");
+                    assert_eq!(error, BuildError::Empty("profile server"), "{id}: server");
+                }
             }
         }
     }
@@ -425,12 +400,7 @@ fn udp_path_edge_cases() {
         ]
     );
     assert_eq!(codec.facts(&mixed).dial, Dial::InspectNative);
-    check_pair(
-        "ovpn-mixed-remotes (TCP first)",
-        &mixed,
-        &cases["http-plain"],
-        Dial::InspectNative,
-    );
+    check_driver("ovpn-mixed-remotes (TCP first)", &mixed, &cases);
 }
 
 /// Independent import samples from the link integration suite.
@@ -529,15 +499,15 @@ fn edits_pass_common_guards_and_fail_protocol_validation() {
             check_edit_fields(&edited).is_ok(),
             "{id}: common edit guards"
         );
-        let expected = validate_edit(&edited);
-        assert!(
-            expected.is_err(),
-            "{id}: invalid protocol edit accepted by oracle"
-        );
-        assert!(
-            codec.check_edit(&edited) == expected,
-            "{id}: invalid protocol edit"
-        );
+        let got = codec.check_edit(&edited);
+        assert!(got.is_err(), "{id}: invalid protocol edit accepted");
+        expect("bad_edits", &id, &verdict(&got, Some(&edited)));
+        if codec.name() != "openvpn" {
+            assert!(
+                check_round_trip(codec, &edited) == got,
+                "{id}: invalid edit through the shared check"
+            );
+        }
         seen.insert(codec.name());
     }
     assert_eq!(seen, ALL.iter().map(|driver| driver.name()).collect());
@@ -594,4 +564,25 @@ fn xray_udp_and_download_hosts_across_v2ray_protocols() {
             );
         }
     }
+}
+
+#[test]
+fn bad_urls_and_unknown_schemes_do_not_carry_the_link() {
+    for codec in ALL {
+        for scheme in codec.schemes() {
+            if ["vmess", "ss", "vpn"].contains(scheme) {
+                continue; // These read base64, not a URL.
+            }
+            let got = parse_link(&format!("{scheme}://[::secret-value"));
+            assert_eq!(
+                got.err(),
+                Some(LinkError::BadUrl("invalid IPv6 address".into())),
+                "{scheme}"
+            );
+        }
+    }
+    assert_eq!(
+        parse_link("Bogus-Scheme-That-Is-Long://x").err(),
+        Some(LinkError::UnknownScheme("bogus-scheme-tha".into()))
+    );
 }

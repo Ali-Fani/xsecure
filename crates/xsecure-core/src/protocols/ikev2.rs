@@ -131,3 +131,38 @@ mod tests {
         assert!(IKEV2.export(&profile).contains("auth=psk"));
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::IKEV2;
+    use crate::protocols::tests::parse_with;
+    use crate::{IkeV2AuthMethod, Profile, Protocol};
+
+    #[test]
+    fn id_and_certificate_aliases_in_order() {
+        for (query, id, ca) in [
+            (
+                "id=c&remoteid=b&remote_id=a&ca=C&ca_cert=B&ca_cert_pem=A",
+                "a",
+                "A",
+            ),
+            ("id=c&remoteid=b&ca=C&ca_cert=B", "b", "B"),
+            ("id=c&ca=C", "c", "C"),
+        ] {
+            let expected = Profile {
+                name: "n".into(),
+                server: "h.example".into(),
+                port: 500,
+                protocol: Protocol::IkeV2 {
+                    username: None,
+                    password: None,
+                    remote_id: Some(id.into()),
+                    ca_cert_pem: Some(ca.into()),
+                    auth_method: IkeV2AuthMethod::EapMschapv2,
+                },
+            };
+            let link = format!("ikev2://h.example?{query}#n");
+            assert!(parse_with(&IKEV2, &link) == Ok(expected), "{query}");
+        }
+    }
+}

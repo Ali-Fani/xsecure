@@ -233,3 +233,73 @@ mod tests {
         assert_eq!(config, json!({"type": "shadowsocks", "network": "tcp"}));
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::SHADOWSOCKS;
+    use crate::protocols::tests::parse_with;
+    use crate::protocols::{Driver, Native};
+    use crate::{LinkError, Profile, Protocol};
+
+    fn profile(password: &str, port: u16, plugin: Option<&str>, opts: Option<&str>) -> Profile {
+        Profile {
+            name: "n".into(),
+            server: "h.example".into(),
+            port,
+            protocol: Protocol::Shadowsocks {
+                method: "aes-128-gcm".into(),
+                password: password.into(),
+                plugin: plugin.map(String::from),
+                plugin_opts: opts.map(String::from),
+                mux: false,
+            },
+        }
+    }
+
+    #[test]
+    fn credential_forms() {
+        for (link, expected) in [
+            (
+                "ss://aes-128-gcm:p@w@h.example:8388#n",
+                profile("p@w", 8388, None, None),
+            ),
+            (
+                "ss://YWVzLTEyOC1nY206cEB3QGguZXhhbXBsZTo4Mzg4#n",
+                profile("p@w", 8388, None, None),
+            ),
+            (
+                "ss://YWVzLTEyOC1nY206cHc%3D@h.example:8388#n",
+                profile("pw", 8388, None, None),
+            ),
+            (
+                "ss://YWVzLTEyOC1nY206cHdAaC5leGFtcGxlOjgzOA%3D%3D#n",
+                profile("pw", 838, None, None),
+            ),
+            (
+                "ss://YWVzLTEyOC1nY206cHc=@h.example:8388?plugin=obfs-local%3B#n",
+                profile("pw", 8388, Some("obfs-local"), None),
+            ),
+        ] {
+            assert!(parse_with(&SHADOWSOCKS, link) == Ok(expected), "{link}");
+        }
+    }
+
+    #[test]
+    fn empty_plugin_options() {
+        let profile = profile("pw", 8388, Some("obfs-local"), Some(""));
+        assert!(
+            SHADOWSOCKS.export(&profile)
+                == "ss://YWVzLTEyOC1nY206cHc=@h.example:8388?plugin=obfs-local#n",
+            "export"
+        );
+        let Ok(Native::Outbound(out)) = SHADOWSOCKS.native(&profile, "proxy") else {
+            panic!("native");
+        };
+        assert!(out["plugin"] == "obfs-local", "plugin");
+        assert!(out.get("plugin_opts").is_none(), "plugin_opts");
+        assert!(
+            SHADOWSOCKS.check_edit(&profile) == Err(LinkError::BadValue("server settings")),
+            "edit"
+        );
+    }
+}

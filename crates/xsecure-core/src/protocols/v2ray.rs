@@ -727,3 +727,33 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::VLESS;
+    use crate::protocols::Driver;
+    use crate::{Profile, Protocol, Security, Transport};
+
+    #[test]
+    fn vless_flow_is_exported_before_encryption() {
+        let profile = Profile {
+            name: "n".into(),
+            server: "h.example".into(),
+            port: 443,
+            protocol: Protocol::Vless {
+                uuid: "u".into(),
+                flow: Some("xtls-rprx-vision".into()),
+                encryption: Some("mlkem".into()),
+                security: Security::None,
+                transport: Transport::Tcp,
+                mux: false,
+                fragment: None,
+            },
+        };
+        assert!(
+            VLESS.export(&profile)
+                == "vless://u@h.example:443?flow=xtls-rprx-vision&encryption=mlkem&security=none&type=tcp#n",
+            "export"
+        );
+    }
+}

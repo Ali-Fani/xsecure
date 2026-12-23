@@ -560,3 +560,61 @@ mod tests {
         assert_eq!(http_udp, json!({"type": "http", "tag": "exit"}));
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::{HTTP, SOCKS};
+    use crate::protocols::Driver;
+    use crate::protocols::tests::parse_with;
+    use crate::{Profile, Protocol, Security};
+
+    fn https(alpn: &[&str], insecure: bool) -> Profile {
+        Profile {
+            name: "n".into(),
+            server: "h.example".into(),
+            port: 443,
+            protocol: Protocol::Http {
+                username: None,
+                password: None,
+                tls: Security::Tls {
+                    sni: None,
+                    alpn: alpn.iter().map(|a| a.to_string()).collect(),
+                    fingerprint: None,
+                    insecure,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn https_alpn_and_insecure_precedence() {
+        let expected = https(&["h2", "http/1.1"], true);
+        let link = "https://h.example?alpn=h2,http/1.1&allowInsecure=1#n";
+        assert!(parse_with(&HTTP, link) == Ok(expected.clone()), "alpn");
+        assert!(
+            HTTP.export(&expected) == "https://h.example:443?alpn=h2,http%2F1.1&allowInsecure=1#n",
+            "export"
+        );
+        let link = "https://h.example?allowInsecure=0&insecure=1#n";
+        assert!(parse_with(&HTTP, link) == Ok(https(&[], false)), "insecure");
+    }
+
+    #[test]
+    fn socks_base64_password_with_colon() {
+        let expected = Profile {
+            name: "n".into(),
+            server: "h.example".into(),
+            port: 1080,
+            protocol: Protocol::Socks {
+                username: Some("alice".into()),
+                password: Some("p:w".into()),
+            },
+        };
+        let link = "socks://YWxpY2U6cDp3@h.example:1080#n";
+        assert!(parse_with(&SOCKS, link) == Ok(expected.clone()), "parse");
+        assert!(
+            SOCKS.export(&expected) == "socks5://alice:p%3Aw@h.example:1080#n",
+            "export"
+        );
+    }
+}

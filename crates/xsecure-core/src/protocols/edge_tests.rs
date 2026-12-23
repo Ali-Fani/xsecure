@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Edge cases the golden fixtures miss. Compares registered drivers with today's code.
+//! Edge cases the golden fixtures miss, against the values in `expected.json`.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;

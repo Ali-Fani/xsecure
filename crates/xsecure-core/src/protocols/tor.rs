@@ -152,3 +152,28 @@ mod tests {
         assert!(TOR.upstream_hosts(&profile, None).is_empty());
     }
 }
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::TOR;
+    use crate::protocols::Driver;
+    use crate::{Profile, Protocol};
+
+    #[test]
+    fn bridge_export_keeps_order_and_duplicates() {
+        let profile = Profile {
+            name: "Tor (obfs4)".into(),
+            server: "tor.local".into(),
+            port: 9050,
+            protocol: Protocol::Tor {
+                bridges: vec!["obfs4 b".into(), "obfs4 a".into(), "obfs4 b".into()],
+                transport: Some("obfs4".into()),
+            },
+        };
+        assert!(
+            TOR.export(&profile)
+                == "tor://bridges?transport=obfs4&bridge=obfs4%20b&bridge=obfs4%20a&bridge=obfs4%20b#Tor%20(obfs4)",
+            "export"
+        );
+    }
+}
