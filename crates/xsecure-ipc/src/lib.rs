@@ -5,6 +5,7 @@
 //! Transport is a local pipe (or Unix domain socket on macOS/Linux) carrying
 //! newline-delimited JSON, per ADR 0003 and ADR 0011.
 
+pub mod providers;
 pub mod split;
 
 pub use split::{AppMatch, AppRoute, DomainMatch, NamedGroup, RouteTarget, RuleGroup, RuleGroups, SplitMode, SplitTunnel};

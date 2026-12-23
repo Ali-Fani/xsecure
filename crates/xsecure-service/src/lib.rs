@@ -12,6 +12,10 @@ pub mod usage;
 #[cfg(windows)]
 mod engine_text;
 #[cfg(windows)]
+mod engines;
+#[cfg(windows)]
+mod sources;
+#[cfg(windows)]
 pub mod ipc_server;
 #[cfg(windows)]
 pub mod quality;
