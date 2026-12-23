@@ -4712,7 +4712,7 @@ dependencies = [
 
 [[package]]
 name = "xsecure-client"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -4722,7 +4722,7 @@ dependencies = [
 
 [[package]]
 name = "xsecure-ipc"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "serde",
  "serde_json",
