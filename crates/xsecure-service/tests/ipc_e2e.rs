@@ -1601,8 +1601,11 @@ impl AutoRig {
     }
 
     fn with_probe_url(probe_url: &str) -> Self {
+        Self::with_state(probe_url, tmp("state"))
+    }
+
+    fn with_state(probe_url: &str, state: PathBuf) -> Self {
         let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
-        let state = tmp("state");
         let config = Config::privileged(pipe.clone(), true, engine_dir()).with_probe_url(probe_url);
         let server = Server::new(Store::open(state.clone()).unwrap(), config).unwrap();
         let handle = server.handle();
@@ -1626,6 +1629,74 @@ impl AutoRig {
         self.handle.stop();
         self.thread.join().unwrap();
     }
+}
+
+#[test]
+fn unreadable_entry_survives_startup_and_blocks_connect() {
+    use xsecure_service::store::{protect, unprotect};
+
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(20);
+    let state = tmp("unknown-entry");
+    let mut store = Store::open(state.clone()).unwrap();
+    let (ids, _) = store.add_from_links("socks5://entry.invalid:1080\nsocks5://exit.invalid:1080").unwrap();
+    store.set_entry(Some(ids[0].clone())).unwrap();
+    let path = state.join("state.bin");
+    let mut data: Value = serde_json::from_slice(&unprotect(&std::fs::read(&path).unwrap()).unwrap()).unwrap();
+    data["profiles"][0]["profile"]["protocol"] = json!({"Future": {}});
+    std::fs::write(path, protect(&serde_json::to_vec(&data).unwrap()).unwrap()).unwrap();
+
+    let mut rig = AutoRig::with_state(&http_204(), state);
+    let status = rig.c.call("status", json!({})).unwrap();
+    assert_eq!(status["state"], "failed");
+    assert!(status["detail"].as_str().unwrap().contains("entry server is unavailable"));
+    let chain = rig.c.call("chain.get", json!({"exit": null})).unwrap();
+    assert_eq!(chain["entry"], ids[0]);
+    assert_eq!(chain["items"].as_array().unwrap().len(), 1);
+    assert_eq!(chain["items"][0]["id"], ids[1]);
+    assert_eq!(chain["items"][0]["as_exit"], false);
+    let err = rig.c.call("connect", json!({"profile_id": ids[1], "mode": "system_proxy"})).unwrap_err();
+    assert!(err.contains("entry server is unavailable"));
+    rig.finish();
+}
+
+#[test]
+fn removing_entry_subscription_blocks_connections_and_probes() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(30);
+    let state = tmp("subscription-entry");
+    let mut store = Store::open(state.clone()).unwrap();
+    let sub = store.add_subscription("test".into(), "https://sub.invalid/".into()).unwrap();
+    let first = xsecure_core::parse_link("socks5://127.0.0.1:10001").unwrap();
+    store.apply_refresh(&sub, Ok(vec![first]), 1).unwrap();
+    let entry = store.list()[0].id.clone();
+    store.set_entry(Some(entry.clone())).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (ids, _) = store.add_from_links(&format!("socks5://{}", listener.local_addr().unwrap())).unwrap();
+    let exit = &ids[0];
+
+    let mut rig = AutoRig::with_state(&http_204(), state);
+    assert_eq!(rig.connect(exit)["state"], "running");
+    rig.c.call("subscriptions.remove", json!({"id": sub})).unwrap();
+    let status = rig.c.call("status", json!({})).unwrap();
+    assert_eq!(status["state"], "failed");
+    assert!(status["detail"].as_str().unwrap().contains("entry server is unavailable"));
+    assert_eq!(rig.c.call("chain.get", json!({"exit": exit})).unwrap()["entry"], entry);
+    let err = rig.c.call("connect", json!({"profile_id": exit, "mode": "system_proxy"})).unwrap_err();
+    assert!(err.contains("entry server is unavailable"));
+    let err = rig.c.call("profiles.urltest", json!({"ids": [exit]})).unwrap_err();
+    assert!(err.contains("entry server is unavailable"));
+    let ping = rig.c.call("profiles.ping", json!({"ids": [exit]})).unwrap();
+    assert_eq!(ping[0]["error"], "use the URL test for chained servers");
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    rig.c.call("chain.set_entry", json!({"id": null})).unwrap();
+    assert_eq!(rig.c.call("status", json!({})).unwrap()["state"], "stopped");
+    rig.finish();
 }
 
 #[test]
@@ -1772,6 +1843,16 @@ fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
     assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT exit.invalid:"));
     assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT destination.invalid:443 "));
     assert_eq!(rig.c.call("status", json!({})).unwrap()["active_profile_id"], "__auto__");
+    rig.c.call("profiles.remove", json!({"id": first})).unwrap();
+    let failed = rig.c.call("status", json!({})).unwrap();
+    assert_eq!(failed["state"], "failed");
+    assert!(failed["detail"].as_str().unwrap().contains("entry server is unavailable"));
+    assert!(failed["proxy_port"].is_null());
+    assert_eq!(rig.c.call("chain.get", json!({"exit": exit})).unwrap()["entry"], first);
+    for id in [exit, "__auto__"] {
+        let err = rig.c.call("connect", json!({"profile_id": id, "mode": "system_proxy"})).unwrap_err();
+        assert!(err.contains("entry server is unavailable"), "{err}");
+    }
     assert_eq!(rig.c.call("chain.set_entry", json!({"id": null})).unwrap(), json!({"entry": null}));
     rig.finish();
 }

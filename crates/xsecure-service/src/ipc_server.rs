@@ -224,6 +224,8 @@ impl ServerHandle {
     }
 }
 
+const ENTRY_UNAVAILABLE: &str = "The configured entry server is unavailable";
+
 fn empty_status() -> ipc::Status {
     ipc::Status {
         state: ipc::State::Stopped,
@@ -277,6 +279,12 @@ impl Server {
         let ks_adopted = cfg.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon
             && cfg.pipe_name == DEFAULT_PIPE
             && ks_plat::is_enabled();
+        let mut status = empty_status();
+        if store.entry_unavailable() {
+            status.state = ipc::State::Failed;
+            status.detail = ENTRY_UNAVAILABLE.into();
+            status.kill_switch_blocking = ks_adopted;
+        }
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 store,
@@ -294,7 +302,7 @@ impl Server {
             connect_op: Mutex::new(()),
             connect_gen: AtomicU64::new(0),
             ipv6_tun_failed: AtomicBool::new(false),
-            status: Mutex::new(empty_status()),
+            status: Mutex::new(status),
             clients: Mutex::new(Vec::new()),
             pipe_name: cfg.pipe_name,
             engine_dir: cfg.engine_dir,
@@ -1162,9 +1170,9 @@ fn refresh(sh: &Arc<Shared>, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, 
         let n = {
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            let entry = inner.store.settings().entry.clone();
+            let had_entry = inner.store.entry().is_some();
             let n = inner.store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
-            if entry != inner.store.settings().entry {
+            if had_entry && inner.store.entry().is_none() {
                 reload_entry(sh, &mut inner);
             }
             n
@@ -1190,7 +1198,7 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
             .map(|i| {
                 let t = match inner.store.get(&i) {
                     None => Err("unknown profile"),
-                    Some(_) if inner.store.entry().is_some() => Err("use the URL test for chained servers"),
+                    Some(_) if inner.store.settings().entry.is_some() => Err("use the URL test for chained servers"),
                     Some(p) => Ok((p.profile.server.clone(), p.profile.port)),
                 };
                 (i, t)
@@ -1241,8 +1249,8 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
 
     let (remote_dns, entry) = {
         let inner = lock_or_recover(&sh.inner);
-        if inner.store.settings().entry.is_some() && inner.store.entry().is_none() {
-            return Err("The configured entry server is unavailable".into());
+        if inner.store.entry_unavailable() {
+            return Err(ENTRY_UNAVAILABLE.into());
         }
         for (i, id) in ids.iter().enumerate() {
             match inner.store.get(id) {
@@ -1323,7 +1331,7 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
             }
             match inner.store.get(&id) {
                 None => rejected.push((id, "unknown profile")),
-                Some(_) if inner.store.entry().is_some() => rejected.push((id, CHAIN_QUALITY_UNAVAILABLE)),
+                Some(_) if inner.store.settings().entry.is_some() => rejected.push((id, CHAIN_QUALITY_UNAVAILABLE)),
                 Some(s) if is_info_banner_profile(&s.profile) => rejected.push((id, "info banner (not a server)")),
                 Some(s) if !is_probeable(&id, &s.profile) => {
                     rejected.push((id, "unsupported protocol for quality check"))
@@ -1702,7 +1710,11 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let entry = inner.store.entry();
             let items = inner.store.list().iter().map(|server| {
                 let entry_reason = entry_reason(server, exit);
-                let exit_reason = exit_reason(server, entry);
+                let exit_reason = if entry.is_none() && inner.store.settings().entry.is_some() {
+                    Some(ENTRY_UNAVAILABLE.into())
+                } else {
+                    exit_reason(server, entry)
+                };
                 ipc::ChainItem {
                     id: server.id.clone(),
                     as_entry: entry_reason.is_none(),
@@ -1723,10 +1735,14 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             }
             let previous = inner.store.settings().entry.clone();
             if p.id != previous {
+                let was_missing = inner.store.entry_unavailable();
                 inner.store.set_entry(p.id.clone()).map_err(io_err)?;
                 if let Err(e) = restart_for_entry(sh, &mut inner) {
                     inner.store.set_entry(previous).map_err(io_err)?;
                     return Err(e);
+                }
+                if was_missing && !sh.ks_active.load(Ordering::SeqCst) {
+                    sh.emit_state(empty_status(), None);
                 }
             }
             json(ipc::ChainEntry { entry: p.id })
@@ -1818,7 +1834,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let mut state = sh.quality.state();
             let inner = lock_or_recover(&sh.inner);
             for entry in &mut state.results {
-                if inner.store.entry().is_some() {
+                if inner.store.settings().entry.is_some() {
                     entry.reports.clear();
                     entry.error = Some(CHAIN_QUALITY_UNAVAILABLE.into());
                 }
@@ -1878,9 +1894,9 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             }
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            let entry = inner.store.settings().entry.clone();
+            let had_entry = inner.store.entry().is_some();
             if inner.store.remove_subscription(&p.id).map_err(io_err)? {
-                if entry != inner.store.settings().entry {
+                if had_entry && inner.store.entry().is_none() {
                     reload_entry(sh, &mut inner);
                 }
                 Ok(Value::Null)
@@ -2125,8 +2141,8 @@ impl Built {
 }
 
 fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefer: Option<&str>) -> Result<Built, String> {
-    if store.settings().entry.is_some() && store.entry().is_none() {
-        return Err("The configured entry server is unavailable".into());
+    if store.entry_unavailable() {
+        return Err(ENTRY_UNAVAILABLE.into());
     }
     if p.profile_id == AUTO_PROFILE_ID {
         let group = p.group.clone();
@@ -2291,6 +2307,10 @@ fn validate_entry_change(inner: &Inner, entry: &StoredProfile) -> Result<(), Str
 
 fn restart_for_entry(sh: &Arc<Shared>, inner: &mut Inner) -> Result<(), String> {
     lock_or_recover(&sh.book).retain(|_| false);
+    // Report a lost first hop even when there is no active target.
+    if inner.store.entry_unavailable() {
+        return Err(ENTRY_UNAVAILABLE.into());
+    }
     if let Some(target) = inner.connected_target.clone() {
         let settings = inner.store.settings().clone();
         trigger_restart_in_place(sh, inner, settings, target, true)?;

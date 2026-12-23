@@ -79,6 +79,7 @@ pub struct Settings {
     #[serde(default)]
     pub tun_ipv6: bool,
     #[serde(default)]
+    // A missing ID still requires a first hop. Only an explicit entry change may clear it.
     pub entry: Option<String>,
 }
 
@@ -125,13 +126,62 @@ impl From<&Settings> for xsecure_ipc::Settings {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
-    pub profiles: Vec<StoredProfile>,
+    profiles: Profiles,
     pub routing: Vec<RoutingProfile>,
     pub active_routing: Option<String>,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Keep records from newer versions in their original array positions, outside
+/// every lookup and selector. They still count towards the on-disk profile cap.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(from = "Vec<serde_json::Value>")]
+struct Profiles {
+    readable: Vec<StoredProfile>,
+    // Each offset counts readable records preceding this record.
+    unknown: Vec<(usize, serde_json::Value)>,
+}
+
+impl Profiles {
+    fn len(&self) -> usize {
+        self.readable.len() + self.unknown.len()
+    }
+}
+
+impl From<Vec<serde_json::Value>> for Profiles {
+    fn from(records: Vec<serde_json::Value>) -> Self {
+        let mut profiles = Self::default();
+        for record in records {
+            match StoredProfile::deserialize(&record) {
+                Ok(profile) => profiles.readable.push(profile),
+                Err(_) => profiles.unknown.push((profiles.readable.len(), record)),
+            }
+        }
+        profiles
+    }
+}
+
+impl Serialize for Profiles {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        let mut unknown = self.unknown.iter().peekable();
+        for (i, profile) in self.readable.iter().enumerate() {
+            while let Some((_, raw)) = unknown.next_if(|(index, _)| *index == i) {
+                seq.serialize_element(raw)?;
+            }
+            seq.serialize_element(profile)?;
+        }
+        for (_, raw) in unknown {
+            seq.serialize_element(raw)?;
+        }
+        seq.end()
+    }
 }
 
 use crate::platform::secrets::{self, DataScope};
@@ -213,14 +263,6 @@ fn prune_quarantine(dir: &Path, keep: usize) -> io::Result<()> {
         let _ = fs::remove_file(path);
     }
     Ok(())
-}
-
-impl State {
-    fn clear_missing_entry(&mut self) {
-        if self.settings.entry.as_ref().is_some_and(|id| !self.profiles.iter().any(|p| p.id == *id)) {
-            self.settings.entry = None;
-        }
-    }
 }
 
 impl Store {
@@ -329,7 +371,7 @@ impl Store {
                 .take(room)
                 .map(|profile| {
                     let id = new_id();
-                    s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
+                    s.profiles.readable.push(StoredProfile { id: id.clone(), profile, group: None });
                     id
                 })
                 .collect::<Vec<_>>();
@@ -351,7 +393,7 @@ impl Store {
         }
         let (ok, bad) = parse_many(text);
         let (ids, dups, skipped) = self.mutate(|s| {
-            let mut keys: HashSet<_> = s.profiles.iter().map(|p| endpoint_key(&p.profile)).collect();
+            let mut keys: HashSet<_> = s.profiles.readable.iter().map(|p| endpoint_key(&p.profile)).collect();
             let mut added = Vec::new();
             let (mut dups, mut skipped) = (0usize, 0usize);
             for profile in ok {
@@ -364,7 +406,7 @@ impl Store {
                     continue;
                 }
                 let id = new_id();
-                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
+                s.profiles.readable.push(StoredProfile { id: id.clone(), profile, group: None });
                 added.push(id);
             }
             (added, dups, skipped)
@@ -377,15 +419,19 @@ impl Store {
     }
 
     pub fn list(&self) -> &[StoredProfile] {
-        &self.state.profiles
+        &self.state.profiles.readable
     }
 
     pub fn get(&self, id: &str) -> Option<&StoredProfile> {
-        self.state.profiles.iter().find(|p| p.id == id)
+        self.state.profiles.readable.iter().find(|p| p.id == id)
     }
 
     pub fn entry(&self) -> Option<&StoredProfile> {
         self.settings().entry.as_deref().and_then(|id| self.get(id))
+    }
+
+    pub fn entry_unavailable(&self) -> bool {
+        self.settings().entry.is_some() && self.entry().is_none()
     }
 
     pub fn set_entry(&mut self, entry: Option<String>) -> io::Result<()> {
@@ -414,10 +460,10 @@ impl Store {
         self.mutate(|s| {
             if as_copy {
                 let id = new_id();
-                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
+                s.profiles.readable.push(StoredProfile { id: id.clone(), profile, group: None });
                 return id;
             }
-            if let Some(sp) = s.profiles.iter_mut().find(|p| p.id == id) {
+            if let Some(sp) = s.profiles.readable.iter_mut().find(|p| p.id == id) {
                 sp.profile = profile;
             }
             id.to_string()
@@ -427,8 +473,7 @@ impl Store {
     pub fn remove(&mut self, id: &str) -> io::Result<bool> {
         self.mutate(|s| {
             let n = s.profiles.len();
-            s.profiles.retain(|p| p.id != id);
-            s.clear_missing_entry();
+            s.profiles.readable.retain(|p| p.id != id);
             for sub in &mut s.subscriptions {
                 sub.profile_ids.retain(|p| p != id);
             }
@@ -477,8 +522,7 @@ impl Store {
             let Some(i) = s.subscriptions.iter().position(|x| x.id == id) else { return false };
             let sub = s.subscriptions.remove(i);
             let removed: HashSet<_> = sub.profile_ids.iter().map(String::as_str).collect();
-            s.profiles.retain(|p| !removed.contains(p.id.as_str()));
-            s.clear_missing_entry();
+            s.profiles.readable.retain(|p| !removed.contains(p.id.as_str()));
             true
         })
     }
@@ -501,8 +545,8 @@ impl Store {
                     // Old entries are pulled out so an unchanged profile can keep its id (connections
                     // and routing refer to ids). Entries left in `pool` after the loop are removed.
                     let (mut pool, rest): (Vec<StoredProfile>, Vec<StoredProfile>) =
-                        std::mem::take(&mut s.profiles).into_iter().partition(|p| old.contains(&p.id));
-                    s.profiles = rest;
+                        std::mem::take(&mut s.profiles.readable).into_iter().partition(|p| old.contains(&p.id));
+                    s.profiles.readable = rest;
                     let room = MAX_PROFILES.saturating_sub(s.profiles.len());
                     let skipped = profiles.len().saturating_sub(room);
                     let new: Vec<StoredProfile> = profiles
@@ -520,8 +564,7 @@ impl Store {
                     sub.last_error = (skipped > 0).then(|| over_limit_msg(skipped));
                     sub.last_updated_unix = Some(now);
                     let n = new.len();
-                    s.profiles.extend(new);
-                    s.clear_missing_entry();
+                    s.profiles.readable.extend(new);
                     Some(n)
                 }
             }
@@ -809,6 +852,31 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_profiles_survive_encrypted_save_and_reload() {
+        let dir = tmp_dir("future");
+        let mut st = Store::open(dir.clone()).unwrap();
+        let (ids, _) = st.add_from_links("socks5://a.example:1080\nsocks5://b.example:1080\nsocks5://c.example:1080").unwrap();
+        st.set_entry(Some(ids[0].clone())).unwrap();
+        let mut data = serde_json::to_value(&st.state).unwrap();
+        data["profiles"][0]["profile"]["protocol"] = serde_json::json!({"Future": {"version": 2}});
+        data["profiles"][2]["profile"]["port"] = serde_json::json!([1080]);
+        data["future"] = serde_json::json!({"enabled": true});
+        fs::write(dir.join(STATE_FILE), protect(&serde_json::to_vec(&data).unwrap()).unwrap()).unwrap();
+
+        let mut loaded = Store::open(dir.clone()).unwrap();
+        assert_eq!(loaded.list(), &st.list()[1..2]);
+        assert_eq!(loaded.settings(), st.settings());
+        assert!(loaded.entry_unavailable());
+        loaded.set_kill_switch(true).unwrap();
+        let saved = unprotect(&fs::read(dir.join(STATE_FILE)).unwrap()).unwrap();
+        data["settings"]["kill_switch"] = true.into();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&saved).unwrap(), data);
+        let reopened = Store::open(dir).unwrap();
+        assert_eq!(reopened.list(), loaded.list());
+        assert_eq!(reopened.settings(), loaded.settings());
+    }
+
+    #[test]
     fn entry_is_persisted_without_modifying_profiles() {
         let mut st = Store::open(tmp_dir("entry")).unwrap();
         let (ids, errors) = st.add_from_links("socks5://entry.example:1080\nsocks5://exit.example:1080").unwrap();
@@ -819,11 +887,12 @@ mod tests {
         assert_eq!(reloaded.settings().entry.as_ref(), Some(&ids[0]));
         assert_eq!(reloaded.list(), original);
         st.remove(&ids[0]).unwrap();
-        assert!(st.settings().entry.is_none());
+        assert_eq!(st.settings().entry.as_ref(), Some(&ids[0]));
+        assert!(st.entry().is_none());
     }
 
     #[test]
-    fn refresh_and_subscription_removal_clear_missing_entry() {
+    fn refresh_and_subscription_removal_keep_missing_entry() {
         let mut st = Store::open(tmp_dir("subscription-entry")).unwrap();
         let sub = st.add_subscription("s".into(), "https://sub.example.com/x".into()).unwrap();
         let a = prof_at("a.example", "a");
@@ -834,10 +903,12 @@ mod tests {
         st.apply_refresh(&sub, Ok(vec![a.clone(), b]), 2).unwrap();
         assert_eq!(st.settings().entry.as_ref(), Some(&ids[1]));
         st.apply_refresh(&sub, Ok(vec![a]), 3).unwrap();
-        assert!(st.settings().entry.is_none());
+        assert_eq!(st.settings().entry.as_ref(), Some(&ids[1]));
+        assert!(st.entry().is_none());
         st.set_entry(Some(ids[0].clone())).unwrap();
         assert!(st.remove_subscription(&sub).unwrap());
-        assert!(st.settings().entry.is_none());
+        assert_eq!(st.settings().entry.as_ref(), Some(&ids[0]));
+        assert!(st.entry().is_none());
     }
 
     #[test]

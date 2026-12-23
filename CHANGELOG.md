@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Psiphon is hidden in the UI until there is a network file to ship.
 
 ### Fixed
+- Connections stop if the entry server disappears. Choose another entry or None to reconnect. Servers this version cannot read stay saved without hiding your other servers or settings.
 - IKEv2 keeps the VPN's DNS server inside the tunnel even when a LAN bypass list covers it, and IPv6 no longer goes around a VPN that has none.
 - IKEv2 with split tunneling in Exclude mode now sends traffic through the VPN; before, it all went direct.
 - Tor: WebTunnel and `meek_lite` bridges work, and Conjure uses the bundled `conjure-client.exe`.
