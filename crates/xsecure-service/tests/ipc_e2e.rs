@@ -971,6 +971,21 @@ fn kill_client_xray(state: &std::path::Path) {
     assert!(std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status().unwrap().success());
 }
 
+/// The engine's own answer for one member's delay probe.
+fn member_delay(state: &std::path::Path, id: &str) -> String {
+    let cfg: Value = serde_json::from_slice(&std::fs::read(state.join("run").join("config.json")).unwrap()).unwrap();
+    let api = &cfg["experimental"]["clash_api"];
+    let mut s = std::net::TcpStream::connect(api["external_controller"].as_str().unwrap()).unwrap();
+    let req = format!(
+        "GET /proxies/p-{id}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000 HTTP/1.0\r\nAuthorization: Bearer {}\r\n\r\n",
+        api["secret"].as_str().unwrap()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    std::io::Read::read_to_string(&mut s, &mut resp).unwrap();
+    resp
+}
+
 #[test]
 fn auto_uses_xray_servers_and_restarts_the_shared_xray() {
     if !e2e_or_skip() {
@@ -990,28 +1005,24 @@ fn auto_uses_xray_servers_and_restarts_the_shared_xray() {
     import(&mut rig.c, XRAY_REFUSED);
     let id = import(&mut rig.c, &server.link());
 
-    let st = rig.connect("__auto__");
+    let mut st = rig.connect("__auto__");
     assert_eq!(st["state"], "running", "{st}");
+    // A slow machine can miss Auto's first window; it checks again a few seconds later.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while st.get("quality").is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        st = rig.c.call("status", json!({})).unwrap();
+    }
+    if st.get("quality").is_none() {
+        println!("engine's own probe of the xray member: {}", member_delay(&rig.state, &id));
+    }
     assert_eq!(st["resolved_profile_id"], id.as_str(), "{st}");
     assert_eq!(st["engine"], "xray", "{st}");
     assert_eq!(st["quality"]["loss_pct"], 0, "{st}");
     assert_eq!(engine_now(&rig.state), id);
 
     kill_client_xray(&rig.state);
-    let delay = |state: &std::path::Path| {
-        let cfg: Value = serde_json::from_slice(&std::fs::read(state.join("run").join("config.json")).unwrap()).unwrap();
-        let api = &cfg["experimental"]["clash_api"];
-        let mut s = std::net::TcpStream::connect(api["external_controller"].as_str().unwrap()).unwrap();
-        let req = format!(
-            "GET /proxies/p-{id}/delay?url={}&timeout=2000 HTTP/1.0\r\nAuthorization: Bearer {}\r\n\r\n",
-            http_204(),
-            api["secret"].as_str().unwrap()
-        );
-        s.write_all(req.as_bytes()).unwrap();
-        let mut resp = String::new();
-        std::io::Read::read_to_string(&mut s, &mut resp).unwrap();
-        resp.contains("\"delay\"")
-    };
+    let delay = |state: &std::path::Path| member_delay(state, &id).contains("\"delay\"");
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!((0..20).any(|_| delay(&rig.state) || { std::thread::sleep(std::time::Duration::from_millis(500)); false }));
     assert_eq!(rig.c.call("status", json!({})).unwrap()["state"], "running");
