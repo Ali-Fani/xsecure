@@ -262,8 +262,14 @@ pub fn to_link(profile: &Profile) -> String {
                         m.insert("allowInsecure".into(), json!("1"));
                     }
                 }
-                Security::Reality { .. } => {
-                    m.insert("tls".into(), json!("none"));
+                Security::Reality { sni, public_key, short_id, fingerprint } => {
+                    m.insert("tls".into(), json!("reality"));
+                    m.insert("pbk".into(), json!(public_key));
+                    for (key, value) in [("sni", sni), ("sid", short_id), ("fp", fingerprint)] {
+                        if let Some(v) = value {
+                            m.insert(key.into(), json!(v));
+                        }
+                    }
                 }
             }
             if *mux {
@@ -401,7 +407,10 @@ pub fn to_link(profile: &Profile) -> String {
                     }
                     "https"
                 }
-                Security::Reality { .. } => "https",
+                Security::Reality { .. } => {
+                    push_security(&mut q, tls);
+                    "https"
+                }
             };
             build_url(scheme, auth.as_deref(), profile, &q)
         }

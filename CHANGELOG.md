@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Psiphon is hidden in the UI until there is a network file to ship.
 
 ### Fixed
+- Exporting or editing a VMess or HTTP server that uses Reality now keeps its Reality settings.
 - Connections stop if the entry server disappears. Choose another entry or None to reconnect. Servers this version cannot read stay saved without hiding your other servers or settings.
 - OpenVPN exports and service upgrades preserve VPN settings and credentials, and OpenVPN honors `route-nopull`. Desktop shows the IKEv2 engine label and per-app statistics notices for OpenVPN and IKEv2.
 - IKEv2 keeps the VPN's DNS server inside the tunnel even when a LAN bypass list covers it, and IPv6 no longer goes around a VPN that has none.

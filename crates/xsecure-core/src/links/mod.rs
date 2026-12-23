@@ -710,3 +710,35 @@ fn shadowsocks(rest: &str) -> Res<Profile> {
     let name = non_empty(frag.map(pct)).unwrap_or_else(|| default_name(&server, port));
     Ok(Profile { name, server, port, protocol: Protocol::Shadowsocks { method, password, plugin, plugin_opts, mux } })
 }
+
+#[cfg(test)]
+mod reality_export_tests {
+    use super::*;
+    use crate::profile::{Profile, Protocol, Security, Transport};
+
+    #[test]
+    fn vmess_and_http_reality_survive_export() {
+        let reality = Security::Reality {
+            sni: Some("example.test".into()),
+            public_key: "synthetic-public-key".into(),
+            short_id: Some("0a1b".into()),
+            fingerprint: Some("chrome".into()),
+        };
+        let protocols = [
+            Protocol::Vmess {
+                uuid: "00000000-0000-0000-0000-000000000000".into(),
+                alter_id: 0,
+                cipher: "auto".into(),
+                security: reality.clone(),
+                transport: Transport::Tcp,
+                mux: false,
+                fragment: None,
+            },
+            Protocol::Http { username: Some("u".into()), password: Some("p".into()), tls: reality },
+        ];
+        for protocol in protocols {
+            let profile = Profile { name: "r".into(), server: "198.51.100.1".into(), port: 443, protocol };
+            assert_eq!(parse_link(&to_link(&profile)).unwrap(), profile);
+        }
+    }
+}

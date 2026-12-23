@@ -45,6 +45,12 @@ pub(super) fn parse(rest: &str) -> Res<Profile> {
             fingerprint: field(&v, "fp"),
             insecure: truthy(field(&v, "allowInsecure").or_else(|| field(&v, "insecure")).as_deref()),
         },
+        Some("reality") => Security::Reality {
+            sni: field(&v, "sni"),
+            public_key: field(&v, "pbk").ok_or(LinkError::Missing("reality public key"))?,
+            short_id: field(&v, "sid"),
+            fingerprint: field(&v, "fp"),
+        },
         Some(_) => return Err(LinkError::BadValue("tls")),
     };
     let mux = truthy(field(&v, "mux").as_deref());

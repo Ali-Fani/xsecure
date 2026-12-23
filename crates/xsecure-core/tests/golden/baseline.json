@@ -495,26 +495,13 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "https://http-reality.example.test:443#http-reality",
+   "link": "https://http-reality.example.test:443?security=reality&sni=reality.example.test&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=ab12#http-reality",
    "logs_in_on_start": false,
-   "parse_link": {
-    "changed": {
-     "name": "http-reality",
-     "port": 443,
-     "protocol": {
-      "Http": {
-       "password": null,
-       "tls": {"Tls":{"alpn":[],"fingerprint":null,"insecure":false,"sni":null}},
-       "username": null
-      }
-     },
-     "server": "http-reality.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "http",
    "sidecar_files": null,
    "supports_udp": false,
-   "validate_edit": {"error":"invalid server settings"}
+   "validate_edit": "same"
   },
   "http-tls": {
    "as_entry": "ok",
@@ -5730,30 +5717,13 @@
    "engine": "SingBox",
    "engine_name": "sing-box",
    "kind": "SingBox",
-   "link": "vmess://eyJhZGQiOiJ2bWVzcy1yZWFsaXR5LmV4YW1wbGUudGVzdCIsImFpZCI6MCwiaWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJuZXQiOiJ0Y3AiLCJwb3J0Ijo0NDMsInBzIjoidm1lc3MtcmVhbGl0eSIsInNjeSI6ImF1dG8iLCJ0bHMiOiJub25lIiwidiI6IjIifQ==",
+   "link": "vmess://eyJhZGQiOiJ2bWVzcy1yZWFsaXR5LmV4YW1wbGUudGVzdCIsImFpZCI6MCwiaWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJuZXQiOiJ0Y3AiLCJwYmsiOiJqTlhIdDF5Um8wdkR1Y2hRbElQNlowWnZqVDNLdHpWSS1UNEU3Um9MSlMwIiwicG9ydCI6NDQzLCJwcyI6InZtZXNzLXJlYWxpdHkiLCJzY3kiOiJhdXRvIiwic2lkIjoiYWIxMiIsInNuaSI6InJlYWxpdHkuZXhhbXBsZS50ZXN0IiwidGxzIjoicmVhbGl0eSIsInYiOiIyIn0=",
    "logs_in_on_start": false,
-   "parse_link": {
-    "changed": {
-     "name": "vmess-reality",
-     "port": 443,
-     "protocol": {
-      "Vmess": {
-       "alter_id": 0,
-       "cipher": "auto",
-       "fragment": null,
-       "mux": false,
-       "security": "None",
-       "transport": "Tcp",
-       "uuid": "11111111-2222-3333-4444-555555555555"
-      }
-     },
-     "server": "vmess-reality.example.test"
-    }
-   },
+   "parse_link": "same",
    "protocol_name": "vmess",
    "sidecar_files": null,
    "supports_udp": true,
-   "validate_edit": {"error":"invalid server settings"}
+   "validate_edit": "same"
   },
   "vmess-tcp": {
    "as_entry": "ok",
