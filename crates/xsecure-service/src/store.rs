@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use xsecure_core::{Profile, SplitTunnel, parse_many, validate_chain};
+use xsecure_core::{Profile, SplitTunnel, parse_many};
 
 /// Cap on pasted/subscription input (docs/architecture.md test gaps).
 pub const MAX_INPUT: usize = 4 * 1024 * 1024;
@@ -28,16 +28,6 @@ pub struct StoredProfile {
     pub profile: Profile,
     #[serde(default)]
     pub group: Option<String>,
-    #[serde(default)]
-    pub via: Option<String>,
-}
-
-fn clear_via(profiles: &mut [StoredProfile], removed: impl Fn(&str) -> bool) {
-    for profile in profiles {
-        if profile.via.as_deref().is_some_and(&removed) {
-            profile.via = None;
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +78,8 @@ pub struct Settings {
     pub tun_stack: String,
     #[serde(default)]
     pub tun_ipv6: bool,
+    #[serde(default)]
+    pub entry: Option<String>,
 }
 
 impl Default for Settings {
@@ -106,6 +98,7 @@ impl Default for Settings {
             last_group: None,
             tun_stack: xsecure_ipc::default_tun_stack(),
             tun_ipv6: false,
+            entry: None,
         }
     }
 }
@@ -222,6 +215,14 @@ fn prune_quarantine(dir: &Path, keep: usize) -> io::Result<()> {
     Ok(())
 }
 
+impl State {
+    fn clear_missing_entry(&mut self) {
+        if self.settings.entry.as_ref().is_some_and(|id| !self.profiles.iter().any(|p| p.id == *id)) {
+            self.settings.entry = None;
+        }
+    }
+}
+
 impl Store {
     /// Open (creating if needed) without touching the directory ACL. Used by tests.
     pub fn open(dir: PathBuf) -> io::Result<Self> {
@@ -328,7 +329,7 @@ impl Store {
                 .take(room)
                 .map(|profile| {
                     let id = new_id();
-                    s.profiles.push(StoredProfile { id: id.clone(), profile, group: None, via: None });
+                    s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
                     id
                 })
                 .collect::<Vec<_>>();
@@ -363,7 +364,7 @@ impl Store {
                     continue;
                 }
                 let id = new_id();
-                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None, via: None });
+                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
                 added.push(id);
             }
             (added, dups, skipped)
@@ -383,35 +384,12 @@ impl Store {
         self.state.profiles.iter().find(|p| p.id == id)
     }
 
-    pub fn first_hop(&self, exit: &StoredProfile) -> Option<&Profile> {
-        exit.via.as_deref().and_then(|id| self.get(id)).map(|p| &p.profile)
+    pub fn entry(&self) -> Option<&StoredProfile> {
+        self.settings().entry.as_deref().and_then(|id| self.get(id))
     }
 
-    pub fn set_via(&mut self, id: &str, via: Option<String>) -> io::Result<bool> {
-        let err = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_string());
-        let exit = self.get(id).ok_or_else(|| err("unknown profile"))?;
-        if let Some(first_id) = &via {
-            if first_id == id {
-                return Err(err("a server cannot connect through itself"));
-            }
-            let first = self.get(first_id).ok_or_else(|| err("unknown first hop"))?;
-            if first.via.is_some() {
-                return Err(err("the first hop already connects through another server"));
-            }
-            if self.list().iter().any(|p| p.via.as_deref() == Some(id)) {
-                return Err(err("this server is already a first hop"));
-            }
-            validate_chain(&exit.profile, &first.profile).map_err(|e| err(&e.to_string()))?;
-        }
-        if exit.via == via {
-            return Ok(false);
-        }
-        self.mutate(|s| {
-            if let Some(exit) = s.profiles.iter_mut().find(|p| p.id == id) {
-                exit.via = via;
-            }
-            true
-        })
+    pub fn set_entry(&mut self, entry: Option<String>) -> io::Result<()> {
+        self.mutate(|s| s.settings.entry = entry)
     }
 
     pub fn routing(&self) -> (&[RoutingProfile], Option<&str>) {
@@ -426,26 +404,17 @@ impl Store {
     /// Replaces a profile, or adds the new version beside it when `as_copy`. Returns the saved id.
     pub fn update_profile(&mut self, id: &str, profile: Profile, as_copy: bool) -> io::Result<String> {
         let err = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
-        let original = self.get(id).ok_or_else(|| err("unknown profile"))?;
+        self.get(id).ok_or_else(|| err("unknown profile"))?;
         if !as_copy && self.is_managed(id) {
             return Err(err("this server comes from a subscription; save it as a copy"));
         }
         if as_copy && self.state.profiles.len() >= MAX_PROFILES {
             return Err(err("too many profiles"));
         }
-        if let Some(first) = self.first_hop(original) {
-            validate_chain(&profile, first).map_err(|e| err(&e.to_string()))?;
-        }
-        if !as_copy {
-            for exit in self.list().iter().filter(|p| p.via.as_deref() == Some(id)) {
-                validate_chain(&exit.profile, &profile).map_err(|e| err(&e.to_string()))?;
-            }
-        }
-        let via = original.via.clone();
         self.mutate(|s| {
             if as_copy {
                 let id = new_id();
-                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None, via });
+                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
                 return id;
             }
             if let Some(sp) = s.profiles.iter_mut().find(|p| p.id == id) {
@@ -459,7 +428,7 @@ impl Store {
         self.mutate(|s| {
             let n = s.profiles.len();
             s.profiles.retain(|p| p.id != id);
-            clear_via(&mut s.profiles, |via| via == id);
+            s.clear_missing_entry();
             for sub in &mut s.subscriptions {
                 sub.profile_ids.retain(|p| p != id);
             }
@@ -509,7 +478,7 @@ impl Store {
             let sub = s.subscriptions.remove(i);
             let removed: HashSet<_> = sub.profile_ids.iter().map(String::as_str).collect();
             s.profiles.retain(|p| !removed.contains(p.id.as_str()));
-            clear_via(&mut s.profiles, |via| removed.contains(via));
+            s.clear_missing_entry();
             true
         })
     }
@@ -544,7 +513,7 @@ impl Store {
                                 let o = pool.swap_remove(i);
                                 StoredProfile { profile, ..o }
                             }
-                            None => StoredProfile { id: new_id(), profile, group: group.clone(), via: None },
+                            None => StoredProfile { id: new_id(), profile, group: group.clone() },
                         })
                         .collect();
                     sub.profile_ids = new.iter().map(|p| p.id.clone()).collect();
@@ -552,8 +521,7 @@ impl Store {
                     sub.last_updated_unix = Some(now);
                     let n = new.len();
                     s.profiles.extend(new);
-                    let removed: HashSet<_> = pool.iter().map(|p| p.id.as_str()).collect();
-                    clear_via(&mut s.profiles, |via| removed.contains(via));
+                    s.clear_missing_entry();
                     Some(n)
                 }
             }
@@ -841,62 +809,35 @@ mod tests {
     }
 
     #[test]
-    fn via_validates_both_hops_and_profile_edits() {
-        let mut st = Store::open(tmp_dir("validate-via")).unwrap();
-        let (ids, errors) = st.add_from_links(concat!(
-            "socks5://exit.example:1080\n",
-            "socks5://first.example:1080\n",
-            "http://tcp-only.example:3128\n",
-            "hysteria2://pw@udp-exit.example:443\n",
-            "ikev2://user:pw@kernel.example\n",
-        )).unwrap();
+    fn entry_is_persisted_without_modifying_profiles() {
+        let mut st = Store::open(tmp_dir("entry")).unwrap();
+        let (ids, errors) = st.add_from_links("socks5://entry.example:1080\nsocks5://exit.example:1080").unwrap();
         assert!(errors.is_empty(), "{errors:?}");
-        let [exit, first, tcp, udp, kernel] = ids.as_slice() else { panic!("missing profile") };
-        let expect_error = |result: io::Result<bool>, msg: &str| assert!(result.unwrap_err().to_string().contains(msg));
-        expect_error(st.set_via("unknown", None), "unknown profile");
-        expect_error(st.set_via(exit, Some("unknown".into())), "unknown first hop");
-        expect_error(st.set_via(exit, Some(exit.clone())), "itself");
-        expect_error(st.set_via(udp, Some(tcp.clone())), "supports UDP");
-        expect_error(st.set_via(kernel, Some(first.clone())), "cannot be chained");
-        expect_error(st.set_via(exit, Some(kernel.clone())), "cannot act as a first hop");
-        assert!(st.set_via(exit, Some(first.clone())).unwrap());
-        assert!(!st.set_via(exit, Some(first.clone())).unwrap());
-        expect_error(st.set_via(first, Some(tcp.clone())), "already a first hop");
-        expect_error(st.set_via(tcp, Some(exit.clone())), "already connects through");
-
-        assert!(st.set_via(udp, Some(first.clone())).unwrap());
-        let tcp_profile = st.get(tcp).unwrap().profile.clone();
-        assert!(st.update_profile(first, tcp_profile, false).unwrap_err().to_string().contains("supports UDP"));
-        let exit_profile = st.get(exit).unwrap().profile.clone();
-        let copy = st.update_profile(exit, exit_profile, true).unwrap();
-        assert_eq!(st.get(&copy).unwrap().via.as_ref(), Some(first));
+        let original = st.list().to_vec();
+        st.set_entry(Some(ids[0].clone())).unwrap();
         let reloaded = Store::open(st.dir().to_path_buf()).unwrap();
-        assert_eq!(reloaded.get(&copy).unwrap().via.as_ref(), Some(first));
-        assert!(st.remove(first).unwrap());
-        for id in [exit, udp, &copy] {
-            assert!(st.get(id).unwrap().via.is_none());
-        }
+        assert_eq!(reloaded.settings().entry.as_ref(), Some(&ids[0]));
+        assert_eq!(reloaded.list(), original);
+        st.remove(&ids[0]).unwrap();
+        assert!(st.settings().entry.is_none());
     }
 
     #[test]
-    fn refresh_keeps_via_and_clears_links_to_removed_subscription_profiles() {
-        let mut st = Store::open(tmp_dir("subscription-via")).unwrap();
+    fn refresh_and_subscription_removal_clear_missing_entry() {
+        let mut st = Store::open(tmp_dir("subscription-entry")).unwrap();
         let sub = st.add_subscription("s".into(), "https://sub.example.com/x".into()).unwrap();
-        let (manual, _) = st.add_from_links("socks5://manual.example:1080").unwrap();
         let a = prof_at("a.example", "a");
         let b = prof_at("b.example", "b");
         st.apply_refresh(&sub, Ok(vec![a.clone(), b.clone()]), 1).unwrap();
         let ids = st.subscription(&sub).unwrap().profile_ids.clone();
-        st.set_via(&ids[0], Some(ids[1].clone())).unwrap();
-        st.set_via(&manual[0], Some(ids[1].clone())).unwrap();
-        st.apply_refresh(&sub, Ok(vec![a.clone(), b.clone()]), 2).unwrap();
-        assert_eq!(st.get(&ids[0]).unwrap().via.as_ref(), Some(&ids[1]));
-        st.apply_refresh(&sub, Ok(vec![a, prof_at("c.example", "c")]), 3).unwrap();
-        assert!(st.get(&ids[0]).unwrap().via.is_none());
-        assert!(st.get(&manual[0]).unwrap().via.is_none());
-        st.set_via(&manual[0], Some(ids[0].clone())).unwrap();
+        st.set_entry(Some(ids[1].clone())).unwrap();
+        st.apply_refresh(&sub, Ok(vec![a.clone(), b]), 2).unwrap();
+        assert_eq!(st.settings().entry.as_ref(), Some(&ids[1]));
+        st.apply_refresh(&sub, Ok(vec![a]), 3).unwrap();
+        assert!(st.settings().entry.is_none());
+        st.set_entry(Some(ids[0].clone())).unwrap();
         assert!(st.remove_subscription(&sub).unwrap());
-        assert!(st.get(&manual[0]).unwrap().via.is_none());
+        assert!(st.settings().entry.is_none());
     }
 
     #[test]

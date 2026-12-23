@@ -316,7 +316,6 @@ fn chains_resolve_references_and_bypass_only_first_hops() {
     let first = parse_link("http://first.example:3128").unwrap();
     let extra = parse_link("socks5://192.0.2.3:1080").unwrap();
     let hop = FirstHop { id: "first".into(), profile: first.clone() };
-    let first_hops = BTreeMap::from([("exit".into(), hop.clone())]);
     let profiles = [("exit", &exit), ("extra", &extra)];
     let split = split(SplitMode::Off);
     let bin = singbox_bin();
@@ -328,7 +327,7 @@ fn chains_resolve_references_and_bypass_only_first_hops() {
         assert_eq!(single["outbounds"][0]["network"], "tcp");
         assert_eq!(single["dns"]["servers"][0]["type"], "tcp");
         let selector =
-            build_selector_config_with(&profiles, "exit", &split, &opts, &BTreeMap::new(), &first_hops).unwrap();
+            build_selector_config_with(&profiles, "exit", &split, &opts, &BTreeMap::new(), Some(&hop)).unwrap();
         assert_eq!(selector["outbounds"][0]["outbounds"], serde_json::json!(["p-exit", "p-extra"]));
         assert_eq!(selector["outbounds"][1]["detour"], "via-first");
         for (kind, cfg) in [("single", single), ("selector", selector)] {
@@ -339,22 +338,23 @@ fn chains_resolve_references_and_bypass_only_first_hops() {
             check_chain_config(&format!("{label}-{kind}"), &cfg, bin.as_deref());
         }
     }
-    let cfg = build_urltest_config_with_via(&profiles, 19090, "s", "l.log", &BTreeMap::new(), &first_hops, "1.1.1.1").unwrap();
+    let cfg = build_urltest_config_with_via(&profiles, 19090, "s", "l.log", &BTreeMap::new(), Some(&hop), "1.1.1.1").unwrap();
     assert_eq!(cfg["outbounds"][0]["detour"], "via-first");
     check_chain_config("urltest", &cfg, bin.as_deref());
 
-    let first_hops = BTreeMap::from([("exit".into(), hop.clone()), ("extra".into(), hop)]);
-    let profiles = [("first", &first), ("exit", &exit), ("extra", &extra)];
     let cfg = build_selector_config_with(
-        &profiles, "first", &split, &opts(ConnectMode::Tun), &BTreeMap::new(), &first_hops,
+        &profiles, "exit", &split, &opts(ConnectMode::Tun), &BTreeMap::new(), Some(&hop),
     ).unwrap();
-    assert_eq!(cfg["outbounds"][0]["outbounds"], serde_json::json!(["p-first", "p-exit", "p-extra"]));
-    assert_eq!(cfg["outbounds"][1]["outbounds"], serde_json::json!(["via-first"]));
+    assert_eq!(cfg["outbounds"][0]["outbounds"], serde_json::json!(["p-exit", "p-extra"]));
+    assert_eq!(cfg["outbounds"][1]["detour"], "via-first");
     assert_eq!(cfg["outbounds"][2]["detour"], "via-first");
     assert_eq!(cfg["outbounds"][3]["tag"], "via-first");
-    assert_eq!(cfg["outbounds"][4]["detour"], "via-first");
-    assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 6);
+    assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 5);
     check_chain_config("shared-first-hop", &cfg, bin.as_deref());
+
+    assert!(build_selector_config_with(
+        &[("first", &first)], "first", &split, &opts(ConnectMode::Tun), &BTreeMap::new(), Some(&hop),
+    ).is_err());
 }
 
 #[test]
@@ -440,7 +440,6 @@ fn native_chain_protocols_work_in_both_positions() {
         "shadowtls://pw@exit.example:443?version=3&sni=exit.example",
         "naive+quic://u:p@exit.example",
         "ikev2://u:p@exit.example",
-        "vless://11111111-2222-3333-4444-555555555555@exit.example:443?type=xhttp",
     ] {
         let p = parse_link(unsupported).unwrap();
         assert!(validate_chain(&p, &socks).is_err(), "{unsupported}");

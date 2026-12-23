@@ -80,6 +80,24 @@ fn xray_xhttp_and_fragment_configs() {
     assert_eq!(cfg["outbounds"][1]["protocol"], "freedom");
     assert_eq!(cfg["outbounds"][1]["settings"]["fragment"]["packets"], "tlshello");
 
+    let bridge = xsecure_core::SidecarEndpoint {
+        port: 11000, username: Some("bridge-user".into()), password: Some("bridge-password".into()), udp: true,
+    };
+    let files = xsecure_core::sidecar::xray::build_xray_chain_hub_config(
+        &[(&xhttp, 10808, false), (&frag_trojan, 10809, true), (&xhttp, 10810, true)],
+        "u", "p", Some(&bridge),
+    ).unwrap();
+    let cfg: Value = serde_json::from_slice(&files.files[0].1).unwrap();
+    let out = cfg["outbounds"].as_array().unwrap();
+    let tagged = |tag: &str| out.iter().find(|o| o["tag"] == tag).unwrap();
+    assert_eq!(tagged("block")["protocol"], "blackhole");
+    assert_eq!(tagged("entry-bridge")["settings"]["servers"][0]["port"], 11000);
+    assert!(tagged("out-0")["streamSettings"]["sockopt"].is_null());
+    assert_eq!(tagged("out-1")["streamSettings"]["sockopt"]["dialerProxy"], "frag-1");
+    assert_eq!(tagged("frag-1")["streamSettings"]["sockopt"]["dialerProxy"], "entry-bridge");
+    assert_eq!(tagged("out-2")["streamSettings"]["sockopt"]["dialerProxy"], "entry-bridge");
+    assert_eq!(tagged("out-2")["streamSettings"]["sockopt"]["penetrate"], true);
+
     let plain_vless = Profile {
         name: "plain".into(),
         server: "p.example.com".into(),

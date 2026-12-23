@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use xsecure_core::{
     Profile, Protocol, SidecarEndpoint, SidecarFiles, SidecarKind, build_awg_config,
-    build_psiphon_config, build_tor_config, build_xray_config, build_xray_hub_config,
+    build_psiphon_config, build_tor_config, build_xray_config,
 };
+
+use xsecure_core::sidecar::xray::build_xray_chain_hub_config;
 
 use crate::supervisor::{EnginePins, Job, free_port, hex, spawn_in_job, strip_ansi};
 
@@ -455,8 +457,10 @@ impl RunningSidecar {
 
     /// One Xray process serving every profile in `profiles` on its own port. Profiles whose config
     /// Xray refuses are left out; see [`RunningSidecar::members`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_xray_hub(
-        profiles: &[(&str, &Profile)],
+        profiles: &[(&str, &Profile, bool)],
+        bridge: Option<&SidecarEndpoint>,
         engine_dir: &Path,
         run_dir: &Path,
         job: &Job,
@@ -483,25 +487,25 @@ impl RunningSidecar {
         drop(listeners);
 
         let check_dir = run_dir.join("sidecar-check");
-        let config = |members: &[(&Profile, u16)]| build_xray_hub_config(members, &username, &password);
-        let mut members: Vec<(&str, &Profile, u16)> =
-            profiles.iter().zip(ports).map(|(&(id, p), port)| (id, p, port)).collect();
-        let all: Vec<(&Profile, u16)> = members.iter().map(|&(_, p, port)| (p, port)).collect();
+        let config = |members: &[(&Profile, u16, bool)]| build_xray_chain_hub_config(members, &username, &password, bridge);
+        let mut members: Vec<(&str, &Profile, u16, bool)> =
+            profiles.iter().zip(ports).map(|(&(id, p, chained), port)| (id, p, port, chained)).collect();
+        let all: Vec<_> = members.iter().map(|&(_, p, port, chained)| (p, port, chained)).collect();
         // One check for the usual case; one per profile only to find the refused ones.
         if !config(&all).is_ok_and(|files| xray_accepts(&exe_path, &files, &check_dir, job)) {
-            members.retain(|&(id, p, port)| {
+            members.retain(|&(id, p, port, chained)| {
                 let ok = !cancel.load(Ordering::SeqCst)
-                    && config(&[(p, port)]).is_ok_and(|files| xray_accepts(&exe_path, &files, &check_dir, job));
+                    && config(&[(p, port, chained)]).is_ok_and(|files| xray_accepts(&exe_path, &files, &check_dir, job));
                 if !ok {
                     crate::log_warn!("xray rejected the config of server {id}; leaving it out");
                 }
                 ok
             });
         }
-        let Some(&(_, _, first_port)) = members.first() else {
+        let Some(&(_, _, first_port, _)) = members.first() else {
             return Err("xray rejected every server config".into());
         };
-        let mut files = config(&members.iter().map(|&(_, p, port)| (p, port)).collect::<Vec<_>>())
+        let mut files = config(&members.iter().map(|&(_, p, port, chained)| (p, port, chained)).collect::<Vec<_>>())
             .map_err(|e| e.to_string())?;
         let mut permit = None;
         if probe {
@@ -516,7 +520,7 @@ impl RunningSidecar {
             password: Some(password.clone()),
             udp: true,
         };
-        let endpoints = members.iter().map(|&(id, _, port)| (id.to_string(), endpoint(port))).collect();
+        let endpoints = members.iter().map(|&(id, _, port, _)| (id.to_string(), endpoint(port))).collect();
         let sidecar_dir = run_dir.join("sidecar");
         let cfg_path = sidecar_dir.join("xray.json");
         let spec = SidecarSpec {

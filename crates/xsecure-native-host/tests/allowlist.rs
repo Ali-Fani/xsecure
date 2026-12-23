@@ -39,6 +39,8 @@ fn method_allowlist_permits_only_safe_methods() {
     let allowed = [
         "status",
         "profiles.list",
+        "chain.get",
+        "chain.path",
         "profiles.ping",
         "profiles.urltest",
         "connect",
@@ -60,7 +62,7 @@ fn method_allowlist_permits_only_safe_methods() {
         "profiles.export",
         "profiles.remove",
         "profiles.update",
-        "profiles.set_via",
+        "chain.set_entry",
         "settings.get",
         "settings.set",
         "routing.set",

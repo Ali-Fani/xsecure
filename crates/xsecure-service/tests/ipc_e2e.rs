@@ -1714,7 +1714,7 @@ fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
     assert_manual(&st, exit);
     assert_eq!(st["state"], "running");
     let old_instance = clash_secret(&rig.state);
-    assert_eq!(rig.c.call("profiles.set_via", json!({"id": exit, "via": first})).unwrap(), json!({"id": exit}));
+    assert_eq!(rig.c.call("chain.set_entry", json!({"id": first})).unwrap(), json!({"entry": first}));
     let deadline = Instant::now() + Duration::from_secs(12);
     let port = loop {
         let st = rig.c.call("status", json!({})).unwrap();
@@ -1728,9 +1728,15 @@ fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    let list = rig.c.call("profiles.list", json!({})).unwrap();
-    assert_eq!(list[1]["via"], first);
-    assert!(list[0].get("via").is_none());
+    let chain = rig.c.call("chain.get", json!({"exit": exit})).unwrap();
+    assert_eq!(chain["entry"], first);
+    assert_eq!(chain["items"][0]["as_entry"], true);
+    assert_eq!(chain["items"][0]["as_exit"], false);
+    assert_eq!(chain["items"][1]["as_exit"], true);
+    let path = rig.c.call("chain.path", json!({})).unwrap();
+    assert_eq!(path["entry"]["id"], first);
+    assert_eq!(path["exit"]["id"], exit);
+    assert_eq!(path["in_ip"], "127.0.0.1");
     let ping = rig.c.call("profiles.ping", json!({"ids": [exit]})).unwrap();
     assert!(ping[0]["ms"].is_null());
     assert_eq!(ping[0]["error"], "use the URL test for chained servers");
@@ -1740,9 +1746,11 @@ fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
     assert_eq!(quality["results"][0]["error"], "quality check is unavailable for chained servers");
 
     let active_instance = clash_secret(&rig.state);
-    rig.switch(first);
-    rig.switch(exit);
-    assert!(clash_secret(&rig.state) == active_instance, "live switch restarted the engine");
+    for method in ["connect", "server.switch"] {
+        let error = rig.c.call(method, json!({"profile_id": first, "mode": "system_proxy"})).unwrap_err();
+        assert!(error.contains("different servers"), "{error}");
+    }
+    assert_eq!(clash_secret(&rig.state), active_instance);
     // A status request performs a delay check of its own.
     while hops.try_recv().is_ok() {}
 
@@ -1764,7 +1772,188 @@ fn connect_through_uses_both_hops_for_traffic_and_url_probes() {
     assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT exit.invalid:"));
     assert!(hops.recv_timeout(Duration::from_secs(2)).unwrap().starts_with("CONNECT destination.invalid:443 "));
     assert_eq!(rig.c.call("status", json!({})).unwrap()["active_profile_id"], "__auto__");
-    assert_eq!(rig.c.call("profiles.set_via", json!({"id": exit, "via": null})).unwrap(), json!({"id": exit}));
+    assert_eq!(rig.c.call("chain.set_entry", json!({"id": null})).unwrap(), json!({"entry": null}));
+    rig.finish();
+}
+
+/// A CONNECT server that can reach exactly one upstream, including through a fictitious address.
+fn chain_http_hop(upstream: std::net::SocketAddr, expected: String) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<()>) {
+    use std::io;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (observed, hits) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let expected = expected.clone();
+            let observed = observed.clone();
+            std::thread::spawn(move || -> io::Result<()> {
+                stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first)?;
+                if !first.starts_with(&format!("CONNECT {expected} ")) {
+                    stream.get_mut().write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")?;
+                    return Ok(());
+                }
+                let mut line = String::new();
+                while stream.read_line(&mut line)? > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut upstream = TcpStream::connect(upstream)?;
+                observed.send(()).ok();
+                stream.get_mut().write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+                let mut tx = upstream.try_clone()?;
+                let mut rx = stream.get_ref().try_clone()?;
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let _ = io::copy(&mut stream, &mut tx);
+                        let _ = tx.shutdown(Shutdown::Write);
+                    });
+                    let _ = io::copy(&mut upstream, &mut rx);
+                    let _ = rx.shutdown(Shutdown::Write);
+                });
+                Ok(())
+            });
+        }
+    });
+    (addr, hits)
+}
+
+fn chain_http_sink() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<()>) {
+    let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = sink.local_addr().unwrap();
+    let (observed, hits) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in sink.incoming().flatten() {
+            let _ = observed.send(());
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            if stream.read_line(&mut request).is_ok() && request.starts_with("GET ") {
+                let _ = stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nboth hops OK");
+            }
+        }
+    });
+    (addr, hits)
+}
+
+#[test]
+fn global_chain_routes_through_xray_in_either_position_and_switches_live() {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+    if !e2e_or_skip() {
+        return;
+    }
+    if !engine_dir().join("xray.exe").is_file() {
+        skip_or_fail("xray.exe missing", false);
+        return;
+    }
+    watchdog(60);
+
+    for xray_entry in [false, true] {
+        let (sink, sink_hits) = chain_http_sink();
+        let (entry_link, exit_link, alternate_link, _xrays, http_hops) = if xray_entry {
+            let (exit, hits) = chain_http_hop(sink, "destination.invalid:80".into());
+            let xray = XrayServer::start(Some(exit.port()));
+            // The Xray entry sends the exit handshake to the loopback test proxy.
+            let exit_link = format!("http://exit.invalid:{}#exit", exit.port());
+            let alternate_link = format!("http://alternate.invalid:{}#alternate", exit.port());
+            (xray.link(), exit_link, alternate_link, vec![xray], vec![hits])
+        } else {
+            let exit = XrayServer::start(Some(sink.port()));
+            let target = format!("127.0.0.2:{}", exit.port);
+            let (entry, hits) = chain_http_hop(format!("127.0.0.1:{}", exit.port).parse().unwrap(), target);
+            // The engine listens on 127.0.0.1. A direct dial to 127.0.0.2 cannot reach it.
+            let exit_link = exit.link().replace("127.0.0.1", "127.0.0.2");
+            let alternate_link = exit_link.replace("%2Fq#", "%2Fq&mode=stream-up&fragment=1-2,80-100,0-1#");
+            (format!("http://{entry}#entry"), exit_link, alternate_link, vec![exit], vec![hits])
+        };
+        let mut rig = AutoRig::with_probe_url("https://destination.invalid/probe");
+        let imported = rig.c.call("profiles.import", json!({"text": format!("{entry_link}\n{exit_link}\n{alternate_link}")})).unwrap();
+        let ids = imported["added"].as_array().unwrap();
+        let (entry, exit, alternate) = (ids[0].as_str().unwrap(), ids[1].as_str().unwrap(), ids[2].as_str().unwrap());
+        rig.c.call("chain.set_entry", json!({"id": entry})).unwrap();
+        // Inspect the status/config without invoking status's HTTPS delay probe.
+        rig.c.call("connect", json!({"profile_id": exit, "mode": "system_proxy"})).unwrap();
+        let cfg: Value = serde_json::from_slice(&std::fs::read(rig.state.join("run/config.json")).unwrap()).unwrap();
+        let port = cfg["inbounds"][0]["listen_port"].as_u64().unwrap() as u16;
+        let instance = clash_secret(&rig.state);
+        for id in [exit, alternate] {
+            rig.switch(id);
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            client.write_all(b"GET http://destination.invalid/check HTTP/1.1\r\nHost: destination.invalid\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.ends_with("both hops OK"), "xray_entry={xray_entry}: {response}");
+            assert_eq!(clash_secret(&rig.state), instance);
+            sink_hits.recv_timeout(Duration::from_secs(2)).unwrap();
+            for hits in &http_hops {
+                hits.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }
+        rig.finish();
+    }
+}
+
+#[test]
+fn global_chain_relays_udp_through_two_xray_hops() {
+    use std::io::Read;
+    use std::net::{TcpStream, UdpSocket};
+    use std::time::Duration;
+
+    if !e2e_or_skip() {
+        return;
+    }
+    if !engine_dir().join("xray.exe").is_file() {
+        skip_or_fail("xray.exe missing", false);
+        return;
+    }
+    watchdog(35);
+
+    let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    echo.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let echoed = std::thread::spawn(move || {
+        let mut buf = [0; 128];
+        let (n, from) = echo.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"both xray hops");
+        echo.send_to(&buf[..n], from).unwrap();
+    });
+    let xray_exit = XrayServer::start(Some(echo_port));
+    let xray_entry = XrayServer::start(Some(xray_exit.port));
+    let exit_link = xray_exit.link().replace("127.0.0.1", "127.0.0.2");
+    let mut rig = AutoRig::new();
+    let added = rig.c.call("profiles.import", json!({"text": format!("{}\n{exit_link}", xray_entry.link())})).unwrap();
+    let ids = added["added"].as_array().unwrap();
+    rig.c.call("chain.set_entry", json!({"id": ids[0]})).unwrap();
+    rig.c.call("connect", json!({"profile_id": ids[1], "mode": "system_proxy"})).unwrap();
+    let cfg: Value = serde_json::from_slice(&std::fs::read(rig.state.join("run/config.json")).unwrap()).unwrap();
+    let port = cfg["inbounds"][0]["listen_port"].as_u64().unwrap() as u16;
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+    let mut ctrl = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    ctrl.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    ctrl.write_all(&[5, 1, 0]).unwrap();
+    let mut greeting = [0; 2];
+    ctrl.read_exact(&mut greeting).unwrap();
+    assert_eq!(greeting, [5, 0]);
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut reply = [0; 10];
+    ctrl.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    let relay = u16::from_be_bytes([reply[8], reply[9]]);
+    let mut packet = vec![0, 0, 0, 1, 192, 0, 2, 1];
+    packet.extend(12345u16.to_be_bytes());
+    packet.extend(b"both xray hops");
+    udp.send_to(&packet, ("127.0.0.1", relay)).unwrap();
+    let mut answer = [0; 128];
+    let (n, _) = udp.recv_from(&mut answer).unwrap();
+    assert!(answer[..n].ends_with(b"both xray hops"), "{:?}", &answer[..n]);
+    echoed.join().unwrap();
     rig.finish();
 }
 

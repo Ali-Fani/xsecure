@@ -7,7 +7,7 @@
 //! monitors the engine. Long-running operations (starting the engine, DNS/TCP ping, subscription
 //! download) execute outside `Inner` so other IPC calls and `disconnect` never stall.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -522,22 +522,23 @@ const KS_BLOCKING: &str = "kill switch is on: traffic stays blocked until you di
 
 fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathBuf>) {
     match target {
-        Target::Single(p, via) => {
+        Target::Single(p) => {
             let bins = match p.engine() {
                 EngineKind::Sidecar(kind) => crate::sidecar::sidecar_binary_paths(kind, p, &sh.engine_dir),
                 _ => Vec::new(),
             };
-            (tcp_only(p, via.as_deref()), Some(p.engine_name().to_string()), bins)
+            (tcp_only(p, None), Some(p.engine_name().to_string()), bins)
         }
-        Target::Selector { profiles, active_id, first_hops } => {
+        Target::Selector { profiles, active_id, entry, .. } => {
             let active = profiles.iter().find(|(id, _)| id == active_id).map(|(_, p)| p);
-            let tcp_only = active.is_some_and(|p| tcp_only(p, first_hops.get(active_id).map(|h| &h.profile)));
+            let tcp_only = active.is_some_and(|p| tcp_only(p, entry.as_ref().map(|h| &h.profile)));
             let engine = active.map_or("sing-box", |p| p.engine_name()).to_string();
             // Xray members share one process, which needs the same exemptions as a lone sidecar.
             let bins = profiles
                 .iter()
-                .find(|(_, p)| p.engine() == EngineKind::Sidecar(SidecarKind::Xray))
-                .map_or_else(Vec::new, |(_, p)| {
+                .map(|(_, p)| p).chain(entry.iter().map(|h| &h.profile))
+                .find(|p| p.engine() == EngineKind::Sidecar(SidecarKind::Xray))
+                .map_or_else(Vec::new, |p| {
                     crate::sidecar::sidecar_binary_paths(SidecarKind::Xray, p, &sh.engine_dir)
                 });
             (tcp_only, Some(engine), bins)
@@ -755,7 +756,7 @@ fn monitor(sh: &Shared) {
     }
 }
 
-/// Polls clash_api `/connections` twice a second while running — EVEN with 0 connected IPC clients —
+/// Polls clash_api `/connections` twice a second while running â€” EVEN with 0 connected IPC clients â€”
 /// to keep persistent usage statistics accurate, and pushes enriched `traffic` events once a second
 /// when clients are subscribed. Bytes a connection moves after its last sample cannot be attributed
 /// to an app, so the interval bounds the "Unidentified" share.
@@ -868,7 +869,7 @@ fn spawn_probes(clash: Clash, ids: Vec<String>, url: String, cancel: Arc<AtomicB
 fn switch_member(sh: &Shared, inner: &mut Inner, id: &str, flush: bool) -> Result<(), String> {
     let stored = inner.store.get(id).ok_or("unknown profile")?;
     let profile = &stored.profile;
-    let resolved = Resolved::of(id, profile, inner.store.first_hop(stored));
+    let resolved = Resolved::of(id, profile, inner.store.entry().map(|h| &h.profile));
     inner.sup.as_ref().ok_or("not connected")?.switch_selector(id, flush)?;
     inner.tcp_only = resolved.tcp_only;
     inner.engine = Some(resolved.engine.clone());
@@ -898,7 +899,7 @@ fn auto_settle(sh: &Shared, my_gen: u64, cancel: &Arc<AtomicBool>, keep: Option<
         if !mounted.contains(&start)
             && let Some((id, sp)) = members.first().and_then(|id| Some((id, inner.store.get(id)?)))
         {
-            a.resolved = Some(Resolved::of(id, &sp.profile, inner.store.first_hop(sp)));
+            a.resolved = Some(Resolved::of(id, &sp.profile, inner.store.entry().map(|h| &h.profile)));
             start = id.clone();
         }
         (sup.clash(), sup.pid(), members, start)
@@ -1161,16 +1162,11 @@ fn refresh(sh: &Arc<Shared>, id: Option<&str>) -> Result<Vec<ipc::RefreshItem>, 
         let n = {
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            let mut changed = match inner.store.subscription(&id).filter(|_| error.is_none()) {
-                Some(sub) => {
-                    let owned: BTreeSet<&str> = sub.profile_ids.iter().map(String::as_str).collect();
-                    chains_using(&inner.store, |via| owned.contains(via))
-                }
-                None => Vec::new(),
-            };
+            let entry = inner.store.settings().entry.clone();
             let n = inner.store.apply_refresh(&id, res, now_unix()).map_err(io_err)?;
-            changed.retain(|id| inner.store.get(id).is_some_and(|p| p.via.is_none()));
-            reload_changed_chains(sh, &mut inner, &changed);
+            if entry != inner.store.settings().entry {
+                reload_entry(sh, &mut inner);
+            }
             n
         };
         match &error {
@@ -1194,7 +1190,7 @@ fn ping(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String> {
             .map(|i| {
                 let t = match inner.store.get(&i) {
                     None => Err("unknown profile"),
-                    Some(p) if p.via.is_some() => Err("use the URL test for chained servers"),
+                    Some(_) if inner.store.entry().is_some() => Err("use the URL test for chained servers"),
                     Some(p) => Ok((p.profile.server.clone(), p.profile.port)),
                 };
                 (i, t)
@@ -1242,10 +1238,12 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
     let mut entries: Vec<Option<ipc::PingEntry>> = vec![None; ids.len()];
     let mut compat: Vec<(String, xsecure_core::Profile)> = Vec::new();
     let mut seen_compat = BTreeSet::new();
-    let mut first_hops = BTreeMap::new();
 
-    let remote_dns = {
+    let (remote_dns, entry) = {
         let inner = lock_or_recover(&sh.inner);
+        if inner.store.settings().entry.is_some() && inner.store.entry().is_none() {
+            return Err("The configured entry server is unavailable".into());
+        }
         for (i, id) in ids.iter().enumerate() {
             match inner.store.get(id) {
                 None => {
@@ -1267,24 +1265,21 @@ fn urltest(sh: &Shared, ids: Vec<String>) -> Result<Vec<ipc::PingEntry>, String>
                             entries[i] = Some(ipc::PingEntry {
                                 id: id.clone(),
                                 ms: None,
-                                error: Some("unsupported protocol for URL test".to_string()),
+                                error: Some(exit_reason(stored, inner.store.entry()).unwrap_or_else(|| "unsupported protocol for URL test".into())),
                             });
                         } else if seen_compat.insert(id.clone()) {
                             compat.push((id.clone(), stored.profile.clone()));
-                            if let Some(first) = first_hop(&inner.store, stored) {
-                                first_hops.insert(id.clone(), first);
-                            }
                         }
                     }
                 }
             }
         }
-        inner.store.settings().remote_dns.clone()
+        (inner.store.settings().remote_dns.clone(), first_hop(&inner.store))
     };
 
     let mut results_by_id: HashMap<String, Result<u32, String>> = HashMap::new();
     for chunk in compat.chunks(50) {
-        match Supervisor::urltest(chunk, &first_hops, &remote_dns, &sh.probe_url, &sh.engine_dir, &sh.run_dir) {
+        match Supervisor::urltest(chunk, entry.as_deref(), &remote_dns, &sh.probe_url, &sh.engine_dir, &sh.run_dir) {
             Ok(res) => {
                 for (id, r) in res {
                     results_by_id.insert(id, r);
@@ -1328,7 +1323,7 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
             }
             match inner.store.get(&id) {
                 None => rejected.push((id, "unknown profile")),
-                Some(s) if s.via.is_some() => rejected.push((id, CHAIN_QUALITY_UNAVAILABLE)),
+                Some(_) if inner.store.entry().is_some() => rejected.push((id, CHAIN_QUALITY_UNAVAILABLE)),
                 Some(s) if is_info_banner_profile(&s.profile) => rejected.push((id, "info banner (not a server)")),
                 Some(s) if !is_probeable(&id, &s.profile) => {
                     rejected.push((id, "unsupported protocol for quality check"))
@@ -1343,7 +1338,7 @@ fn quality_start(sh: &Shared, ids: Vec<String>) -> Result<(), String> {
 
 static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
+pub(crate) fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<SocketAddr, String> {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
@@ -1631,11 +1626,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                     .store
                     .list()
                     .iter()
-                    .map(|s| ipc::ProfileSummary {
-                        via: s.via.clone(),
-                        tcp_only: tcp_only(&s.profile, inner.store.first_hop(s)),
-                        ..profile_summary(&s.id, &s.profile, s.group.clone())
-                    })
+                    .map(|s| profile_summary(&s.id, &s.profile, s.group.clone()))
                     .collect::<Vec<_>>(),
             )
         }
@@ -1651,9 +1642,11 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             }
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            let changed = chains_using(&inner.store, |via| via == p.id);
+            let removed_entry = inner.store.settings().entry.as_deref() == Some(p.id.as_str());
             if inner.store.remove(&p.id).map_err(io_err)? {
-                reload_changed_chains(sh, &mut inner, &changed);
+                if removed_entry {
+                    reload_entry(sh, &mut inner);
+                }
                 Ok(Value::Null)
             } else {
                 Err("unknown profile".into())
@@ -1689,29 +1682,58 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let profile = xsecure_core::links::validate_edit(&profile).map_err(|e| e.to_string())?;
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            let mut changed = Vec::new();
-            if !p.as_copy {
-                changed = chains_using(&inner.store, |via| via == p.id);
-                if inner.store.get(&p.id).is_some_and(|sp| sp.via.is_some()) {
-                    changed.push(p.id.clone());
-                }
+            let changed_entry = !p.as_copy && inner.store.settings().entry.as_deref() == Some(p.id.as_str());
+            if changed_entry {
+                let proposed = StoredProfile { id: p.id.clone(), profile: profile.clone(), group: None };
+                validate_entry_change(&inner, &proposed)?;
             }
             let id = inner.store.update_profile(&p.id, profile, p.as_copy).map_err(io_err)?;
-            reload_changed_chains(sh, &mut inner, &changed);
+            let changed_exit = !p.as_copy && inner.store.entry().is_some()
+                && inner.sup.as_ref().is_some_and(|s| s.selector_ids().contains(&p.id));
+            if changed_entry || changed_exit {
+                reload_entry(sh, &mut inner);
+            }
             json(ipc::IdParams { id })
         }
-        "profiles.set_via" => {
-            let p: ipc::SetViaParams = params(p)?;
-            if !valid_id(&p.id) || p.via.as_deref().is_some_and(|id| !valid_id(id)) {
-                return Err("invalid id".into());
-            }
-            // A live switch must finish with the same chain it built.
+        "chain.get" => {
+            let p: ipc::ChainGetParams = params(p)?;
+            let inner = lock_or_recover(&sh.inner);
+            let exit = p.exit.as_deref().map(|id| inner.store.get(id).ok_or("Unknown exit server")).transpose()?;
+            let entry = inner.store.entry();
+            let items = inner.store.list().iter().map(|server| {
+                let entry_reason = entry_reason(server, exit);
+                let exit_reason = exit_reason(server, entry);
+                ipc::ChainItem {
+                    id: server.id.clone(),
+                    as_entry: entry_reason.is_none(),
+                    as_exit: exit_reason.is_none(),
+                    entry_reason,
+                    exit_reason,
+                }
+            }).collect();
+            json(ipc::ChainGetResult { entry: inner.store.settings().entry.clone(), items })
+        }
+        "chain.set_entry" => {
+            let p: ipc::ChainSetEntryParams = params(p)?;
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            if inner.store.set_via(&p.id, p.via).map_err(io_err)? {
-                reload_changed_chains(sh, &mut inner, std::slice::from_ref(&p.id));
+            if let Some(id) = &p.id {
+                let entry = inner.store.get(id).ok_or("Unknown entry server")?;
+                validate_entry_change(&inner, entry)?;
             }
-            json(ipc::IdParams { id: p.id })
+            let previous = inner.store.settings().entry.clone();
+            if p.id != previous {
+                inner.store.set_entry(p.id.clone()).map_err(io_err)?;
+                if let Err(e) = restart_for_entry(sh, &mut inner) {
+                    inner.store.set_entry(previous).map_err(io_err)?;
+                    return Err(e);
+                }
+            }
+            json(ipc::ChainEntry { entry: p.id })
+        }
+        "chain.path" => {
+            let _: ipc::Empty = params(p)?;
+            json(chain_path(sh))
         }
         "routing.list" => {
             let inner = lock_or_recover(&sh.inner);
@@ -1796,7 +1818,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let mut state = sh.quality.state();
             let inner = lock_or_recover(&sh.inner);
             for entry in &mut state.results {
-                if inner.store.get(&entry.id).is_some_and(|p| p.via.is_some()) {
+                if inner.store.entry().is_some() {
                     entry.reports.clear();
                     entry.error = Some(CHAIN_QUALITY_UNAVAILABLE.into());
                 }
@@ -1856,12 +1878,11 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             }
             let _op = lock_or_recover(&sh.connect_op);
             let mut inner = lock_or_recover(&sh.inner);
-            let sub = inner.store.subscription(&p.id).ok_or("unknown subscription")?;
-            let owned: BTreeSet<&str> = sub.profile_ids.iter().map(String::as_str).collect();
-            let mut changed = chains_using(&inner.store, |via| owned.contains(via));
+            let entry = inner.store.settings().entry.clone();
             if inner.store.remove_subscription(&p.id).map_err(io_err)? {
-                changed.retain(|id| inner.store.get(id).is_some());
-                reload_changed_chains(sh, &mut inner, &changed);
+                if entry != inner.store.settings().entry {
+                    reload_entry(sh, &mut inner);
+                }
                 Ok(Value::Null)
             } else {
                 Err("unknown subscription".into())
@@ -1920,7 +1941,6 @@ fn profile_summary(id: &str, p: &xsecure_core::Profile, group: Option<String>) -
         port: p.port,
         protocol: p.protocol_name().into(),
         group,
-        via: None,
         tcp_only: !p.supports_udp(),
         engine: Some(p.engine_name().to_string()),
     }
@@ -2005,32 +2025,51 @@ fn is_probeable(id: &str, p: &xsecure_core::Profile) -> bool {
     p.engine() == EngineKind::Sidecar(SidecarKind::Xray) || is_buildable_singbox(id, p)
 }
 
+fn chain_error(error: xsecure_core::singbox::BuildError) -> String {
+    match error {
+        xsecure_core::singbox::BuildError::Unsupported(reason) => reason.into(),
+        _ => "This server has unsupported protocol settings".into(),
+    }
+}
+
+fn entry_reason(entry: &StoredProfile, exit: Option<&StoredProfile>) -> Option<String> {
+    if is_info_banner_profile(&entry.profile) {
+        return Some("This subscription notice is not a server".into());
+    }
+    if let Some(exit) = exit {
+        return exit_reason(exit, Some(entry));
+    }
+    xsecure_core::singbox::validate_chain_hop(&entry.profile, true).err().map(chain_error)
+}
+
+fn exit_reason(exit: &StoredProfile, entry: Option<&StoredProfile>) -> Option<String> {
+    let entry = entry?;
+    if exit.id == entry.id {
+        return Some("The entry and exit must be different servers".into());
+    }
+    if is_info_banner_profile(&exit.profile) || is_info_banner_profile(&entry.profile) {
+        return Some("This subscription notice is not a server".into());
+    }
+    xsecure_core::validate_chain(&exit.profile, &entry.profile).err().map(chain_error)
+}
+
 fn is_probeable_stored(store: &Store, stored: &StoredProfile) -> bool {
-    if let Some(first) = store.first_hop(stored) {
-        return xsecure_core::validate_chain(&stored.profile, first).is_ok();
+    if let Some(entry) = store.entry() {
+        return exit_reason(stored, Some(entry)).is_none();
     }
     is_probeable(&stored.id, &stored.profile)
 }
 
 fn is_selector_member(store: &Store, stored: &StoredProfile) -> bool {
-    if let Some(first) = store.first_hop(stored) {
-        // Manual connections must not log in to unrelated VPN endpoints.
-        return !stored.profile.logs_in_on_start() && !first.logs_in_on_start();
+    if store.entry().is_some() {
+        return !stored.profile.logs_in_on_start() && exit_reason(stored, store.entry()).is_none();
     }
     is_buildable_singbox(&stored.id, &stored.profile)
 }
 
-fn first_hop(store: &Store, exit: &StoredProfile) -> Option<FirstHop> {
-    let id = exit.via.as_ref()?;
-    let profile = store.first_hop(exit)?;
-    Some(FirstHop { id: id.clone(), profile: profile.clone() })
-}
-
-fn first_hops(store: &Store, profiles: &[(String, Profile)]) -> BTreeMap<String, FirstHop> {
-    profiles
-        .iter()
-        .filter_map(|(id, _)| Some((id.clone(), first_hop(store, store.get(id)?)?)))
-        .collect()
+fn first_hop(store: &Store) -> Option<Box<FirstHop>> {
+    let entry = store.entry()?;
+    Some(Box::new(FirstHop { id: entry.id.clone(), profile: entry.profile.clone() }))
 }
 
 fn profile_display_name(store: &Store, id: &str) -> String {
@@ -2041,7 +2080,7 @@ fn profile_display_name(store: &Store, id: &str) -> String {
 enum Built {
     Manual(Target),
     /// Native members of the Auto selector, the starting one first.
-    Auto { group: Option<String>, profiles: Vec<(String, Profile)>, first_hops: BTreeMap<String, FirstHop> },
+    Auto { group: Option<String>, profiles: Vec<(String, Profile)>, entry: Option<Box<FirstHop>> },
     /// Only sidecar servers can be used; one is picked by TCP ping.
     AutoSidecar { group: Option<String>, candidates: Vec<(String, xsecure_core::Profile)> },
 }
@@ -2064,10 +2103,10 @@ impl Built {
         let none = || "no compatible servers available for auto-select".to_string();
         let (target, start) = match self {
             Built::Manual(target) => (target, None),
-            Built::Auto { profiles, first_hops, .. } => {
+            Built::Auto { profiles, entry, .. } => {
                 let (id, p) = profiles.first().ok_or_else(none)?;
-                let start = Resolved::of(id, p, first_hops.get(id).map(|h| &h.profile));
-                (Target::Selector { active_id: id.clone(), profiles, first_hops }, Some(start))
+                let start = Resolved::of(id, p, entry.as_ref().map(|h| &h.profile));
+                (Target::Selector { active_id: id.clone(), profiles, entry, require_active: false }, Some(start))
             }
             Built::AutoSidecar { mut candidates, .. } => {
                 let (id, p) = match candidates.iter().position(|(id, _)| Some(id.as_str()) == prefer) {
@@ -2075,7 +2114,7 @@ impl Built {
                     None => pick_best_sidecar(candidates).ok_or_else(none)?,
                 };
                 let start = Resolved::of(&id, &p, None);
-                (Target::Single(Box::new(p), None), Some(start))
+                (Target::Single(Box::new(p)), Some(start))
             }
         };
         if let Some(a) = auto.as_mut() {
@@ -2086,6 +2125,9 @@ impl Built {
 }
 
 fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefer: Option<&str>) -> Result<Built, String> {
+    if store.settings().entry.is_some() && store.entry().is_none() {
+        return Err("The configured entry server is unavailable".into());
+    }
     if p.profile_id == AUTO_PROFILE_ID {
         let group = p.group.clone();
         let usable: Vec<_> = store.list().iter().filter(|sp| !is_info_banner_profile(&sp.profile)).collect();
@@ -2093,7 +2135,7 @@ fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefe
             .iter()
             .filter(|sp| group.is_none() || sp.group == group)
             .filter(|sp| is_probeable_stored(store, sp))
-            .map(|sp| Candidate { id: sp.id.clone(), tcp_only: tcp_only(&sp.profile, store.first_hop(sp)), group: sp.group.clone() })
+            .map(|sp| Candidate { id: sp.id.clone(), tcp_only: tcp_only(&sp.profile, store.entry().map(|h| &h.profile)), group: sp.group.clone() })
             .collect();
         let members = {
             let mut book = lock_or_recover(book);
@@ -2103,8 +2145,11 @@ fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefe
         if !members.is_empty() {
             let profiles: Vec<_> =
                 members.into_iter().filter_map(|id| store.get(&id).map(|sp| (id, sp.profile.clone()))).collect();
-            let first_hops = first_hops(store, &profiles);
-            return Ok(Built::Auto { group, profiles, first_hops });
+            let entry = first_hop(store);
+            return Ok(Built::Auto { group, profiles, entry });
+        }
+        if store.settings().entry.is_some() {
+            return Err("No compatible exit servers behind the entry".into());
         }
         let sidecars: Vec<_> = usable
             .iter()
@@ -2118,26 +2163,31 @@ fn build_target(store: &Store, p: &ipc::ConnectParams, book: &Mutex<Book>, prefe
         Err("no compatible servers available for auto-select".into())
     } else {
         let sp = store.get(&p.profile_id).ok_or("unknown profile")?;
-        if is_selector_member(store, sp) {
+        if let Some(reason) = exit_reason(sp, store.entry()) {
+            return Err(reason);
+        }
+        let chained = store.entry().is_some();
+        let eager_entry = store.entry().is_some_and(|h| h.profile.logs_in_on_start());
+        if chained || is_selector_member(store, sp) {
             let mut profiles = vec![(sp.id.clone(), sp.profile.clone())];
-            for other in store.list() {
-                if profiles.len() >= MAX_SELECTOR_MEMBERS {
-                    break;
-                }
-                if other.id == sp.id || is_info_banner_profile(&other.profile) {
-                    continue;
-                }
-                if is_selector_member(store, other) {
-                    profiles.push((other.id.clone(), other.profile.clone()));
+            if !sp.profile.logs_in_on_start() && !eager_entry {
+                for other in store.list() {
+                    if profiles.len() >= MAX_SELECTOR_MEMBERS {
+                        break;
+                    }
+                    if other.id != sp.id && !is_info_banner_profile(&other.profile) && is_selector_member(store, other) {
+                        profiles.push((other.id.clone(), other.profile.clone()));
+                    }
                 }
             }
-            if profiles.len() > 1 {
-                let first_hops = first_hops(store, &profiles);
-                return Ok(Built::Manual(Target::Selector { profiles, active_id: sp.id.clone(), first_hops }));
+            if chained || profiles.len() > 1 {
+                let entry = first_hop(store);
+                return Ok(Built::Manual(Target::Selector {
+                    profiles, active_id: sp.id.clone(), entry, require_active: true,
+                }));
             }
         }
-        let first = store.first_hop(sp).cloned().map(Box::new);
-        Ok(Built::Manual(Target::Single(Box::new(sp.profile.clone()), first)))
+        Ok(Built::Manual(Target::Single(Box::new(sp.profile.clone()))))
     }
 }
 
@@ -2231,30 +2281,62 @@ fn apply_routing_change(sh: &Arc<Shared>, changed_domains: &[String]) -> Result<
     trigger_restart_in_place(sh, &mut inner, settings, target_params, false)
 }
 
-fn chains_using(store: &Store, matches: impl Fn(&str) -> bool) -> Vec<String> {
-    store.list().iter().filter(|p| p.via.as_deref().is_some_and(&matches)).map(|p| p.id.clone()).collect()
+fn validate_entry_change(inner: &Inner, entry: &StoredProfile) -> Result<(), String> {
+    let exit = inner.connected_target.as_ref().and_then(|target| inner.store.get(&target.profile_id));
+    if let Some(reason) = entry_reason(entry, exit) {
+        return Err(reason);
+    }
+    Ok(())
 }
 
-fn reload_changed_chains(sh: &Arc<Shared>, inner: &mut Inner, changed: &[String]) {
-    if changed.is_empty() {
-        return;
-    }
-    lock_or_recover(&sh.book).retain(|id| !changed.iter().any(|changed_id| changed_id == id));
-    let Some(target) = inner.connected_target.clone() else { return };
-    if changed.contains(&target.profile_id)
-        || inner.sup.as_ref().is_none_or(|sup| changed.iter().any(|id| sup.selector_ids().contains(id)))
-    {
+fn restart_for_entry(sh: &Arc<Shared>, inner: &mut Inner) -> Result<(), String> {
+    lock_or_recover(&sh.book).retain(|_| false);
+    if let Some(target) = inner.connected_target.clone() {
         let settings = inner.store.settings().clone();
-        let enable_ks_before = !sh.ks_active.load(Ordering::SeqCst);
-        if let Err(e) = trigger_restart_in_place(sh, inner, settings, target, enable_ks_before) {
-            // A removed active profile can prevent a rebuild. A later switch must
-            // start from the saved profiles instead of selecting an old chain.
-            if let Some(sup) = inner.sup.as_mut() {
-                sup.invalidate_selector();
-            }
-            log_warn!("could not reload the connection after a first hop changed: {e}");
-        }
+        trigger_restart_in_place(sh, inner, settings, target, true)?;
     }
+    Ok(())
+}
+
+fn reload_entry(sh: &Arc<Shared>, inner: &mut Inner) {
+    if let Err(e) = restart_for_entry(sh, inner) {
+        if let Some(cancel) = inner.cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        sh.connect_gen.fetch_add(1, Ordering::SeqCst);
+        let old = take_sessions(inner);
+        inner.mode = None;
+        inner.mixed_port = None;
+        inner.active_profile_id = None;
+        inner.connected_target = None;
+        inner.warning = None;
+        inner.tcp_only = false;
+        inner.engine = None;
+        inner.sidecar_bins.clear();
+        *lock_or_recover(&sh.auto) = None;
+        sh.usage.end_session();
+        drop(old);
+        sh.set_status_ex(ipc::State::Failed, e, None, None, None, None, false, None, sh.ks_active.load(Ordering::SeqCst));
+    }
+}
+
+fn chain_path(sh: &Shared) -> ipc::ChainPath {
+    let inner = lock_or_recover(&sh.inner);
+    let Some(sup) = inner.sup.as_ref().filter(|s| s.state() == EngineState::Running) else {
+        return ipc::ChainPath::default();
+    };
+    let hop = |p: &StoredProfile| ipc::Hop {
+        id: p.id.clone(),
+        name: p.profile.name.clone(),
+        protocol: p.profile.protocol_name().into(),
+        server: p.profile.server.clone(),
+    };
+    let entry = inner.store.entry().map(hop);
+    let exit = resolved_id(sh).or_else(|| inner.active_profile_id.clone())
+        .and_then(|id| inner.store.get(&id)).map(hop);
+    let info = entry.as_ref().or(exit.as_ref())
+        .map_or_else(Default::default, |first| sup.path_probe.read(sup.pid(), &first.server));
+    ipc::ChainPath { entry, exit, in_ip: info.in_ip, out_ip: info.out_ip, out_country: info.out_country }
 }
 
 fn trigger_restart_in_place(
@@ -2310,7 +2392,7 @@ fn connect_with_warning(sh: &Shared, p: ipc::ConnectParams, extra_warning: Optio
         let mut inner = lock_or_recover(&sh.inner);
         let built = build_target(&inner.store, &p, &sh.book, None)?;
         if sh.runtime_mode == ipc::RuntimeMode::UserMode
-            && matches!(&built, Built::Manual(Target::Single(prof, _)) if prof.engine() == EngineKind::KernelTunnel)
+            && matches!(&built, Built::Manual(Target::Single(prof)) if prof.engine() == EngineKind::KernelTunnel)
         {
             return Err(REQUIRES_PRIV_KERNEL.into());
         }
@@ -2420,6 +2502,13 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         }
         let old_id = inner.active_profile_id.clone().ok_or("not connected")?;
         let old_mode = inner.mode.unwrap_or(ipc::Mode::SystemProxy);
+
+        if !to_auto {
+            let exit = inner.store.get(&p.profile_id).ok_or("unknown profile")?;
+            if let Some(reason) = exit_reason(exit, inner.store.entry()) {
+                return Err(reason);
+            }
+        }
 
         // Fast path: already on this profile (or already in Auto).
         if old_id == p.profile_id {
@@ -2563,7 +2652,7 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
     // Make-before-break: if the target is a sidecar, start and verify it on a fresh loopback port
     // in an isolated directory BEFORE touching the currently running engine!
     let sidecar_prof = match &new_target {
-        Target::Single(prof, _) if matches!(prof.engine(), EngineKind::Sidecar(_)) => Some(prof),
+        Target::Single(prof) if matches!(prof.engine(), EngineKind::Sidecar(_)) => Some(prof),
         _ => None,
     };
     let prestarted = if let Some(new_prof) = sidecar_prof {
@@ -2780,7 +2869,7 @@ fn start_engine_lifecycle(
     }
     let group = auto.as_ref().and_then(|a| a.group.clone());
 
-    if let Target::Single(ref prof, _) = target
+    if let Target::Single(ref prof) = target
         && prof.engine() == EngineKind::KernelTunnel
         && p.mode == ipc::Mode::SystemProxy
     {
@@ -3101,6 +3190,7 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             last_group: p.last_group.or(prev.last_group),
             tun_stack,
             tun_ipv6: p.tun_ipv6,
+            entry: prev.entry,
         };
         inner.store.set_settings(next.clone()).map_err(io_err)?;
         if next.tun_ipv6 && !prev.tun_ipv6 {

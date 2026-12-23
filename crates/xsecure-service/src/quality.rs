@@ -227,7 +227,7 @@ impl Quality {
         // A stopped check is noticed between servers; a start takes at most the sidecar timeout.
         let never = AtomicBool::new(false);
         // A hub of one: its probe mode goes around our TUN.
-        let sidecar = RunningSidecar::start_xray_hub(&[("probe", profile)], &self.engine_dir, &dir, &job, &never, true)
+        let sidecar = RunningSidecar::start_xray_hub(&[("probe", profile, false)], None, &self.engine_dir, &dir, &job, &never, true)
             // Engine output after the first line may quote the profile.
             .map_err(|e| e.lines().next().unwrap_or_default().trim_end_matches(':').to_string())?;
         let endpoint = sidecar.endpoint();

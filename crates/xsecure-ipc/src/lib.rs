@@ -137,8 +137,6 @@ pub struct ProfileSummary {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
     #[serde(default)]
     pub tcp_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,16 +191,88 @@ pub struct UpdateProfileParams {
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SetViaParams {
-    pub id: String,
+pub struct ChainGetParams {
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    #[cfg_attr(feature = "schema", schemars(schema_with = "nullable_via_schema"))]
-    pub via: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub exit: Option<String>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainSetEntryParams {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub id: Option<String>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub entry: Option<String>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainGetResult {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub entry: Option<String>,
+    pub items: Vec<ChainItem>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainItem {
+    pub id: String,
+    pub as_entry: bool,
+    pub as_exit: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub entry_reason: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub exit_reason: Option<String>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hop {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub server: String,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainPath {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_hop_schema"))]
+    pub entry: Option<Hop>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_hop_schema"))]
+    pub exit: Option<Hop>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub in_ip: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub out_ip: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(required, schema_with = "nullable_string_schema"))]
+    pub out_country: Option<String>,
 }
 
 #[cfg(feature = "schema")]
-fn nullable_via_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn nullable_string_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"type": ["string", "null"]})
+}
+
+#[cfg(feature = "schema")]
+fn nullable_hop_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    <Option<Hop> as schemars::JsonSchema>::json_schema(generator)
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -667,7 +737,9 @@ pub fn schema() -> Value {
             "profiles.export": m(s::<IdParams>(), s::<ExportResult>()),
             "profiles.get": m(s::<IdParams>(), s::<ProfileDetail>()),
             "profiles.update": m(s::<UpdateProfileParams>(), s::<IdParams>()),
-            "profiles.set_via": m(s::<SetViaParams>(), s::<IdParams>()),
+            "chain.get": m(s::<ChainGetParams>(), s::<ChainGetResult>()),
+            "chain.set_entry": m(s::<ChainSetEntryParams>(), s::<ChainEntry>()),
+            "chain.path": m(s::<Empty>(), s::<ChainPath>()),
             "routing.list": m(s::<Empty>(), s::<RoutingSet>()),
             "routing.set": m(s::<RoutingSet>(), s::<ApplyResult>()),
             "routing.upsert": m(s::<RoutingProfile>(), s::<ApplyResult>()),

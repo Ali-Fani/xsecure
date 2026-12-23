@@ -3,6 +3,8 @@
 pub mod auto_select;
 #[cfg(windows)]
 pub mod bypass;
+#[cfg(windows)]
+mod chain_path;
 pub mod clash;
 pub mod log;
 pub mod platform;

@@ -3,7 +3,7 @@
 //! Runs sing-box (ADR 0001/0003): hash-checked exe, generated config, Job Object, health check.
 //! No user/profile string ever reaches a command line or a file path.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -21,11 +21,12 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, FirstHop, RuleSetUrls, TUN_NAME, build_config, build_config_via, build_link_config,
+    BuildOptions, ConnectMode, FirstHop, RuleSetUrls, SidecarEndpoint, TUN_NAME, add_proxy_inbound, build_config, build_link_config,
     build_selector_config_with, build_urltest_config_with_via, build_user_rule_sets,
 };
 use xsecure_core::{EngineKind, Profile, SidecarKind, SplitMode, SplitTunnel};
 
+use crate::chain_path::PathProbe;
 use crate::kernel_tunnel::{IkeV2Session, KernelTunnelState};
 use crate::netif;
 use crate::sidecar::{RunningSidecar, open_verified_exe_with};
@@ -82,13 +83,14 @@ pub enum EngineState {
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    Single(Box<Profile>, Option<Box<Profile>>),
+    Single(Box<Profile>),
     /// Mounts multiple native `SingBox` profiles in a `selector` outbound group for `< 50 ms`
     /// live hot-switching via Clash API `PUT /proxies/proxy`.
     Selector {
         profiles: Vec<(String, Profile)>,
         active_id: String,
-        first_hops: BTreeMap<String, FirstHop>,
+        entry: Option<Box<FirstHop>>,
+        require_active: bool,
     },
 }
 
@@ -242,6 +244,7 @@ pub struct Supervisor {
     tun_ipv6: bool,
     tun_name: String,
     mixed_port: Option<u16>,
+    pub(crate) path_probe: PathProbe,
     active_mode: SplitMode,
     active_geoip: Vec<String>,
     active_geosite: Vec<String>,
@@ -304,6 +307,56 @@ fn spawn_unless_stopped<T>(stopped: &AtomicBool, slot: &Mutex<T>, spawn: impl Fn
 fn is_xray(profile: &Profile) -> bool {
     profile.engine() == EngineKind::Sidecar(SidecarKind::Xray)
 }
+
+fn xray_members<'a>(
+    profiles: &[(&'a str, &'a Profile)],
+    entry: Option<&'a FirstHop>,
+) -> Vec<(&'a str, &'a Profile, bool)> {
+    let mut members: Vec<_> = profiles.iter().filter(|(_, p)| is_xray(p))
+        .map(|&(id, p)| (id, p, entry.is_some())).collect();
+    if let Some(entry) = entry.filter(|h| is_xray(&h.profile)) {
+        members.push((&entry.id, &entry.profile, false));
+    }
+    members
+}
+
+fn reserve_loopback(excluded: &[u16]) -> Result<(TcpListener, SidecarEndpoint), String> {
+    for _ in 0..16 {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        if !excluded.contains(&port) {
+            let endpoint = SidecarEndpoint {
+                port, udp: true, username: Some(random_hex::<16>()?), password: Some(random_hex::<16>()?),
+            };
+            return Ok((listener, endpoint));
+        }
+    }
+    Err("could not reserve a loopback proxy port".into())
+}
+
+fn add_entry_bridge(
+    cfg: &mut serde_json::Value,
+    bridge: Option<&SidecarEndpoint>,
+    entry: Option<&FirstHop>,
+    remote_dns: &str,
+) -> Result<(), String> {
+    if let Some((bridge, entry)) = bridge.zip(entry) {
+        let resolver = matches!(entry.profile.protocol, xsecure_core::Protocol::WireGuard { .. }
+            | xsecure_core::Protocol::OpenVpn { .. } | xsecure_core::Protocol::OpenConnect { .. })
+            .then_some((remote_dns, entry.profile.supports_udp()));
+        add_proxy_inbound(cfg, "entry-bridge", &format!("via-{}", entry.id), bridge, resolver)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn require_xray_entry(entry: Option<&FirstHop>, hub: Option<&RunningSidecar>) -> Result<(), String> {
+    if entry.is_some_and(|h| is_xray(&h.profile) && hub.is_none_or(|s| !s.members().contains_key(&h.id))) {
+        return Err("Xray could not start the entry server".into());
+    }
+    Ok(())
+}
+
 
 /// Live-update gate: `split` can reuse the running engine's config when its mode and geoip/geosite
 /// lists match the active ones. Matcher edits (apps, IPs, domains) never change `config.json`.
@@ -711,9 +764,7 @@ impl Supervisor {
         &self.selector_ids
     }
 
-    pub(crate) fn invalidate_selector(&mut self) {
-        self.selector_ids.clear();
-    }
+
 
     /// Hot-switches the active outbound inside a `selector` group via Clash API `PUT /proxies/proxy`.
     /// Optionally flushes stale connections (`DELETE /connections`).
@@ -725,6 +776,7 @@ impl Supervisor {
             let mut selected = lock_or_recover(&self.selected);
             select_member(&self.clash, profile_id)?;
             *selected = Some(profile_id.to_string());
+            self.path_probe.reset();
         }
         if flush_connections {
             let _ = self.clash.delete("/connections", Duration::from_secs(2));
@@ -794,7 +846,7 @@ impl Supervisor {
         run_dir: &Path,
     ) -> Result<Self, String> {
         Self::start_with(
-            &Target::Single(Box::new(profile.clone()), None),
+            &Target::Single(Box::new(profile.clone())),
             split,
             &StartOptions {
                 mode,
@@ -903,12 +955,21 @@ impl Supervisor {
             Target::Selector { profiles, .. } => profiles.iter().map(|(id, p)| (id.as_str(), p)).collect(),
             Target::Single(..) => Vec::new(),
         };
+        let entry = match target {
+            Target::Selector { entry, .. } => entry.as_deref(),
+            _ => None,
+        };
+        let xray = xray_members(&selector, entry);
+        let bridge = xray.iter().any(|(_, _, chained)| *chained)
+            .then(|| reserve_loopback(&[mixed_port, clash_port])).transpose()?;
+        let bridge_endpoint = bridge.as_ref().map(|(_, ep)| ep);
+        let (path_listener, path_endpoint) = reserve_loopback(&[mixed_port, clash_port])?;
         let (job, sidecar) = if let Some((j, sc)) = prestarted {
             (j, Some(sc))
         } else {
             let job = Arc::new(new_job()?);
             let sidecar = match target {
-                Target::Single(p, _) => match p.engine() {
+                Target::Single(p) => match p.engine() {
                     EngineKind::Sidecar(kind) => Some(Arc::new(RunningSidecar::start(
                         p,
                         kind,
@@ -922,9 +983,8 @@ impl Supervisor {
                     EngineKind::KernelTunnel => None,
                 },
                 Target::Selector { .. } => {
-                    let xray: Vec<_> = selector.iter().copied().filter(|(_, p)| is_xray(p)).collect();
                     match (!xray.is_empty())
-                        .then(|| RunningSidecar::start_xray_hub(&xray, engine_dir, run_dir, &job, &start_opts.cancel, false))
+                        .then(|| RunningSidecar::start_xray_hub(&xray, bridge_endpoint, engine_dir, run_dir, &job, &start_opts.cancel, false))
                     {
                         Some(Ok(hub)) => Some(Arc::new(hub)),
                         // The other servers still work without Xray.
@@ -940,7 +1000,7 @@ impl Supervisor {
             (job, sidecar)
         };
         let link = match target {
-            Target::Single(p, _) if p.engine() == EngineKind::KernelTunnel => {
+            Target::Single(p) if p.engine() == EngineKind::KernelTunnel => {
                 if start_opts.mode != ConnectMode::Tun {
                     return Err("kernel tunnel engines (IKEv2) only support TUN mode".into());
                 }
@@ -953,6 +1013,7 @@ impl Supervisor {
             }
             _ => None,
         };
+        require_xray_entry(entry, sidecar.as_deref())?;
         let members = sidecar.as_ref().map(|s| s.members().clone()).unwrap_or_default();
         selector.retain(|(id, p)| !is_xray(p) || members.contains_key(*id));
 
@@ -979,33 +1040,38 @@ impl Supervisor {
         let selector_ids: Vec<String> = selector.iter().map(|(id, _)| (*id).to_string()).collect();
         // The requested member, or the first one left when Xray refused its config.
         let active = match target {
-            Target::Selector { active_id, .. } => {
+            Target::Selector { active_id, require_active, .. } => {
+                if *require_active && !selector_ids.contains(active_id) {
+                    return Err("Xray could not start the selected exit server".into());
+                }
                 selector_ids.iter().find(|id| *id == active_id).or_else(|| selector_ids.first()).cloned()
             }
             Target::Single(..) => None,
         };
         let selected = Arc::new(Mutex::new(active.clone()));
-        let cfg = match target {
-            Target::Single(p, via) => match &link {
+        let mut cfg = match target {
+            Target::Single(p) => match &link {
                 Some((link, server_ips)) => {
                     build_link_config(&p.server, server_ips, link.adapter_name(), link.has_ipv6(), split, &opts)
                 }
-                None => match via {
-                    Some(first) => build_config_via(p, first, split, &opts),
-                    None => build_config(p, split, &opts),
-                },
+                None => build_config(p, split, &opts),
             },
-            Target::Selector { first_hops, .. } => {
-                build_selector_config_with(&selector, active.as_deref().unwrap_or_default(), split, &opts, &members, first_hops)
+            Target::Selector { .. } => {
+                build_selector_config_with(&selector, active.as_deref().unwrap_or_default(), split, &opts, &members, entry)
             }
         }
         .map_err(|e| format!("{e}"))?;
+
+        add_entry_bridge(&mut cfg, bridge_endpoint, entry, &opts.remote_dns)?;
+        add_proxy_inbound(&mut cfg, "path-probe", "proxy", &path_endpoint, Some(("https://1.1.1.1/dns-query", true)))
+            .map_err(|e| e.to_string())?;
 
         std::fs::write(run_dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
 
         let _ = std::fs::remove_file(run_dir.join("sing-box.log")); // so a failure shows only this attempt
         let lines = Arc::new(Mutex::new(VecDeque::new()));
+        drop((bridge, path_listener));
         let child = spawn_engine(&exe, run_dir, &job, &lines)?;
         log_info!("sing-box spawned pid {} (+{:?})", child.id(), t0.elapsed());
         let pid = Arc::new(AtomicU32::new(child.id()));
@@ -1044,6 +1110,7 @@ impl Supervisor {
             tun_ipv6,
             tun_name: tun_name.to_string(),
             mixed_port: matches!(start_opts.mode, ConnectMode::SystemProxy).then_some(mixed_port),
+            path_probe: PathProbe::new(path_endpoint),
             active_mode: split.mode,
             active_geoip: split.geoip.clone(),
             active_geosite: split.geosite.clone(),
@@ -1103,7 +1170,7 @@ impl Supervisor {
     #[allow(clippy::type_complexity)]
     pub fn urltest(
         profiles: &[(String, Profile)],
-        first_hops: &BTreeMap<String, FirstHop>,
+        entry: Option<&FirstHop>,
         remote_dns: &str,
         probe_url: &str,
         engine_dir: &Path,
@@ -1113,7 +1180,9 @@ impl Supervisor {
             return Ok(Vec::new());
         }
         let mut refs: Vec<(&str, &Profile)> = profiles.iter().map(|(id, p)| (id.as_str(), p)).collect();
-        let xray: Vec<_> = refs.iter().copied().filter(|(_, p)| is_xray(p)).collect();
+        let xray = xray_members(&refs, entry);
+        let mut bridge = xray.iter().any(|(_, _, chained)| *chained)
+            .then(|| reserve_loopback(&[])).transpose()?;
         // Xray servers are reached through a temporary shared Xray, stopped with this call.
         let mut failed = Vec::new();
         let mut hub = None;
@@ -1122,11 +1191,12 @@ impl Supervisor {
             std::fs::create_dir_all(&tmp).map_err(|e| format!("create urltest dir: {e}"))?;
             let dir = RemoveDirOnDrop(tmp.clone());
             let job = new_job()?;
-            match RunningSidecar::start_xray_hub(&xray, engine_dir, &tmp, &job, &AtomicBool::new(false), true) {
+            match RunningSidecar::start_xray_hub(&xray, bridge.as_ref().map(|(_, ep)| ep), engine_dir, &tmp, &job, &AtomicBool::new(false), true) {
                 Ok(sidecar) => hub = Some((sidecar, job, dir)),
                 Err(e) => log_warn!("urltest without Xray servers: {}", e.lines().next().unwrap_or_default()),
             }
         }
+        require_xray_entry(entry, hub.as_ref().map(|(sidecar, ..)| sidecar))?;
         let members = hub.as_ref().map(|(s, ..)| s.members().clone()).unwrap_or_default();
         refs.retain(|(id, p)| {
             let usable = !is_xray(p) || members.contains_key(*id);
@@ -1139,8 +1209,12 @@ impl Supervisor {
             return Ok(failed);
         }
         let engine = TempEngine::spawn("urltest", engine_dir, run_dir, |clash_port, secret, log_path| {
-            build_urltest_config_with_via(&refs, clash_port, secret, log_path, &members, first_hops, remote_dns)
-                .map_err(|e| e.to_string())
+            let mut cfg = build_urltest_config_with_via(&refs, clash_port, secret, log_path, &members, entry, remote_dns)
+                .map_err(|e| e.to_string())?;
+            if let Some((_listener, ep)) = bridge.take() {
+                add_entry_bridge(&mut cfg, Some(&ep), entry, remote_dns)?;
+            }
+            Ok(cfg)
         })?;
         let (clash_port, secret) = (engine.clash_port, engine.secret.clone());
 

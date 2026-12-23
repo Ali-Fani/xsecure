@@ -5,6 +5,7 @@
 use serde_json::{Map, Value, json};
 
 use super::{SidecarConfigError, SidecarFiles, require_non_empty};
+use crate::singbox::SidecarEndpoint;
 use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
 use crate::protocol::{EngineKind, SidecarKind};
 
@@ -106,7 +107,8 @@ fn stream_settings(
     }
 
     if let Some(tag) = fragment_tag {
-        ss.insert("sockopt".into(), json!({"dialerProxy": tag}));
+        // XHTTP may open a separate connection for its download leg.
+        ss.insert("sockopt".into(), json!({"dialerProxy": tag, "penetrate": true}));
     }
 
     Ok(Value::Object(ss))
@@ -122,7 +124,7 @@ pub fn build_xray_config(
     require_non_empty(username, "socks username")?;
     require_non_empty(password, "socks password")?;
     let inbound = socks_inbound("socks-in", socks_port, username, password)?;
-    let mut outbounds = server_outbounds(profile, "proxy", "frag")?;
+    let mut outbounds = server_outbounds(profile, "proxy", "frag", None)?;
     outbounds.push(json!({"tag": "direct", "protocol": "freedom"}));
     Ok(xray_files(vec![inbound], outbounds, None))
 }
@@ -134,6 +136,17 @@ pub fn build_xray_hub_config(
     username: &str,
     password: &str,
 ) -> Result<SidecarFiles, SidecarConfigError> {
+    let members: Vec<_> = members.iter().map(|&(p, port)| (p, port, false)).collect();
+    build_xray_chain_hub_config(&members, username, password, None)
+}
+
+/// Chain only the marked members. An Xray entry in the same hub retains its own dialer.
+pub fn build_xray_chain_hub_config(
+    members: &[(&Profile, u16, bool)],
+    username: &str,
+    password: &str,
+    bridge: Option<&SidecarEndpoint>,
+) -> Result<SidecarFiles, SidecarConfigError> {
     require_non_empty(username, "socks username")?;
     require_non_empty(password, "socks password")?;
     if members.is_empty() {
@@ -143,10 +156,26 @@ pub fn build_xray_hub_config(
     // The first outbound is Xray's default: anything no rule matches is dropped, never sent direct.
     let mut outbounds = vec![json!({"tag": "block", "protocol": "blackhole"})];
     let mut rules = Vec::with_capacity(members.len());
-    for (i, (profile, port)) in members.iter().enumerate() {
+    if let Some(bridge) = bridge {
+        outbounds.push(json!({
+            "tag": "entry-bridge",
+            "protocol": "socks",
+            "settings": {"servers": [{
+                "address": "127.0.0.1", "port": bridge.port,
+                "users": [{"user": bridge.username, "pass": bridge.password}]
+            }]}
+        }));
+    }
+    for (i, (profile, port, chained)) in members.iter().enumerate() {
         let (inbound, outbound) = (format!("in-{i}"), format!("out-{i}"));
         inbounds.push(socks_inbound(&inbound, *port, username, password)?);
-        outbounds.extend(server_outbounds(profile, &outbound, &format!("frag-{i}"))?);
+        let dialer = if *chained {
+            bridge.ok_or(SidecarConfigError::Empty("entry bridge"))?;
+            Some("entry-bridge")
+        } else {
+            None
+        };
+        outbounds.extend(server_outbounds(profile, &outbound, &format!("frag-{i}"), dialer)?);
         rules.push(json!({"type": "field", "inboundTag": [inbound], "outboundTag": outbound}));
     }
     Ok(xray_files(inbounds, outbounds, Some(json!({"rules": rules}))))
@@ -183,12 +212,12 @@ fn xray_files(inbounds: Vec<Value>, outbounds: Vec<Value>, routing: Option<Value
 }
 
 /// The outbound of one profile under `tag`, plus its TLS-fragment dialer under `frag_tag` if any.
-fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<Value>, SidecarConfigError> {
+fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str, upstream: Option<&str>) -> Result<Vec<Value>, SidecarConfigError> {
     if profile.engine() != EngineKind::Sidecar(SidecarKind::Xray) {
         return Err(SidecarConfigError::WrongEngine);
     }
     require_non_empty(&profile.server, "profile server")?;
-    let dialer = |fragment: &Option<TlsFragment>| fragment.as_ref().map(|_| frag_tag.to_string());
+    let dialer = |fragment: &Option<TlsFragment>| fragment.as_ref().map(|_| frag_tag).or(upstream);
 
     let (outbound, frag_opt) = match &profile.protocol {
         Protocol::Vless { uuid, flow, encryption, security, transport, fragment, .. } => {
@@ -207,7 +236,7 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<
                         "users": [user],
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, dialer(fragment).as_deref())?,
+                "streamSettings": stream_settings(transport, security, dialer(fragment))?,
             });
             (out, fragment.as_ref())
         }
@@ -227,7 +256,7 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<
                         }]
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, dialer(fragment).as_deref())?,
+                "streamSettings": stream_settings(transport, security, dialer(fragment))?,
             });
             (out, fragment.as_ref())
         }
@@ -242,7 +271,7 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<
                         "password": pw,
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, dialer(fragment).as_deref())?,
+                "streamSettings": stream_settings(transport, security, dialer(fragment))?,
             });
             (out, fragment.as_ref())
         }
@@ -254,7 +283,7 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<
         require_non_empty(&frag.packets, "fragment packets")?;
         require_non_empty(&frag.length, "fragment length")?;
         require_non_empty(&frag.interval, "fragment interval")?;
-        outbounds.push(json!({
+        let mut fragment = json!({
             "tag": frag_tag,
             "protocol": "freedom",
             "settings": {
@@ -264,7 +293,11 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str) -> Result<Vec<
                     "interval": frag.interval,
                 }
             }
-        }));
+        });
+        if let Some(upstream) = upstream {
+            fragment["streamSettings"]["sockopt"]["dialerProxy"] = json!(upstream);
+        }
+        outbounds.push(fragment);
     }
     Ok(outbounds)
 }

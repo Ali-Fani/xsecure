@@ -32,6 +32,8 @@ pub const PINNED_CHROMIUM_ORIGINS: &[&str] = &[
 const ALLOWED_METHODS: &[&str] = &[
     "status",
     "profiles.list",
+    "chain.get",
+    "chain.path",
     "profiles.ping",
     "profiles.urltest",
     "connect",

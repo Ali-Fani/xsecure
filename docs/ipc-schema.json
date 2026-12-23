@@ -314,6 +314,201 @@
     }
   },
   "methods": {
+    "chain.get": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "exit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "exit"
+        ],
+        "title": "ChainGetParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "ChainItem": {
+            "properties": {
+              "as_entry": {
+                "type": "boolean"
+              },
+              "as_exit": {
+                "type": "boolean"
+              },
+              "entry_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "exit_reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "as_entry",
+              "as_exit",
+              "entry_reason",
+              "exit_reason"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "entry": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/ChainItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry",
+          "items"
+        ],
+        "title": "ChainGetResult",
+        "type": "object"
+      }
+    },
+    "chain.path": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "Hop": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "protocol": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "protocol",
+              "server"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "entry": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Hop"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "exit": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Hop"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "in_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "out_country": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "out_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entry",
+          "exit",
+          "in_ip",
+          "out_ip",
+          "out_country"
+        ],
+        "title": "ChainPath",
+        "type": "object"
+      }
+    },
+    "chain.set_entry": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ChainSetEntryParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "entry": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entry"
+        ],
+        "title": "ChainEntry",
+        "type": "object"
+      }
+    },
     "connect": {
       "params": {
         "$defs": {
@@ -733,12 +928,6 @@
               "tcp_only": {
                 "default": false,
                 "type": "boolean"
-              },
-              "via": {
-                "type": [
-                  "string",
-                  "null"
-                ]
               }
             },
             "required": [
@@ -832,41 +1021,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "null",
         "type": "null"
-      }
-    },
-    "profiles.set_via": {
-      "params": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "via": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "via"
-        ],
-        "title": "SetViaParams",
-        "type": "object"
-      },
-      "result": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "title": "IdParams",
-        "type": "object"
       }
     },
     "profiles.update": {
