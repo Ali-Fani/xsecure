@@ -3,6 +3,10 @@
 - Status: Accepted (revised 2026-11-20: generalised from "Xray only")
 - Date: 2026-11-20
 
+## Update 2026-12-23
+
+The OpenConnect sidecar (`openconnect --script-tun` + tunsocks) was removed: `--script-tun` does not work on Windows. sing-box now speaks OpenConnect itself.
+
 ## Context
 
 Some protocols are only implemented by their own engine, but each of these engines can expose a **local SOCKS5 proxy**:

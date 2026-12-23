@@ -1,0 +1,111 @@
+{
+  "dns": {
+    "final": "remote",
+    "independent_cache": true,
+    "rules": [
+      {
+        "action": "route",
+        "domain": [
+          "vpn.example.com"
+        ],
+        "server": "local"
+      },
+      {
+        "action": "route",
+        "process_name": [
+          "Telegram.exe"
+        ],
+        "server": "local"
+      }
+    ],
+    "servers": [
+      {
+        "detour": "proxy",
+        "path": "/dns-query",
+        "server": "1.1.1.1",
+        "tag": "remote",
+        "type": "https"
+      },
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "secret"
+    }
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "interface_name": "xsecure-tun",
+      "route_exclude_address": [
+        "203.0.113.7/32"
+      ],
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "info",
+    "output": "C:\\ProgramData\\xsecure\\sing-box.log",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "bind_interface": "xsecure-ikev2-test",
+      "tag": "proxy",
+      "type": "direct"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "local",
+    "final": "proxy",
+    "find_process": true,
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "action": "hijack-dns",
+        "protocol": "dns"
+      },
+      {
+        "action": "reject",
+        "network": "udp",
+        "port": 443
+      },
+      {
+        "domain": [
+          "vpn.example.com"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "outbound": "direct",
+        "process_name": [
+          "Telegram.exe"
+        ]
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ]
+  }
+}

@@ -612,6 +612,38 @@
         "type": "object"
       }
     },
+    "profiles.get": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "One server's full settings, secrets included (the same data `profiles.export` returns).",
+        "properties": {
+          "managed": {
+            "description": "Owned by a subscription: a refresh would overwrite edits, so only a copy can be changed.",
+            "type": "boolean"
+          },
+          "profile": true
+        },
+        "required": [
+          "profile",
+          "managed"
+        ],
+        "title": "ProfileDetail",
+        "type": "object"
+      }
+    },
     "profiles.import": {
       "params": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -794,6 +826,41 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "null",
         "type": "null"
+      }
+    },
+    "profiles.update": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "as_copy": {
+            "default": false,
+            "description": "Save as a new server and leave the original as it is.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "profile": true
+        },
+        "required": [
+          "id",
+          "profile"
+        ],
+        "title": "UpdateProfileParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "IdParams",
+        "type": "object"
       }
     },
     "profiles.urltest": {

@@ -377,6 +377,36 @@ impl Store {
         (&self.state.routing, self.state.active_routing.as_deref())
     }
 
+    /// True when a subscription owns the profile, so a refresh would replace it.
+    pub fn is_managed(&self, id: &str) -> bool {
+        self.state.subscriptions.iter().any(|s| s.profile_ids.iter().any(|p| p == id))
+    }
+
+    /// Replaces a profile, or adds the new version beside it when `as_copy`. Returns the saved id.
+    pub fn update_profile(&mut self, id: &str, profile: Profile, as_copy: bool) -> io::Result<String> {
+        let err = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
+        if self.get(id).is_none() {
+            return Err(err("unknown profile"));
+        }
+        if !as_copy && self.is_managed(id) {
+            return Err(err("this server comes from a subscription; save it as a copy"));
+        }
+        if as_copy && self.state.profiles.len() >= MAX_PROFILES {
+            return Err(err("too many profiles"));
+        }
+        self.mutate(|s| {
+            if as_copy {
+                let id = new_id();
+                s.profiles.push(StoredProfile { id: id.clone(), profile, group: None });
+                return id;
+            }
+            if let Some(sp) = s.profiles.iter_mut().find(|p| p.id == id) {
+                sp.profile = profile;
+            }
+            id.to_string()
+        })
+    }
+
     pub fn remove(&mut self, id: &str) -> io::Result<bool> {
         self.mutate(|s| {
             let n = s.profiles.len();

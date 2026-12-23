@@ -5,6 +5,9 @@
 use super::{SidecarConfigError, SidecarFiles, require_non_empty};
 use crate::profile::{Profile, Protocol};
 
+/// Public Conjure registration endpoint, as shipped in Tor Expert Bundle `pt_config.json`.
+const CONJURE_REGISTER_URL: &str = "https://registration.refraction.network/api";
+
 fn validate_path_arg(s: &str, what: &'static str) -> Result<(), SidecarConfigError> {
     require_non_empty(s, what)?;
     if s.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"')) {
@@ -34,6 +37,7 @@ pub fn build_tor_config(
     socks_port: u16,
     data_dir: &str,
     lyrebird_path: Option<&str>,
+    conjure_path: Option<&str>,
 ) -> Result<SidecarFiles, SidecarConfigError> {
     let Protocol::Tor { bridges, .. } = &profile.protocol else {
         return Err(SidecarConfigError::WrongEngine);
@@ -53,7 +57,12 @@ pub fn build_tor_config(
         lines.push("UseBridges 1".to_string());
         if let Some(pt) = lyrebird_path.filter(|p| !p.trim().is_empty()) {
             validate_path_arg(pt, "lyrebird_path")?;
-            lines.push(format!("ClientTransportPlugin obfs4,snowflake,conjure exec {pt}"));
+            lines.push(format!("ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel,snowflake exec {pt}"));
+        }
+        // lyrebird has no Conjure transport; Tor ships a separate client for it.
+        if let Some(pt) = conjure_path.filter(|p| !p.trim().is_empty()) {
+            validate_path_arg(pt, "conjure_path")?;
+            lines.push(format!("ClientTransportPlugin conjure exec {pt} -registerURL {CONJURE_REGISTER_URL}"));
         }
         for b in bridges {
             let clean = validate_bridge_line(b)?;

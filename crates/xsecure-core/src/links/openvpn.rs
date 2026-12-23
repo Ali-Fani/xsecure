@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! OpenVPN `.ovpn` configuration parser and sanitized config builder.
+//! OpenVPN `.ovpn` parser and its translation to a sing-box `openvpn-client` endpoint.
 //!
-//! Input is untrusted user or subscription content, and `openvpn.exe` runs as SYSTEM. Only
-//! directives on [`ALLOWED_OPENVPN_DIRECTIVES`] are accepted; everything else is rejected
-//! (allowlist, not denylist). Inline blocks are limited to [`INLINE_BLOCK_TAGS`].
+//! Input is untrusted user or subscription content. Only directives on
+//! [`ALLOWED_OPENVPN_DIRECTIVES`] are accepted; everything else is rejected (allowlist, not
+//! denylist). Inline blocks are limited to [`INLINE_BLOCK_TAGS`]. Nothing in the file is ever
+//! executed or used as a path.
 
 use crate::links::{LinkError, Res, default_name};
 use crate::profile::{OpenVpnProto, Profile, Protocol};
 use crate::singbox::BuildError;
+use serde_json::{Map, Value, json};
 
 /// Directives accepted in a config. Names are lowercase and without the leading `--`.
 ///
@@ -48,29 +50,24 @@ pub const ALLOWED_OPENVPN_DIRECTIVES: &[&str] = &[
     "connect-timeout",
     "reneg-sec",
     "tls-version-min",
+    "verify-x509-name",
+    "ncp-ciphers", // the old name of data-ciphers
+    // Common in provider files; sing-box has no use for them.
+    "auth-retry",
+    "block-outside-dns",
+    "explicit-exit-notify",
+    "float",
+    "mute",
+    "mute-replay-warnings",
+    "pull",
+    "rcvbuf",
+    "remote-random",
+    "setenv",
+    "sndbuf",
 ];
 
 /// Inline `<tag>...</tag>` blocks that may appear in a config. Bodies are not parsed as directives.
-pub const INLINE_BLOCK_TAGS: &[&str] = &["ca", "cert", "key", "tls-auth", "tls-crypt"];
-
-/// Options for generating a sanitized OpenVPN config for `openvpn.exe`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct OpenVpnBuildOptions {
-    /// Port for the OpenVPN management interface on 127.0.0.1.
-    pub management_port: Option<u16>,
-    /// Optional password file path for the management interface.
-    pub management_pass_file: Option<String>,
-    /// Optional credentials file path for `auth-user-pass`.
-    pub auth_user_pass_file: Option<String>,
-    /// Whether to prefer the ovpn-dco kernel driver (`windows-driver ovpn-dco`).
-    pub prefer_dco: bool,
-    /// Explicit windows driver override ("ovpn-dco", "wintun", "tap-windows6").
-    pub windows_driver: Option<String>,
-    /// Do not execute routes automatically (handled via route surgery).
-    pub route_noexec: bool,
-    /// Do not pull routes from server (`route-nopull`).
-    pub route_nopull: bool,
-}
+pub const INLINE_BLOCK_TAGS: &[&str] = &["ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "auth-user-pass"];
 
 /// Classification of one config line.
 enum Scanned {
@@ -135,10 +132,22 @@ pub fn parse_openvpn_conf(text: &str, fallback_name: &str) -> Res<Profile> {
     let mut proto = OpenVpnProto::Udp;
     let mut block = None::<String>;
     let mut sanitized_lines = Vec::new();
+    // Username then password from an inline `<auth-user-pass>` block.
+    let mut credentials = Vec::new();
 
     for raw_line in text.lines() {
+        let in_auth = block.as_deref() == Some("auth-user-pass");
         match scan_line(raw_line, &mut block).map_err(LinkError::DisallowedDirective)? {
             Scanned::Skip => {}
+            Scanned::Pass if in_auth || block.as_deref() == Some("auth-user-pass") => {
+                let line = raw_line.trim();
+                if in_auth && block.is_some() {
+                    credentials.push(line.to_string());
+                } else if !in_auth {
+                    // Opening tag: keep a bare directive so the profile still asks for credentials.
+                    sanitized_lines.push("auth-user-pass".to_string());
+                }
+            }
             Scanned::Pass => sanitized_lines.push(raw_line.to_string()),
             Scanned::Directive(tokens) => {
                 sanitized_lines.push(raw_line.to_string());
@@ -197,104 +206,173 @@ pub fn parse_openvpn_conf(text: &str, fallback_name: &str) -> Res<Profile> {
         protocol: Protocol::OpenVpn {
             proto,
             ovpn_config: sanitized_lines.join("\n"),
-            username: None,
-            password: None,
+            username: credentials.first().cloned(),
+            password: credentials.get(1).cloned(),
             prefer_dco: true,
         },
     })
 }
 
-/// Escapes backslashes and quotes for OpenVPN double-quoted option values.
-fn escape_ovpn_quoted(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Build a complete, sanitized OpenVPN config file for process execution.
-pub fn build_openvpn_config(profile: &Profile, opts: &OpenVpnBuildOptions) -> Result<String, BuildError> {
-    let (proto, ovpn_config, username, password, prefer_dco) = match &profile.protocol {
-        Protocol::OpenVpn { proto, ovpn_config, username, password, prefer_dco } => {
-            (*proto, ovpn_config, username, password, *prefer_dco)
-        }
-        _ => return Err(BuildError::Unsupported("expected openvpn profile")),
+/// Translate a stored profile into a sing-box `openvpn-client` endpoint. Everything is passed
+/// inline, so no key or certificate file is written.
+pub fn openvpn_endpoint(profile: &Profile, tag: &str) -> Result<Value, BuildError> {
+    let Protocol::OpenVpn { proto, ovpn_config, username, password, .. } = &profile.protocol else {
+        return Err(BuildError::Unsupported("expected openvpn profile"));
     };
 
-    let mut out = Vec::new();
-    out.push("# Generated by xsecure".to_string());
-    out.push("client".to_string());
-    out.push("dev tun".to_string());
-    out.push(format!("proto {}", proto.as_str()));
-    out.push(format!("remote {} {}", profile.server, profile.port));
-    out.push("resolv-retry infinite".to_string());
-    out.push("nobind".to_string());
-    out.push("persist-key".to_string());
-    out.push("persist-tun".to_string());
-
-    // Windows driver selection.
-    if let Some(ref drv) = opts.windows_driver {
-        out.push(format!("windows-driver {drv}"));
-    } else if prefer_dco || opts.prefer_dco {
-        out.push("windows-driver ovpn-dco".to_string());
-    }
-
-    // Management interface; the password file path is quoted in case it contains spaces.
-    if let Some(port) = opts.management_port {
-        if let Some(ref pass) = opts.management_pass_file {
-            out.push(format!("management 127.0.0.1 {port} \"{}\"", escape_ovpn_quoted(pass)));
-        } else {
-            out.push(format!("management 127.0.0.1 {port}"));
-        }
-        out.push("management-query-passwords".to_string());
-        out.push("management-hold".to_string());
-    }
-
-    // Auth user pass.
-    if let Some(ref file) = opts.auth_user_pass_file {
-        out.push(format!("auth-user-pass \"{}\"", escape_ovpn_quoted(file)));
-    } else if username.is_some() || password.is_some() {
-        out.push("auth-user-pass".to_string());
-    }
-
-    // Route flags.
-    if opts.route_noexec {
-        out.push("route-noexec".to_string());
-    }
-    if opts.route_nopull {
-        out.push("route-nopull".to_string());
-    }
-
-    // Append preserved config lines. Directives emitted above are dropped here; anything
-    // outside the allowlist is an error, never silently skipped.
     let mut block = None::<String>;
+    let mut blocks = std::collections::BTreeMap::<String, String>::new();
+    let mut directives = Vec::new();
     for line in ovpn_config.lines() {
+        let inside = block.clone();
         match scan_line(line, &mut block).map_err(BuildError::DisallowedDirective)? {
             Scanned::Skip => {}
-            Scanned::Pass => out.push(line.to_string()),
-            Scanned::Directive(tokens) => {
-                let emitted = matches!(
-                    tokens[0].as_str(),
-                    "client"
-                        | "dev"
-                        | "proto"
-                        | "remote"
-                        | "resolv-retry"
-                        | "nobind"
-                        | "persist-key"
-                        | "persist-tun"
-                        | "auth-user-pass"
-                        | "route-nopull"
-                );
-                if !emitted {
-                    out.push(line.to_string());
+            Scanned::Pass => {
+                if let Some(tag) = inside.filter(|_| block.is_some()) {
+                    let body = blocks.entry(tag).or_default();
+                    body.push_str(line.trim());
+                    body.push('\n');
                 }
             }
+            Scanned::Directive(tokens) => directives.push(tokens),
         }
     }
     if let Some(unclosed) = block {
         return Err(BuildError::DisallowedDirective(unclosed));
     }
 
-    out.push(String::new());
-    Ok(out.join("\n"))
+    let arg = |name: &str| directives.iter().find(|t| t[0] == name).and_then(|t| t.get(1)).map(String::as_str);
+    let has = |name: &str| directives.iter().any(|t| t[0] == name);
+    let seconds = |v: &str| v.parse::<u32>().ok().map(|n| json!(format!("{n}s")));
+    let number = |name: &str| arg(name).and_then(|v| v.parse::<u32>().ok());
+    let network = |v: &str| if v.to_ascii_lowercase().starts_with("tcp") { "tcp" } else { "udp" };
+
+    // Every `remote` line, for failover; the profile's own address if there are none.
+    let default_port = number("port").or(number("rport")).unwrap_or(u32::from(profile.port));
+    let mut servers: Vec<Value> = directives
+        .iter()
+        .filter(|t| t[0] == "remote" && t.len() > 1)
+        .map(|t| {
+            let port = t.get(2).and_then(|p| p.parse::<u16>().ok()).map_or(default_port, u32::from);
+            json!({
+                "server": t[1].trim_matches(['[', ']']),
+                "server_port": port,
+                "network": t.get(3).map_or(proto.as_str(), |p| network(p)),
+            })
+        })
+        .collect();
+    if servers.is_empty() {
+        servers.push(json!({"server": profile.server, "server_port": profile.port, "network": proto.as_str()}));
+    }
+
+    let mut tls = Map::new();
+    let Some(ca) = blocks.get("ca") else {
+        return Err(BuildError::Empty("openvpn CA certificate (<ca> block)"));
+    };
+    tls.insert("certificate".into(), json!(ca));
+    if let Some(c) = blocks.get("cert") {
+        tls.insert("client_certificate".into(), json!(c));
+    }
+    if let Some(k) = blocks.get("key") {
+        tls.insert("client_key".into(), json!(k));
+    }
+    // sing-box requires a server certificate by default; OpenVPN only when the file asks.
+    tls.insert("remote_certificate_tls".into(), json!(arg("remote-cert-tls").unwrap_or("none")));
+    // `verify-x509-name <name> [type]`: the name may be a quoted subject containing spaces.
+    if let Some(t) = directives.iter().find(|t| t[0] == "verify-x509-name" && t.len() > 1) {
+        let (name, kind) = match t[t.len() - 1].as_str() {
+            kind @ ("subject" | "name" | "name-prefix") if t.len() > 2 => (&t[1..t.len() - 1], kind),
+            _ => (&t[1..], "subject"),
+        };
+        let name = name.join(" ");
+        tls.insert("server_name".into(), json!(name.trim_matches(['"', '\''])));
+        tls.insert("server_name_type".into(), json!(kind));
+    }
+    if let Some(v) = arg("tls-version-min") {
+        tls.insert("version_min".into(), json!(v));
+    }
+    let wrap = [("tls-auth", "tls_auth"), ("tls-crypt", "tls_crypt"), ("tls-crypt-v2", "tls_crypt_v2")]
+        .into_iter()
+        .find_map(|(tag, kind)| blocks.get(tag).map(|key| (kind, key)));
+    if let Some((kind, key)) = wrap {
+        let mut w = json!({"type": kind, "key": key});
+        if kind == "tls_auth" {
+            match arg("key-direction") {
+                Some("0") => w["direction"] = json!("server"),
+                Some("1") => w["direction"] = json!("client"),
+                _ => {}
+            }
+        }
+        tls.insert("control_wrap".into(), w);
+    }
+
+    let mut e = json!({"type": "openvpn-client", "tag": tag, "servers": servers, "tls": tls});
+
+    let mut ciphers: Vec<String> = arg("data-ciphers")
+        .or(arg("ncp-ciphers"))
+        .unwrap_or("AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305")
+        .split(':')
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if let Some(cipher) = arg("cipher").map(str::to_ascii_uppercase) {
+        if !ciphers.contains(&cipher) {
+            ciphers.push(cipher.clone());
+        }
+        e["data_ciphers_fallback"] = json!(cipher);
+    }
+    e["data_ciphers"] = json!(ciphers);
+    if let Some(a) = arg("auth") {
+        e["auth"] = json!(a.to_ascii_uppercase());
+    }
+
+    if has("auth-user-pass") || username.is_some() || password.is_some() {
+        let (Some(user), Some(pass)) = (username.as_deref(), password.as_deref()) else {
+            return Err(BuildError::Empty("openvpn username and password"));
+        };
+        e["username"] = json!(user);
+        e["password"] = json!(pass);
+    }
+
+    if let Some(mtu) = number("tun-mtu") {
+        e["mtu"] = json!(mtu);
+    }
+    match number("mssfix") {
+        Some(0) => e["mss_fix_disabled"] = json!(true),
+        Some(n) => e["mss_fix"] = json!(n),
+        None => {}
+    }
+    if let Some(n) = number("fragment") {
+        e["fragment"] = json!(n);
+    }
+    if has("compress") || has("comp-lzo") {
+        if has("compress") {
+            e["compression"] = json!(arg("compress").unwrap_or("stub"));
+        }
+        if has("comp-lzo") {
+            e["compression_lzo"] = json!(arg("comp-lzo").unwrap_or("adaptive"));
+        }
+        e["allow_compression"] = json!("asym");
+    }
+
+    let keepalive = directives.iter().find(|t| t[0] == "keepalive");
+    let ping = arg("ping").or(keepalive.and_then(|t| t.get(1)).map(String::as_str));
+    let restart = arg("ping-restart").or(keepalive.and_then(|t| t.get(2)).map(String::as_str));
+    if let Some(v) = ping.and_then(seconds) {
+        e["ping_interval"] = v;
+    }
+    if let Some(v) = restart.and_then(seconds) {
+        e["ping_restart"] = v;
+    }
+    match arg("reneg-sec") {
+        Some("0") => e["renegotiate_disabled"] = json!(true),
+        Some(v) => {
+            if let Some(v) = seconds(v) {
+                e["renegotiate_interval"] = v;
+            }
+        }
+        None => {}
+    }
+    Ok(e)
 }
 
 #[cfg(test)]
@@ -313,14 +391,60 @@ mod tests {
     }
 
     #[test]
-    fn normal_client_config_accepted() {
+    fn client_config_becomes_endpoint() {
         let p = parse_openvpn_conf(CLIENT, "T").unwrap();
         assert_eq!(p.server, "198.51.100.1");
         assert_eq!(p.port, 1194);
-        let opts = OpenVpnBuildOptions { management_port: Some(11194), ..Default::default() };
-        let cfg = build_openvpn_config(&p, &opts).unwrap();
-        assert!(cfg.contains("management 127.0.0.1 11194"));
-        assert!(cfg.contains("<ca>"));
+        let e = openvpn_endpoint(&p, "proxy").unwrap();
+        assert_eq!(e["type"], "openvpn-client");
+        assert_eq!(e["servers"][0]["server"], "198.51.100.1");
+        assert_eq!(e["servers"][0]["network"], "udp");
+        assert!(e["tls"]["certificate"].as_str().unwrap().starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(e["tls"]["remote_certificate_tls"], "server");
+        assert_eq!(e["data_ciphers_fallback"], "AES-256-GCM");
+        assert_eq!(e["ping_interval"], "10s");
+        assert_eq!(e["ping_restart"], "60s");
+        assert!(e.get("username").is_none());
+    }
+
+    #[test]
+    fn credentials_wrap_keys_and_extra_remotes_are_carried() {
+        let text = format!(
+            "{CLIENT}remote 198.51.100.2 443 tcp\nkey-direction 1\n<tls-auth>\nKEY\n</tls-auth>\n\
+             <auth-user-pass>\nalice\ns3cret\n</auth-user-pass>\n"
+        );
+        let p = parse_openvpn_conf(&text, "T").unwrap();
+        let Protocol::OpenVpn { ovpn_config, username, password, .. } = &p.protocol else { panic!() };
+        assert_eq!((username.as_deref(), password.as_deref()), (Some("alice"), Some("s3cret")));
+        assert!(!ovpn_config.contains("s3cret"), "password must not stay in the stored config");
+        let e = openvpn_endpoint(&p, "proxy").unwrap();
+        assert_eq!(e["password"], "s3cret");
+        assert_eq!(e["servers"][1], json!({"server": "198.51.100.2", "server_port": 443, "network": "tcp"}));
+        assert_eq!(e["tls"]["control_wrap"]["type"], "tls_auth");
+        assert_eq!(e["tls"]["control_wrap"]["direction"], "client");
+    }
+
+    #[test]
+    fn missing_ca_or_credentials_is_a_clear_error() {
+        let p = parse_openvpn_conf("client\nremote 1.2.3.4 1194\n", "T").unwrap();
+        assert!(matches!(openvpn_endpoint(&p, "proxy"), Err(BuildError::Empty(w)) if w.contains("CA")));
+        let p = parse_openvpn_conf(&format!("{CLIENT}auth-user-pass\n"), "T").unwrap();
+        assert!(matches!(openvpn_endpoint(&p, "proxy"), Err(BuildError::Empty(w)) if w.contains("password")));
+    }
+
+    /// Also covers the harmless lines provider files carry (`mute-replay-warnings`, `ncp-ciphers`).
+    #[test]
+    fn server_name_check_is_carried_over() {
+        let endpoint = |line: &str| {
+            let p = parse_openvpn_conf(&format!("{CLIENT}mute-replay-warnings\n{line}\n"), "t").unwrap();
+            openvpn_endpoint(&p, "proxy").unwrap()["tls"].clone()
+        };
+        let tls = endpoint("verify-x509-name node.example.com name");
+        assert_eq!(tls["server_name"], "node.example.com");
+        assert_eq!(tls["server_name_type"], "name");
+        let tls = endpoint("verify-x509-name \"C=CA, O=Example VPN\"");
+        assert_eq!(tls["server_name"], "C=CA, O=Example VPN");
+        assert_eq!(tls["server_name_type"], "subject");
     }
 
     #[test]
@@ -363,7 +487,7 @@ mod tests {
         if let Protocol::OpenVpn { ovpn_config, .. } = &mut p.protocol {
             ovpn_config.push_str("\nup /evil\n");
         }
-        let err = build_openvpn_config(&p, &OpenVpnBuildOptions::default()).unwrap_err();
+        let err = openvpn_endpoint(&p, "proxy").unwrap_err();
         assert!(matches!(err, BuildError::DisallowedDirective(ref n) if n == "up"), "{err:?}");
     }
 
@@ -383,22 +507,8 @@ mod tests {
             *ovpn_config = "client\nremote 1.2.3.4 1194\n<ca>\nMIIB\n".to_string();
         }
         assert!(matches!(
-            build_openvpn_config(&p, &OpenVpnBuildOptions::default()),
+            openvpn_endpoint(&p, "proxy"),
             Err(BuildError::DisallowedDirective(ref n)) if n == "ca"
         ));
-    }
-
-    #[test]
-    fn windows_paths_in_quoted_options_are_escaped() {
-        let p = parse_openvpn_conf(CLIENT, "T").unwrap();
-        let opts = OpenVpnBuildOptions {
-            management_port: Some(11194),
-            management_pass_file: Some(r"C:\ProgramData\xsecure\run\mgmt.pw".to_string()),
-            auth_user_pass_file: Some(r"C:\ProgramData\xsecure\run\auth.txt".to_string()),
-            ..Default::default()
-        };
-        let cfg = build_openvpn_config(&p, &opts).unwrap();
-        assert!(cfg.contains(r#"management 127.0.0.1 11194 "C:\\ProgramData\\xsecure\\run\\mgmt.pw""#));
-        assert!(cfg.contains(r#"auth-user-pass "C:\\ProgramData\\xsecure\\run\\auth.txt""#));
     }
 }

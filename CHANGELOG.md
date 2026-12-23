@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- View and edit any server's settings from its card. Secrets stay hidden until you reveal them; subscription servers are saved as a copy.
+- IKEv2 form in Add VPN, and `.ovpn` import from both file pickers and the drop zone.
+- A sign-in prompt when an imported `.ovpn` file needs a username and password.
+
+### Changed
+- OpenVPN and OpenConnect run inside sing-box. No `openvpn.exe`, `openconnect.exe` or tunsocks is needed.
+- Psiphon is hidden in the UI until there is a network file to ship.
+
+### Fixed
+- IKEv2 keeps the VPN's DNS server inside the tunnel even when a LAN bypass list covers it, and IPv6 no longer goes around a VPN that has none.
+- IKEv2 with split tunneling in Exclude mode now sends traffic through the VPN; before, it all went direct.
+- Tor: WebTunnel and `meek_lite` bridges work, and Conjure uses the bundled `conjure-client.exe`.
+- IKEv2: the connection entry now requests EAP-MSCHAPv2 the way Windows writes it. Custom ports and unsupported sign-in methods are rejected with a message instead of being ignored.
+- `.ovpn` files with a web address in a comment now import.
+- `.ovpn` files with `verify-x509-name` (Windscribe and others) now import, and the server name is still checked.
+- IKEv2 now runs sing-box over the Windows connection, so split tunneling by app, website and address works, rule changes apply while connected, and IPv6 cannot go around the VPN.
+- A connected IKEv2 server shows in the Windows taskbar as **XSecure IKEv2**.
+- The kill switch can now find the IKEv2 tunnel adapter.
+- Split tunneling: **Only this exact location** on an app added by name now fills in the program's path, or asks for the file, instead of failing with an error.
+- Psiphon: removed placeholder IDs; settings are read from `psiphon-network.json` in the engine folder.
+
 ## [0.2.0-beta.1] - 2026-12-23
 
 Component versions: `service 0.2.5`, `ui 0.2.4`, `extension 0.2.0`.

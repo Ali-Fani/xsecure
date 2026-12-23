@@ -1424,13 +1424,29 @@ fn m3a_amneziawg_and_openconnect_profiles() {
         assert!(exported.starts_with("awg://"), "{exported}");
     }
 
-    let oc = arr.iter().find(|p| p["engine"] == "openconnect").unwrap();
-    assert_eq!(oc["tcp_only"], true, "{oc}");
+    let oc = arr.iter().find(|p| p["protocol"] == "openconnect").unwrap();
+    assert_eq!(oc["engine"], "sing-box", "{oc}");
+    assert_eq!(oc["tcp_only"], false, "{oc}");
     let oc_exported = c.call("profiles.export", json!({ "id": oc["id"] })).unwrap()["link"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(oc_exported.starts_with("openconnect://"), "{oc_exported}");
+
+    // View and edit: one server's settings come back whole, and a saved change sticks.
+    let detail = c.call("profiles.get", json!({ "id": oc["id"] })).unwrap();
+    assert_eq!(detail["managed"], false, "{detail}");
+    let mut edited = detail["profile"].clone();
+    edited["name"] = json!("Corp edited");
+    c.call("profiles.update", json!({ "id": oc["id"], "profile": edited })).unwrap();
+    let renamed = c.call("profiles.list", json!({})).unwrap();
+    assert!(renamed.as_array().unwrap().iter().any(|p| p["name"] == "Corp edited"), "{renamed}");
+    edited["server"] = json!("bad host");
+    let err = c.call("profiles.update", json!({ "id": oc["id"], "profile": edited.clone() })).unwrap_err();
+    assert!(!err.contains("SECRET"), "{err}");
+    edited["server"] = json!("vpn2.example.com");
+    c.call("profiles.update", json!({ "id": oc["id"], "profile": edited, "as_copy": true })).unwrap();
+    assert_eq!(c.call("profiles.list", json!({})).unwrap().as_array().unwrap().len(), 4);
 
     let err_awg = c
         .call("connect", json!({ "profile_id": awg_profiles[0]["id"], "mode": "system_proxy" }))
@@ -1439,16 +1455,6 @@ fn m3a_amneziawg_and_openconnect_profiles() {
         assert!(err_awg.contains("xsecure-awg.exe"), "{err_awg}");
     } else {
         assert!(!err_awg.is_empty());
-    }
-    assert_eq!(c.call("status", json!({})).unwrap()["state"], "failed");
-
-    let err_oc = c
-        .call("connect", json!({ "profile_id": oc["id"], "mode": "system_proxy" }))
-        .unwrap_err();
-    if has_singbox {
-        assert!(err_oc.contains("not bundled or pinned"), "{err_oc}");
-    } else {
-        assert!(!err_oc.is_empty());
     }
     assert_eq!(c.call("status", json!({})).unwrap()["state"], "failed");
 

@@ -10,7 +10,7 @@ use crate::profile::{Profile, Protocol};
 pub(super) const TOR_SERVER: &str = "tor.local";
 pub(super) const TOR_PORT: u16 = 9050;
 
-const BRIDGE_PREFIXES: &[&str] = &["Bridge ", "bridge ", "obfs4 ", "snowflake ", "conjure ", "webtunnel "];
+const BRIDGE_PREFIXES: &[&str] = &["Bridge ", "bridge ", "obfs4 ", "snowflake ", "conjure ", "webtunnel ", "meek_lite "];
 
 /// Validate a string that will be emitted into `torrc` (rejects newlines, NUL, quotes, backslashes, control chars).
 pub(super) fn validate_torrc_value(s: &str, what: &'static str) -> Res<()> {
@@ -46,7 +46,7 @@ pub(super) fn is_raw_bridge_line(s: &str) -> bool {
 fn infer_transport(bridges: &[String]) -> Option<String> {
     let first = bridges.first()?.split_whitespace().next()?;
     match first {
-        "obfs4" | "snowflake" | "conjure" | "webtunnel" => Some(first.to_string()),
+        "obfs4" | "snowflake" | "conjure" | "webtunnel" | "meek_lite" => Some(first.to_string()),
         _ => None,
     }
 }

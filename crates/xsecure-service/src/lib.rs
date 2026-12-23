@@ -15,6 +15,7 @@ pub mod store;
 #[cfg(windows)]
 pub mod routes;
 #[cfg(windows)]
+pub mod diagnostics;
 pub mod kernel_tunnel;
 #[cfg(windows)]
 pub mod split_driver;

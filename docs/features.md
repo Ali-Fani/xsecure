@@ -11,17 +11,17 @@ Legend:
 Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.md)):
 - **A. Outbound:** sing-box speaks the protocol itself and owns the TUN, DNS and split tunneling.
 - **B. SOCKS sidecar:** a separate engine exposes a local SOCKS port behind sing-box ([ADR 0002](adr/0002-socks-sidecar-engines.md)). Split tunneling works the same as A.
-- **C. Kernel tunnel:** OpenVPN and IKEv2 own their adapter and routing, without sing-box. Split tunneling uses routes plus a reused signed driver: Windscribe's, or Mullvad's as the fallback.
+- **C. Kernel tunnel:** IKEv2 owns its adapter and routing, without sing-box. Split tunneling uses routes plus a reused signed driver: Windscribe's, or Mullvad's as the fallback.
 
 | Engine | Kind | Scope | Used for |
 |---|---|---|---|
 | sing-box (pinned upstream) | Router + outbounds | **v1** | TUN, routing, DNS, most protocols ([ADR 0001](adr/0001-sing-box-primary-engine.md)) |
 | xray-core | SOCKS sidecar | **v1** | XHTTP and other Xray-only VLESS variants, TLS `fragment` (pinned in `engines/versions.toml`) |
 | tor.exe + lyrebird (obfs4, Snowflake, Conjure) | SOCKS sidecar | **v1** | Censorship fallback, TCP only (pinned in `engines/versions.toml`) |
-| psiphon-tunnel-core | SOCKS sidecar | **v1** | Censorship fallback (`GPL-3.0-or-later`, separate unmodified `ConsoleClient` executable built from pinned upstream commit; no prebuilt Win64 release asset) |
+| psiphon-tunnel-core | SOCKS sidecar | **v1** | Censorship fallback (`GPL-3.0-or-later`, separate unmodified `ConsoleClient` executable built from pinned upstream commit; no prebuilt Win64 release asset). Hidden in the UI: it needs a `psiphon-network.json` we do not have |
 | `xsecure-awg` (`helpers/xsecure-awg/`, Go helper on amneziawg-go's userspace netstack) | SOCKS sidecar | **v1** | AmneziaWG (`GPL-3.0-or-later`, separate executable; service wiring complete, binary pin pending M4) |
-| openconnect.exe `--script-tun` + tunsocks | SOCKS sidecar | **v1** | AnyConnect, GlobalProtect, Fortinet, Pulse, TCP only (`tunsocks` verified BSD-3-Clause; service wiring complete, binary pins pending M4) |
-| openvpn.exe 2.6+ (ovpn-dco / Wintun) | Kernel tunnel | **v1** | OpenVPN (.ovpn) |
+| sing-box `openconnect` endpoint | Outbound | **v1** | AnyConnect, GlobalProtect, Fortinet, F5, Pulse, Network Connect (no Array) |
+| sing-box `openvpn-client` endpoint | Outbound | **v1** | OpenVPN (.ovpn) |
 | Windows RAS (built in) | Kernel tunnel | **v1** | IKEv2 |
 | Windscribe split-tunnel driver (signed, unmodified) | Driver for kind C | **v1** | App include and exclude for OpenVPN and IKEv2 |
 | Mullvad split-tunnel driver ≥ 1.3 (signed, unmodified) | Driver for kind C | **v1** | Fallback: app exclude only |
@@ -46,8 +46,8 @@ Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.m
 | Tor (+ bridges) | tor sidecar | v1 |
 | Psiphon | psiphon sidecar | v1 |
 | AmneziaWG | xsecure-awg sidecar | v1 |
-| OpenConnect (AnyConnect, GlobalProtect, Fortinet, Pulse) | openconnect + tunsocks sidecar | v1 |
-| OpenVPN UDP/TCP | kernel tunnel | v1 |
+| OpenConnect (AnyConnect, GlobalProtect, Fortinet, Pulse) | sing-box | v1 |
+| OpenVPN UDP/TCP | sing-box | v1 |
 | IKEv2 (EAP-MSCHAPv2, certificate) | kernel tunnel | v1 |
 
 Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC, with TLS options (uTLS fingerprint, ALPN, SNI, allowInsecure) and mux.
@@ -71,7 +71,7 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 
 | Feature | Scope |
 |---|---|
-| TUN mode (system-wide), `strict_route` on. Kinds A and B; OpenVPN and IKEv2 use their own adapter | v1 |
+| TUN mode (system-wide), `strict_route` on. Kinds A and B; IKEv2 uses its own adapter | v1 |
 | System proxy mode (HTTP + SOCKS on localhost, no TUN). Kinds A and B only | v1 |
 | Latency test: TCP ping for every protocol; real URL test through the proxy for kinds A and B | v1 |
 | Auto server picker: chooses by median delay, jitter and failures, switches live on failure or when another server stays clearly better, for all servers or one group. Native sing-box servers; Xray/AmneziaWG-only lists are picked by TCP ping at connect only | v1 |
@@ -97,15 +97,15 @@ Transports supported through sing-box: TCP, WS, gRPC, HTTP/2, HTTPUpgrade, QUIC,
 | Presets (for example "Iran direct", "Bypass LAN", "Only browsers") | v1 |
 | Import and export rules as a file | v1.x |
 | Block list (ads, trackers) | v1.x |
-| Full feature set for kinds A and B (all protocols except OpenVPN and IKEv2) | v1 |
-| OpenVPN and IKEv2: apps (include and exclude through Windscribe's driver; exclude only on the Mullvad fallback), IP/CIDR, GeoIP, exact hostnames. No domain suffix/keyword/regex, no GeoSite ([ADR 0006](adr/0006-interface-tunnels.md)) | v1 |
+| Full feature set for kinds A and B (all protocols except IKEv2) | v1 |
+| IKEv2: apps (include and exclude through Windscribe's driver; exclude only on the Mullvad fallback), IP/CIDR, GeoIP, exact hostnames. No domain suffix/keyword/regex, no GeoSite ([ADR 0006](adr/0006-interface-tunnels.md)) | v1 |
 | A WFP driver of our own | No, unless both reused drivers fail ([ADR 0007](adr/0007-wfp-driver-deferred.md)) |
 
 ## DNS
 
 | Feature | Scope |
 |---|---|
-| Split DNS that follows the routing split (remote DoH for proxied traffic, local DNS for direct traffic). Kinds A and B. OpenVPN/IKEv2 use the VPN's pushed DNS plus WFP DNS-leak filters | v1 |
+| Split DNS that follows the routing split (remote DoH for proxied traffic, local DNS for direct traffic). Kinds A and B. IKEv2 uses the VPN's pushed DNS plus WFP DNS-leak filters | v1 |
 | Custom DNS servers (UDP, DoT, DoH, DoQ) | v1 |
 | FakeIP mode | v1.x |
 | DNS resolver scanner | Later |
@@ -168,7 +168,7 @@ Talks to the service through a native-messaging host (`xsecure-native-host.exe`)
   - **M1:** sing-box outbounds + split tunneling
   - **M2:** SOCKS sidecars (xray, tor, psiphon)
   - **M1b:** live apply of routing/settings changes while connected (service-wide, used by the app and the extension, [ADR 0005](adr/0005-split-tunneling-model.md)), then the browser extension and native-messaging host ([ADR 0009](adr/0009-browser-extension.md)). It only needs M1 features, so it can land before M2; it starts with the live rule-set reload spike.
-  - **M3:** AmneziaWG and OpenConnect sidecars, OpenVPN and IKEv2 kernel tunnels, and the Windscribe/Mullvad driver backends (after the VM spike in ADR 0006)
+  - **M3:** AmneziaWG sidecar, OpenVPN and OpenConnect in sing-box, IKEv2 kernel tunnel, and the Windscribe/Mullvad driver backends (after the VM spike in ADR 0006)
   - **M4:** Packaging, custom themed installer & release workflow — `licenses/` + `NOTICE`, `scripts/package.ps1`, WiX v5 MSI (`xsecure-x64.msi`) wrapped in a custom themed setup bootstrapper (`xsecure-setup.exe`), portable zip, and tag-triggered `.github/workflows/release.yml` ([ADR 0010](adr/0010-installer-and-release-packaging.md))
 - Installer decided: **WiX v5 MSI + custom themed setup bootstrapper** ([ADR 0010](adr/0010-installer-and-release-packaging.md)), rather than MSIX, so `LocalSystem` service registration and M3 kernel drivers (`ovpn-dco-win` and split-tunnel drivers) install cleanly in one step.
 - `tunsocks` (`russdill/tunsocks`) license verified as BSD-3-Clause (modified BSD / lwIP license, [ADR 0008](adr/0008-license-gpl-2.md)); `psiphon-tunnel-core` is verified as `GPL-3.0-or-later` (`ConsoleClient/main.go`).

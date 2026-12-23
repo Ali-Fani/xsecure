@@ -234,16 +234,38 @@ export function SplitPage() {
     commitRoutes(nextRoutes);
   };
 
-  const handleToggleExactPath = (key: string) => {
-    const nextRoutes = appRoutes.map((r) => {
-      if (matcherKey(r.matcher) !== key) return r;
-      const curVal = matcherValue(r.matcher);
-      const nextMatcher = isExactPathMatcher(r.matcher)
-        ? { Name: extractBaseName(curVal) }
-        : { Path: curVal };
-      return { ...r, matcher: nextMatcher };
-    });
-    commitRoutes(nextRoutes);
+  /** Full path of the program a name rule means: a running or installed one, else the user picks it. */
+  const findExePath = async (key: string): Promise<string | null> => {
+    const matches = (p: string) => extractBaseName(p).toLowerCase() === key && /^[a-z]:[\\/]/i.test(p);
+    const known = pickerApps.find((a) => matches(a.path));
+    if (known) return known.path;
+    const picked = await ipc.browseExeFile();
+    if (!picked) return null;
+    if (matches(picked)) return picked;
+    toast.error(formatTemplate(t("split_exact_wrong_file"), key));
+    return null;
+  };
+
+  const handleToggleExactPath = async (key: string) => {
+    const rule = appRoutes.find((r) => matcherKey(r.matcher) === key);
+    if (!rule) return;
+    let matcher: AppRoute["matcher"];
+    if (isExactPathMatcher(rule.matcher)) {
+      matcher = { Name: extractBaseName(matcherValue(rule.matcher)) };
+    } else {
+      try {
+        const path = await findExePath(key);
+        if (!path) return;
+        matcher = { Path: path };
+      } catch (e) {
+        toast.error(String(e));
+        return;
+      }
+    }
+    // Read the draft again: it may have changed while the file dialog was open.
+    commitRoutes(
+      normalizeAppRoutes(draftRef.current.split).map((r) => (matcherKey(r.matcher) === key ? { ...r, matcher } : r))
+    );
   };
 
   const removeWithUndo = (remaining: AppRoute[], count: number) => {

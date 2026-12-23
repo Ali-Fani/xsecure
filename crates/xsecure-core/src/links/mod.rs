@@ -23,7 +23,7 @@ mod vmess;
 mod wireguard;
 
 pub use export::to_link;
-pub use openvpn::{OpenVpnBuildOptions, build_openvpn_config, parse_openvpn_conf};
+pub use openvpn::{openvpn_endpoint, parse_openvpn_conf};
 pub use wireguard::parse_wireguard_conf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,11 +150,46 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
     }
 }
 
+/// Checks a hand-edited profile as strictly as an imported one, so editing cannot smuggle in
+/// anything an import would reject.
+pub fn validate_edit(profile: &Profile) -> Result<Profile, LinkError> {
+    let name = profile.name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(LinkError::BadValue("name"));
+    }
+    if profile.server.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(LinkError::BadValue("server"));
+    }
+    if let Protocol::OpenVpn { ovpn_config, username, password, .. } = &profile.protocol {
+        // An `openvpn://` link cannot carry the config, so check the config itself. The address
+        // and transport are read back from it, so they cannot drift apart.
+        let mut saved = parse_openvpn_conf(ovpn_config, name)?;
+        if let Protocol::OpenVpn { username: u, password: p, .. } = &mut saved.protocol {
+            *u = u.take().or_else(|| username.clone());
+            *p = p.take().or_else(|| password.clone());
+        }
+        openvpn_endpoint(&saved, "proxy").map_err(|_| LinkError::BadValue("openvpn config"))?;
+        return Ok(saved);
+    }
+    // Every other protocol survives a trip through its share link; what the parser refuses or
+    // changes is not a value an import could have produced.
+    if parse_link(&to_link(profile))? != *profile {
+        return Err(LinkError::BadValue("server settings"));
+    }
+    Ok(profile.clone())
+}
+
 /// Parse newline-separated links, a base64 subscription body of them, a WireGuard `.conf`,
 /// an OpenVPN `.ovpn`, or multi-line Tor bridge lines.
 pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
     let trimmed = text.trim();
-    if !trimmed.contains("://") {
+    // A config file may mention URLs in comments; only a line that is itself a link makes this a link list.
+    let has_link = trimmed.lines().map(str::trim).any(|l| {
+        l.split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        })
+    });
+    if !has_link {
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("[interface]") && lower.contains("[peer]") {
             return match parse_wireguard_conf(trimmed, "WireGuard") {

@@ -13,6 +13,8 @@ import { useI18n } from "@/i18n";
 import { ipc } from "@/lib/ipc";
 import { classifyClipboardText } from "@/lib/clipboard-import";
 import { formatTemplate } from "@/lib/format";
+import { needsOvpnAuth, withOvpnAuth } from "@/lib/ovpn-auth";
+import { OvpnAuthDialog } from "@/components/servers/OvpnAuthDialog";
 
 export function ServersPage() {
   const { t } = useI18n();
@@ -33,10 +35,20 @@ export function ServersPage() {
   const [refreshingSubs, setRefreshingSubs] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // An `.ovpn` import waiting for its username and password; `null` credentials means cancelled.
+  const [ovpnAuth, setOvpnAuth] = useState<((creds: [string, string] | null) => void) | null>(null);
+
   const importText = useCallback(
     async (text: string): Promise<boolean> => {
+      let body = text.trim();
+      if (needsOvpnAuth(body)) {
+        const creds = await new Promise<[string, string] | null>((resolve) => setOvpnAuth(() => resolve));
+        setOvpnAuth(null);
+        if (!creds) return false;
+        body = withOvpnAuth(body, ...creds);
+      }
       try {
-        const res = await ipc.importProfiles(text.trim());
+        const res = await ipc.importProfiles(body);
         await refreshProfiles();
         if (res.added.length > 0) {
           toast.success(formatTemplate(t("profiles_added"), res.added.length));
@@ -191,7 +203,7 @@ export function ServersPage() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".conf,.json,.txt"
+            accept=".conf,.ovpn,.json,.txt"
             className="hidden"
             onChange={(e) => void handleFile(e)}
           />
@@ -241,6 +253,9 @@ export function ServersPage() {
             setServersTab("servers");
           }}
         />
+      )}
+      {ovpnAuth && (
+        <OvpnAuthDialog onSubmit={(u, p) => ovpnAuth([u, p])} onCancel={() => ovpnAuth(null)} />
       )}
     </div>
   );

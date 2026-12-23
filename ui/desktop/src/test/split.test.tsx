@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, within, render, screen, waitFor } from "@testing-library/react";
 import App from "@/App";
 import en from "@/i18n/en.json";
 import { ipc } from "@/lib/ipc";
@@ -301,5 +301,17 @@ describe("Split tunneling page", () => {
       expect(active().split.app_routes?.some((r) => "Name" in r.matcher && r.matcher.Name === "Foo.exe")).toBe(true)
     );
     browse.mockRestore();
+  });
+
+  it("switches a name rule to the program's full path and back", async () => {
+    await openPage();
+    const card = () => screen.getByTestId("node-app-discord.exe");
+    const discord = () => active().split.app_routes?.find((r) => JSON.stringify(r.matcher).includes("Discord.exe"));
+    fireEvent.click(within(card()).getByText("Matches any location"));
+    await waitFor(() =>
+      expect(discord()?.matcher).toEqual({ Path: "C:\\Users\\User\\AppData\\Local\\Discord\\app-1.0\\Discord.exe" })
+    );
+    fireEvent.click(within(card()).getByText("Only this exact location"));
+    await waitFor(() => expect(discord()?.matcher).toEqual({ Name: "Discord.exe" }));
   });
 });

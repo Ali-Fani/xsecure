@@ -3,7 +3,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use xsecure_core::{
-    EngineKind, LinkError, OpenVpnBuildOptions, Profile, Protocol, Security, Transport, build_openvpn_config,
+    EngineKind, LinkError, Profile, Protocol, Security, Transport, openvpn_endpoint,
     parse_link, parse_many, parse_openvpn_conf, parse_wireguard_conf, to_link,
 };
 
@@ -580,12 +580,12 @@ AllowedIPs = 0.0.0.0/0, ::/0
 
 #[test]
 fn openconnect_links_round_trip_and_guards() {
-    use xsecure_core::{EngineKind, OpenConnectProto, SidecarKind};
+    use xsecure_core::{EngineKind, OpenConnectProto};
 
     let oc = ok("openconnect://alice:s%40cret@vpn.example.com:8443?protocol=gp&authgroup=corp&servercert=pin-sha256%3Aabc%3D#CorpVPN");
-    assert_eq!(oc.engine(), EngineKind::Sidecar(SidecarKind::OpenConnect));
-    assert!(!oc.supports_udp());
-    assert_eq!(oc.engine_name(), "openconnect");
+    assert_eq!(oc.engine(), EngineKind::SingBox);
+    assert!(oc.supports_udp());
+    assert_eq!(oc.engine_name(), "sing-box");
     assert_eq!(oc.protocol_name(), "openconnect");
     assert_eq!(oc.port, 8443);
     assert_eq!(
@@ -650,7 +650,7 @@ MIIB...
     assert_eq!(p.name, "My OpenVPN");
     assert_eq!(p.server, "198.51.100.1");
     assert_eq!(p.port, 1194);
-    assert_eq!(p.engine(), EngineKind::KernelTunnel);
+    assert_eq!(p.engine(), EngineKind::SingBox);
     assert_eq!(p.protocol_name(), "openvpn");
     assert!(p.supports_udp());
 
@@ -680,8 +680,9 @@ MIIB...
     let commented = format!("{valid_ovpn}\n# up /etc/openvpn/update-resolv-conf\n; down /bin/sh\n");
     assert!(parse_openvpn_conf(&commented, "Commented").is_ok());
 
-    // parse_many recognizes .ovpn and rejects unsafe .ovpn
-    let (ok, bad) = parse_many(valid_ovpn);
+    // parse_many recognizes .ovpn and rejects unsafe .ovpn, URLs in comments included
+    let with_url = format!("# https://provider.example.com\n; see http://help.example.com\n{valid_ovpn}");
+    let (ok, bad) = parse_many(&with_url);
     assert_eq!(ok.len(), 1);
     assert!(bad.is_empty());
 
@@ -696,8 +697,9 @@ fn openvpn_builder_and_link_round_trip() {
     assert_eq!(p_link.name, "Corporate");
     assert_eq!(p_link.server, "ovpn.example.com");
     assert_eq!(p_link.port, 443);
-    assert_eq!(p_link.engine(), EngineKind::KernelTunnel);
-    assert!(!p_link.supports_udp());
+    assert_eq!(p_link.engine(), EngineKind::SingBox);
+    // UDP travels inside the tunnel even when the tunnel itself runs over TCP.
+    assert!(p_link.supports_udp());
 
     let exported = to_link(&p_link);
     assert!(exported.starts_with("openvpn://"));
@@ -706,27 +708,8 @@ fn openvpn_builder_and_link_round_trip() {
     assert_eq!(re_parsed.server, p_link.server);
     assert_eq!(re_parsed.port, p_link.port);
 
-    // Test build_openvpn_config
-    let opts = OpenVpnBuildOptions {
-        management_port: Some(11194),
-        management_pass_file: None,
-        auth_user_pass_file: Some(r"C:\ProgramData\xsecure\run\auth.txt".into()),
-        prefer_dco: true,
-        windows_driver: None,
-        route_noexec: true,
-        route_nopull: false,
-    };
-
-    let cfg = build_openvpn_config(&p_link, &opts).unwrap();
-    assert!(cfg.contains("client"));
-    assert!(cfg.contains("dev tun"));
-    assert!(cfg.contains("proto tcp"));
-    assert!(cfg.contains("remote ovpn.example.com 443"));
-    assert!(cfg.contains("management 127.0.0.1 11194"));
-    assert!(cfg.contains("management-query-passwords"));
-    assert!(cfg.contains("management-hold"));
-    assert!(cfg.contains(r#"auth-user-pass "C:\\ProgramData\\xsecure\\run\\auth.txt""#));
-    assert!(cfg.contains("route-noexec"));
+    // A bare link carries no CA, so it cannot be run; an imported `.ovpn` can.
+    assert!(openvpn_endpoint(&p_link, "proxy").is_err());
 }
 
 #[test]
@@ -778,4 +761,54 @@ fn ikev2_links_round_trip() {
     // Default port 500
     let def = parse_link("ikev2://ikev2.example.com").unwrap();
     assert_eq!(def.port, 500);
+}
+
+#[test]
+fn every_imported_profile_survives_validate_edit_and_bad_edits_do_not() {
+    use xsecure_core::links::validate_edit;
+
+    let links = [
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&sni=a.com&pbk=abc&sid=01&fp=chrome&flow=xtls-rprx-vision&type=tcp#r",
+        "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws&path=%2Fp&host=h.com&mux=1#w",
+        "trojan://pw@example.com:443?type=grpc&serviceName=s#t",
+        "ss://YWVzLTI1Ni1nY206cHc@example.com:8388#s",
+        "hysteria2://pw@example.com:443?sni=a.com&insecure=1#h2",
+        "hysteria://example.com:443?auth=a&upmbps=10&downmbps=50&peer=a.com#h1",
+        "tuic://11111111-2222-3333-4444-555555555555:pw@example.com:443?sni=a.com&alpn=h3#u",
+        "wg://cHJpdmF0ZQ@example.com:51820?publickey=cHVibGlj&address=10.0.0.2%2F32&mtu=1280#wg",
+        "ssh://user:pw@example.com:22#ssh",
+        "anytls://pw@example.com:443?sni=a.com#a",
+        "socks5://u:p@example.com:1080#so",
+        "http://u:p@example.com:8080#ht",
+        "openconnect://u:p@vpn.example.com:443?protocol=gp#oc",
+        "ikev2://u:p@vpn.example.com#ike",
+        "psiphon://US#psi",
+    ];
+    let mut profiles: Vec<_> = links.iter().map(|l| ok(l)).collect();
+    let (tor, _) = parse_many("obfs4 192.0.2.1:443 0123456789012345678901234567890123456789 cert=abc iat-mode=0");
+    let (conf, _) = parse_many(
+        "[Interface]\nPrivateKey = cHJpdmF0ZQ==\nAddress = 10.0.0.2/32\nDNS = 1.1.1.1\nJc = 4\nJmin = 40\nJmax = 70\n[Peer]\nPublicKey = cHVibGlj\nEndpoint = 198.51.100.10:51820\n",
+    );
+    let (ovpn, _) = parse_many(
+        "client\nremote vpn.example.com 1194\nauth-user-pass\n<auth-user-pass>\nu\np\n</auth-user-pass>\n<ca>\nMIIB\n</ca>\n",
+    );
+    for p in tor.into_iter().chain(conf).chain(ovpn) {
+        profiles.push(p);
+    }
+    assert_eq!(profiles.len(), links.len() + 3);
+    for p in &profiles {
+        assert!(validate_edit(p).is_ok(), "{} {:?}", p.name, validate_edit(p));
+    }
+
+    let mut bad = profiles[0].clone();
+    bad.name = " ".into();
+    assert!(validate_edit(&bad).is_err());
+    let mut bad = profiles[0].clone();
+    bad.server = "a b".into();
+    assert!(validate_edit(&bad).is_err());
+    let mut bad = profiles.last().unwrap().clone();
+    if let Protocol::OpenVpn { ovpn_config, .. } = &mut bad.protocol {
+        ovpn_config.push_str("\nup /evil\n");
+    }
+    assert!(validate_edit(&bad).is_err());
 }

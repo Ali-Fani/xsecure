@@ -27,8 +27,9 @@ sha256 = "9eed3c3ff1fe43df034ce360196c9ec95472560d77ff55614d0cd5120edea27b"
 url = "https://archive.torproject.org/tor-package-archive/torbrowser/16.0.1/tor-expert-bundle-windows-x86_64-16.0.1.tar.gz"
 exe_name = "tor.exe"
 exe_sha256 = "da22856f95ee24f8ace4ad1ab04acbd818fd6c3042bc3cf8f1d7cc3fa3edcb2b"
-extra_exes = "lyrebird.exe"
+extra_exes = "lyrebird.exe,conjure-client.exe"
 lyrebird_sha256 = "9339fb4b7a41fab806e6a7961dc15afed29b8931291c4d2b756db74c471438ac"
+conjure-client_sha256 = "51221664b9531cc3804a264989c68d4911ac40c11f8f739363ff5efa9e3eee42"
 
 [psiphon-tunnel-core]
 # Upstream status (checked 2026-11-21):
@@ -53,19 +54,8 @@ source = "local"
 exe_name = "xsecure-awg.exe"
 exe_sha256 = "71064dad533011d8e5658398ebcb703f1896c8524c46a2dbc3140585fa7d9da6"
 
-# [openconnect]
-# Upstream status:
-# - OpenConnect (LGPL-2.1) and russdill/tunsocks (BSD-3-Clause, modified BSD / lwIP license) do not publish
-#   jointly signed standalone Windows x64 release zips with pinned SHA-256 sums for both openconnect.exe and tunsocks.exe.
-# - Build/stage openconnect.exe (MSYS2/MinGW or upstream CI build) and tunsocks.exe from pinned upstream sources.
-# Before M4 release packaging, pin both exe_sha256 and tunsocks_sha256 in an [openconnect] table here.
-
-# [openvpn]
-# OpenVPN 2.6.x (community x86_64 msi / exe release).
-# Optional pinned engine table for OpenVPN kernel tunnel mode:
-# version = "2.6.12"
-# exe_name = "openvpn.exe"
-# exe_sha256 = "c0ffee"
+# OpenVPN and OpenConnect have no engine of their own: sing-box speaks both (`openvpn-client` and
+# `openconnect` endpoints, build tags with_openvpn and with_openconnect).
 
 # [windscribe-split-tunnel]
 # Windscribe Split Tunnel Driver (WindscribeSplitTunnel.sys, non-PnP driver).

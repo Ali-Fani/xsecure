@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,10 +21,11 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use xsecure_core::singbox::{
-    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_selector_config_with, build_urltest_config_with, build_user_rule_sets,
+    BuildOptions, ConnectMode, RuleSetUrls, TUN_NAME, build_config, build_link_config, build_selector_config_with, build_urltest_config_with, build_user_rule_sets,
 };
 use xsecure_core::{EngineKind, Profile, SidecarKind, SplitMode, SplitTunnel};
 
+use crate::kernel_tunnel::{IkeV2Session, KernelTunnelState};
 use crate::netif;
 use crate::sidecar::{RunningSidecar, open_verified_exe_with};
 use crate::{log_error, log_info, log_warn};
@@ -230,6 +231,8 @@ pub(crate) fn random_hex<const N: usize>() -> Result<String, String> {
 pub struct Supervisor {
     child: Shared<Child>,
     sidecar: Option<Arc<RunningSidecar>>,
+    /// The Windows IKEv2 connection the engine sends through; dropped after the engine stops.
+    link: Option<IkeV2Session>,
     run_dir: PathBuf,
     cell: Arc<StateCell>,
     pid: Arc<AtomicU32>,
@@ -742,6 +745,11 @@ impl Supervisor {
 
     /// True if `split` can be applied live by rewriting `user-direct.json` / `user-proxy.json`
     /// without rebuilding `config.json` (same mode and same geoip/geosite lists).
+    /// True when the engine's underlying IKEv2 connection has dropped.
+    pub fn link_down(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| matches!(l.query_status(), Ok(KernelTunnelState::Disconnected)))
+    }
+
     pub fn can_live_update(&self, split: &SplitTunnel) -> bool {
         can_live_update(self.active_mode, &self.active_geoip, &self.active_geosite, split)
     }
@@ -904,9 +912,8 @@ impl Supervisor {
                         &start_opts.cancel,
                     )?)),
                     EngineKind::SingBox => None,
-                    EngineKind::KernelTunnel => {
-                        return Err(format!("{} requires kernel tunnel support (not yet implemented)", p.protocol_name()));
-                    }
+                    // Dialled below; it needs no helper process.
+                    EngineKind::KernelTunnel => None,
                 },
                 Target::Selector { .. } => {
                     let xray: Vec<_> = selector.iter().copied().filter(|(_, p)| is_xray(p)).collect();
@@ -925,6 +932,20 @@ impl Supervisor {
                 }
             };
             (job, sidecar)
+        };
+        let link = match target {
+            Target::Single(p) if p.engine() == EngineKind::KernelTunnel => {
+                if start_opts.mode != ConnectMode::Tun {
+                    return Err("kernel tunnel engines (IKEv2) only support TUN mode".into());
+                }
+                // Resolved before dialling, so the engine can keep the outer connection out of its TUN.
+                let server_ips: Vec<String> = (p.server.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(|a| a.map(|a| a.ip().to_string()).collect())
+                    .unwrap_or_default();
+                Some((IkeV2Session::start(p, start_opts.cancel.clone())?, server_ips))
+            }
+            _ => None,
         };
         let members = sidecar.as_ref().map(|s| s.members().clone()).unwrap_or_default();
         selector.retain(|(id, p)| !is_xray(p) || members.contains_key(*id));
@@ -959,7 +980,12 @@ impl Supervisor {
         };
         let selected = Arc::new(Mutex::new(active.clone()));
         let cfg = match target {
-            Target::Single(p) => build_config(p, split, &opts),
+            Target::Single(p) => match &link {
+                Some((link, server_ips)) => {
+                    build_link_config(&p.server, server_ips, link.adapter_name(), link.has_ipv6(), split, &opts)
+                }
+                None => build_config(p, split, &opts),
+            },
             Target::Selector { .. } => {
                 build_selector_config_with(&selector, active.as_deref().unwrap_or_default(), split, &opts, &members)
             }
@@ -1001,6 +1027,7 @@ impl Supervisor {
         let sup = Self {
             child,
             sidecar,
+            link: link.map(|(link, _)| link),
             run_dir: run_dir.to_path_buf(),
             cell,
             pid,

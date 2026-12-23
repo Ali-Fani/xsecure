@@ -58,7 +58,7 @@ const NO_REPLY: &str = "no server answered the speed check yet; staying on the f
 const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 const REQUIRES_PRIV_TUN: &str = "requires_privileged_service: TUN mode requires the privileged background service";
 const REQUIRES_PRIV_KS: &str = "requires_privileged_service: Kill Switch requires the privileged background service";
-const REQUIRES_PRIV_KERNEL: &str = "requires_privileged_service: kernel tunnel engines (OpenVPN/IKEv2) require the privileged background service";
+const REQUIRES_PRIV_KERNEL: &str = "requires_privileged_service: kernel tunnel engines (IKEv2) require the privileged background service";
 
 /// Chosen by the code that builds the server (service host / tests), never by a client.
 pub struct Config {
@@ -92,8 +92,6 @@ impl Config {
 struct Inner {
     store: Store,
     sup: Option<Supervisor>,
-    kernel_ovpn: Option<crate::kernel_tunnel::OpenVpnSession>,
-    kernel_ikev2: Option<crate::kernel_tunnel::IkeV2Session>,
     /// Mode of the running engine (the kill switch needs the TUN adapter only in TUN mode).
     mode: Option<ipc::Mode>,
     mixed_port: Option<u16>,
@@ -277,8 +275,6 @@ impl Server {
             inner: Mutex::new(Inner {
                 store,
                 sup: None,
-                kernel_ovpn: None,
-                kernel_ikev2: None,
                 mode: None,
                 mixed_port: None,
                 active_profile_id: None,
@@ -402,16 +398,14 @@ impl Server {
         log_info!("accept loop ended");
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.usage.flush();
-        let (sup, ovpn, ikev2) = {
+        let sup = {
             let mut inner = lock_or_recover(&self.shared.inner);
             if let Some(c) = inner.cancel.take() {
                 c.store(true, Ordering::SeqCst);
             }
-            (inner.sup.take(), inner.kernel_ovpn.take(), inner.kernel_ikev2.take())
+            inner.sup.take()
         };
         drop(sup);
-        drop(ovpn);
-        drop(ikev2);
         result
     }
 }
@@ -523,10 +517,6 @@ fn target_meta(sh: &Shared, target: &Target) -> (bool, Option<String>, Vec<PathB
         Target::Single(p) => {
             let bins = match p.engine() {
                 EngineKind::Sidecar(kind) => crate::sidecar::sidecar_binary_paths(kind, p, &sh.engine_dir),
-                EngineKind::KernelTunnel => match &p.protocol {
-                    Protocol::OpenVpn { .. } => vec![sh.engine_dir.join("openvpn.exe")],
-                    _ => Vec::new(),
-                },
                 _ => Vec::new(),
             };
             (!p.supports_udp(), Some(p.engine_name().to_string()), bins)
@@ -588,20 +578,15 @@ fn ks_enable_tun(sh: &Shared, name: &str, extra_bins: &[PathBuf], allow_lan: boo
 }
 
 /// Every session kind that a connect or in-place restart must tear down first. Dropping them stops them.
-type OldSessions = (Option<Supervisor>, Option<crate::kernel_tunnel::OpenVpnSession>, Option<crate::kernel_tunnel::IkeV2Session>);
+type OldSessions = Option<Supervisor>;
 
 fn take_sessions(inner: &mut Inner) -> OldSessions {
-    (inner.sup.take(), inner.kernel_ovpn.take(), inner.kernel_ikev2.take())
+    inner.sup.take()
 }
 
-/// True when a kernel session is no longer up: `openvpn.exe` exited, or the IKEv2 RAS link is gone.
+/// True when the IKEv2 connection under the engine is gone.
 fn kernel_session_died(inner: &mut Inner) -> bool {
-    let ovpn = inner.kernel_ovpn.as_mut().is_some_and(|s| s.has_exited());
-    let ikev2 = inner
-        .kernel_ikev2
-        .as_ref()
-        .is_some_and(|s| matches!(s.query_status(), Ok(crate::kernel_tunnel::KernelTunnelState::Disconnected)));
-    ovpn || ikev2
+    inner.sup.as_ref().is_some_and(Supervisor::link_down)
 }
 
 /// A monitor status/kill-switch change applies only if no connect/disconnect bumped the generation since its snapshot.
@@ -619,11 +604,11 @@ fn monitor(sh: &Shared) {
         // interleave with a lifecycle transition.
         let _op = lock_or_recover(&sh.connect_op);
 
-        // Kernel (OpenVPN/IKEv2) death: report and stop cleanly; the kill switch stays fail-closed.
+        // Kernel (IKEv2) death: report and stop cleanly; the kill switch stays fail-closed.
         let dead = {
             let mut inner = lock_or_recover(&sh.inner);
             if kernel_session_died(&mut inner) {
-                let sessions = (inner.kernel_ovpn.take(), inner.kernel_ikev2.take());
+                let sessions = inner.sup.take();
                 inner.mode = None;
                 inner.mixed_port = None;
                 inner.active_profile_id = None;
@@ -1641,6 +1626,28 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             let sp = inner.store.get(&p.id).ok_or("unknown profile")?;
             json(ipc::ExportResult { link: xsecure_core::to_link(&sp.profile) })
         }
+        "profiles.get" => {
+            let p: ipc::IdParams = params(p)?;
+            if !valid_id(&p.id) {
+                return Err("invalid id".into());
+            }
+            let inner = lock_or_recover(&sh.inner);
+            let sp = inner.store.get(&p.id).ok_or("unknown profile")?;
+            let profile = serde_json::to_value(&sp.profile).map_err(|_| "cannot read profile")?;
+            json(ipc::ProfileDetail { profile, managed: inner.store.is_managed(&p.id) })
+        }
+        "profiles.update" => {
+            let p: ipc::UpdateProfileParams = params(p)?;
+            if !valid_id(&p.id) {
+                return Err("invalid id".into());
+            }
+            // Serde errors can quote field values, so they are not passed on.
+            let profile: xsecure_core::Profile =
+                serde_json::from_value(p.profile).map_err(|_| "a setting is missing or has the wrong type")?;
+            let profile = xsecure_core::links::validate_edit(&profile).map_err(|e| e.to_string())?;
+            let id = lock_or_recover(&sh.inner).store.update_profile(&p.id, profile, p.as_copy).map_err(io_err)?;
+            json(ipc::IdParams { id })
+        }
         "routing.list" => {
             let inner = lock_or_recover(&sh.inner);
             let (r, active) = inner.store.routing();
@@ -1904,6 +1911,7 @@ fn pick_best_sidecar(candidates: Vec<(String, xsecure_core::Profile)>) -> Option
 
 fn is_buildable_singbox(id: &str, p: &xsecure_core::Profile) -> bool {
     p.kind() == ProtocolKind::SingBox
+        && !p.logs_in_on_start()
         && !matches!(p.protocol, Protocol::Naive { .. })
         && xsecure_core::build_urltest_config(&[(id, p)], 1, "s", "l.log").is_ok()
 }
@@ -2270,7 +2278,7 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
         prev_cancel,
     ) = {
         let mut inner = lock_or_recover(&sh.inner);
-        let has_running = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
+        let has_running = inner.sup.is_some();
         if !has_running {
             return Err("not connected".into());
         }
@@ -2291,7 +2299,7 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
                 return Err(REQUIRES_PRIV_KERNEL.into());
             }
             if new_prof.engine() == EngineKind::KernelTunnel && old_mode == ipc::Mode::SystemProxy {
-                return Err("kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".into());
+                return Err("kernel tunnel engines (IKEv2) only support TUN mode".into());
             }
 
             // Fast path: native sing-box selector hot-swap (< 50 ms, zero TUN drop).
@@ -2640,7 +2648,7 @@ fn start_engine_lifecycle(
         && prof.engine() == EngineKind::KernelTunnel
         && p.mode == ipc::Mode::SystemProxy
     {
-        let detail = "kernel tunnel engines (OpenVPN/IKEv2) only support TUN mode".to_string();
+        let detail = "kernel tunnel engines (IKEv2) only support TUN mode".to_string();
         let mut inner = lock_or_recover(&sh.inner);
         if inner.active_profile_id.as_deref() == Some(&p.profile_id) && sh.connect_gen.load(Ordering::SeqCst) == my_gen {
             inner.active_profile_id = None;
@@ -2721,208 +2729,6 @@ fn start_engine_lifecycle(
         prefer_ipv4_tun: !settings.tun_ipv6 || sh.ipv6_tun_failed.load(Ordering::SeqCst) || netif::windows_ipv6_disabled(),
         tun_stack: settings.tun_stack.parse().unwrap_or_default(),
     };
-
-    if let Target::Single(ref prof) = target
-        && prof.engine() == EngineKind::KernelTunnel
-    {
-        let mut warnings = Vec::new();
-        if let Some(ref w) = extra_warning {
-            warnings.push(w.clone());
-        }
-        if !split.apps.is_empty() || !split.app_routes.is_empty() {
-            let driver_st = crate::split_driver::detect_driver_status(&sh.engine_dir);
-            match driver_st {
-                crate::split_driver::SplitDriverStatus::Unavailable { reason } => {
-                    warnings.push(format!("App split tunneling: {reason}"));
-                }
-                crate::split_driver::SplitDriverStatus::Installed(k)
-                | crate::split_driver::SplitDriverStatus::Running(k) => {
-                    log_info!("kernel split driver {} detected", k.name());
-                }
-            }
-        }
-        let warning = (!warnings.is_empty()).then(|| warnings.join(" | "));
-        let mut detail = warning.clone().unwrap_or_default();
-
-        match &prof.protocol {
-            Protocol::OpenVpn { .. } => {
-                let res = crate::kernel_tunnel::OpenVpnSession::start(
-                    prof,
-                    &split,
-                    &sh.engine_dir,
-                    &sh.run_dir,
-                    my_cancel.clone(),
-                );
-                match res {
-                    Ok(sess) => {
-                        if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
-                            drop(sess);
-                            return Err("connection cancelled".into());
-                        }
-                        let tun_name = "OpenVPN";
-                        let warning = match (&warning, &sess.route_warning) {
-                            (Some(a), Some(b)) => Some(format!("{a} | {b}")),
-                            (a, b) => a.clone().or_else(|| b.clone()),
-                        };
-                        if let Some(w) = &warning {
-                            detail = w.clone();
-                        }
-                        {
-                            let mut inner = lock_or_recover(&sh.inner);
-                            if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
-                                drop(inner);
-                                drop(sess);
-                                return Err("connection cancelled".into());
-                            }
-                            inner.kernel_ovpn = Some(sess);
-                            inner.mode = Some(p.mode);
-                            inner.mixed_port = None;
-                            inner.active_profile_id = Some(p.profile_id.clone());
-                            inner.connected_target = Some(p.clone());
-                            inner.warning = warning.clone();
-                            inner.tcp_only = tcp_only;
-                            inner.engine = engine.clone();
-                            inner.sidecar_bins = sidecar_bins.clone();
-                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode, None);
-                        }
-                        if ks
-                            && p.mode == ipc::Mode::Tun
-                            && let Err(e) = ks_enable_tun(sh, tun_name, &sidecar_bins, settings.allow_lan)
-                        {
-                            detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
-                        }
-                        sh.set_status_ex(
-                            ipc::State::Running,
-                            detail,
-                            Some(p.mode),
-                            None,
-                            Some(p.profile_id),
-                            warning,
-                            tcp_only,
-                            engine,
-                            false,
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        let cancelled = my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
-                        if cancelled {
-                            return Err("connection cancelled".into());
-                        }
-                        {
-                            let mut inner = lock_or_recover(&sh.inner);
-                            if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
-                                inner.active_profile_id = None;
-                                inner.connected_target = None;
-                                inner.mode = None;
-                                inner.mixed_port = None;
-                                inner.warning = None;
-                                inner.tcp_only = false;
-                                inner.engine = None;
-                                inner.sidecar_bins.clear();
-                                sh.usage.end_session();
-                            }
-                        }
-                        log_error!("OpenVPN connect failed after {:?}: {e}", t.elapsed());
-                        let mut det = sh.scrub(&e);
-                        if ks {
-                            det = format!("{det} | {KS_BLOCKING}");
-                        }
-                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None, ks);
-                        return Err(det);
-                    }
-                }
-            }
-            Protocol::IkeV2 { .. } => {
-                let res = crate::kernel_tunnel::IkeV2Session::start(
-                    prof,
-                    &split,
-                    &sh.run_dir,
-                    my_cancel.clone(),
-                );
-                match res {
-                    Ok(sess) => {
-                        if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
-                            drop(sess);
-                            return Err("connection cancelled".into());
-                        }
-                        let tun_name = "WAN Miniport (IKEv2)";
-                        let warning = match (&warning, &sess.route_warning) {
-                            (Some(a), Some(b)) => Some(format!("{a} | {b}")),
-                            (a, b) => a.clone().or_else(|| b.clone()),
-                        };
-                        if let Some(w) = &warning {
-                            detail = w.clone();
-                        }
-                        {
-                            let mut inner = lock_or_recover(&sh.inner);
-                            if my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen {
-                                drop(inner);
-                                drop(sess);
-                                return Err("connection cancelled".into());
-                            }
-                            inner.kernel_ikev2 = Some(sess);
-                            inner.mode = Some(p.mode);
-                            inner.mixed_port = None;
-                            inner.active_profile_id = Some(p.profile_id.clone());
-                            inner.connected_target = Some(p.clone());
-                            inner.warning = warning.clone();
-                            inner.tcp_only = tcp_only;
-                            inner.engine = engine.clone();
-                            inner.sidecar_bins = sidecar_bins.clone();
-                            let _ = inner.store.set_last_connection(p.profile_id.clone(), p.mode, None);
-                        }
-                        if ks
-                            && p.mode == ipc::Mode::Tun
-                            && let Err(e) = ks_enable_tun(sh, tun_name, &sidecar_bins, settings.allow_lan)
-                        {
-                            detail = [format!("{e}; {KS_BLOCKING}"), detail].join(" | ").trim_end_matches(" | ").to_string();
-                        }
-                        sh.set_status_ex(
-                            ipc::State::Running,
-                            detail,
-                            Some(p.mode),
-                            None,
-                            Some(p.profile_id),
-                            warning,
-                            tcp_only,
-                            engine,
-                            false,
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        let cancelled = my_cancel.load(Ordering::SeqCst) || sh.connect_gen.load(Ordering::SeqCst) != my_gen;
-                        if cancelled {
-                            return Err("connection cancelled".into());
-                        }
-                        {
-                            let mut inner = lock_or_recover(&sh.inner);
-                            if sh.connect_gen.load(Ordering::SeqCst) == my_gen {
-                                inner.active_profile_id = None;
-                                inner.connected_target = None;
-                                inner.mode = None;
-                                inner.mixed_port = None;
-                                inner.warning = None;
-                                inner.tcp_only = false;
-                                inner.engine = None;
-                                inner.sidecar_bins.clear();
-                                sh.usage.end_session();
-                            }
-                        }
-                        log_error!("IKEv2 connect failed after {:?}: {e}", t.elapsed());
-                        let mut det = sh.scrub(&e);
-                        if ks {
-                            det = format!("{det} | {KS_BLOCKING}");
-                        }
-                        sh.set_status_ex(ipc::State::Failed, det.clone(), None, None, None, None, false, None, ks);
-                        return Err(det);
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
 
     // Start the supervisor outside `sh.inner` so status, profiles, routing, settings, and disconnect never stall.
     let res = Supervisor::start_with_sidecar(&target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, prestarted);
@@ -3183,15 +2989,9 @@ fn set_settings(sh: &Arc<Shared>, p: ipc::Settings) -> Result<Value, String> {
             next.proxy_port,
             next.tun_ipv6
         );
-        let connected = inner.sup.is_some() || inner.kernel_ovpn.is_some() || inner.kernel_ikev2.is_some();
+        let connected = inner.sup.is_some();
         let tun = inner.mode == Some(ipc::Mode::Tun);
-        let tun_name = if inner.kernel_ovpn.is_some() {
-            "OpenVPN".to_string()
-        } else if inner.kernel_ikev2.is_some() {
-            "WAN Miniport (IKEv2)".to_string()
-        } else {
-            inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string())
-        };
+        let tun_name = inner.sup.as_ref().map_or_else(|| xsecure_core::TUN_NAME.to_string(), |s| s.tun_name().to_string());
         let sidecar_bins = inner.sidecar_bins.clone();
         let need_enable = connected && next.kill_switch && (!prev.kill_switch || prev.allow_lan != next.allow_lan);
         let engine_changed = prev.remote_dns != next.remote_dns
@@ -3537,7 +3337,7 @@ mod tests {
         .unwrap();
         let ovpn_summary = profile_summary("id4", &ovpn, None);
         assert!(!ovpn_summary.tcp_only);
-        assert_eq!(ovpn_summary.engine.as_deref(), Some("kernel-tunnel"));
+        assert_eq!(ovpn_summary.engine.as_deref(), Some("sing-box"));
         let ovpn_json = serde_json::to_string(&ovpn_summary).unwrap();
         assert!(!ovpn_json.contains("secretpass"), "{ovpn_json}");
 

@@ -857,6 +857,35 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
     build_with_proxies(&servers, vec![proxy], split, opts, udp_proxy)
 }
 
+/// Config for a server reached over a VPN link Windows already holds (IKEv2): `proxy` is a direct
+/// outbound bound to that adapter, so every split rule works as with any other server.
+/// `server_ips` stay out of the TUN: the link's own packets go to them.
+pub fn build_link_config(
+    server: &str,
+    server_ips: &[String],
+    interface: &str,
+    link_ipv6: bool,
+    split: &SplitTunnel,
+    opts: &BuildOptions,
+) -> Result<Value, BuildError> {
+    non_empty(interface, "link interface")?;
+    let proxy = Proxy::Outbound(json!({"type": "direct", "tag": "proxy", "bind_interface": interface}));
+    let mut cfg = build_with_proxies(&[server], vec![proxy], split, opts, true)?;
+    let excluded: Vec<String> = server_ips
+        .iter()
+        .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        .map(|ip| format!("{ip}/{}", if ip.is_ipv6() { 128 } else { 32 }))
+        .collect();
+    if opts.mode == ConnectMode::Tun && !excluded.is_empty() {
+        cfg["inbounds"][0]["route_exclude_address"] = json!(excluded);
+    }
+    // An IPv4-only link cannot carry AAAA answers; the TUN still captures IPv6, so nothing leaks.
+    if !link_ipv6 {
+        cfg["dns"]["strategy"] = json!("ipv4_only");
+    }
+    Ok(cfg)
+}
+
 /// Build a sing-box config with a `urltest` outbound group tagged `"proxy"` that automatically picks
 /// and fails over to the lowest-latency node among `profiles`.
 pub fn build_group_config(profiles: &[&Profile], split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {

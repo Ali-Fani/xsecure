@@ -129,25 +129,25 @@ fn user_mode_capability_gating_and_app_routes_validation() {
     assert_eq!(hello["capabilities"]["auto_connect"], false);
     assert_eq!(hello["capabilities"]["live_server_switch"], true);
 
-    // Import one normal node and one OpenVPN (kernel tunnel) node.
+    // Import one normal node and one IKEv2 (kernel tunnel) node.
     let imp = c
         .call(
             "profiles.import",
             json!({
-                "text": "trojan://pw@203.0.113.10:443#ProxyNode\nopenvpn://u:p@203.0.113.11:1194#OvpnNode"
+                "text": "trojan://pw@203.0.113.10:443#ProxyNode\nikev2://u:p@203.0.113.11#IkeNode"
             }),
         )
         .unwrap();
     let ids = imp["added"].as_array().unwrap();
     let trojan_id = ids[0].as_str().unwrap();
-    let ovpn_id = ids[1].as_str().unwrap();
+    let ike_id = ids[1].as_str().unwrap();
 
     // Reject TUN mode in user mode.
     let err = c.call("connect", json!({ "profile_id": trojan_id, "mode": "tun" })).unwrap_err();
     assert!(err.contains("requires_privileged_service"), "unexpected error: {err}");
 
     // Reject KernelTunnel profile in user mode.
-    let err = c.call("connect", json!({ "profile_id": ovpn_id, "mode": "system_proxy" })).unwrap_err();
+    let err = c.call("connect", json!({ "profile_id": ike_id, "mode": "system_proxy" })).unwrap_err();
     assert!(err.contains("requires_privileged_service"), "unexpected error: {err}");
 
     // Reject kill_switch = true in user mode.

@@ -366,6 +366,21 @@ async fn ipc_profiles_export(
 }
 
 #[tauri::command]
+async fn ipc_profiles_get(bridge: State<'_, Arc<IpcBridge>>, id: String) -> Result<Value, String> {
+    call_bridge(&bridge, "profiles.get", json!({ "id": id })).await
+}
+
+#[tauri::command]
+async fn ipc_profiles_update(
+    bridge: State<'_, Arc<IpcBridge>>,
+    id: String,
+    profile: Value,
+    as_copy: bool,
+) -> Result<Value, String> {
+    call_bridge(&bridge, "profiles.update", json!({ "id": id, "profile": profile, "as_copy": as_copy })).await
+}
+
+#[tauri::command]
 async fn ipc_profiles_ping(
     bridge: State<'_, Arc<IpcBridge>>,
     ids: Vec<String>,
@@ -840,6 +855,8 @@ fn main() {
             ipc_profiles_add_custom,
             ipc_profiles_remove,
             ipc_profiles_export,
+            ipc_profiles_get,
+            ipc_profiles_update,
             ipc_profiles_ping,
             ipc_profiles_urltest,
             ipc_quality_start,

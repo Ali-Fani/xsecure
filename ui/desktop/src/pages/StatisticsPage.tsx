@@ -31,7 +31,7 @@ export function StatisticsPage() {
   const engine = (status.engine ?? "").toLowerCase();
   const note = !connected
     ? null
-    : engine === "openvpn" || engine === "ikev2"
+    : engine === "openvpn"
     ? t("apps_note_kernel")
     : status.mode === "system_proxy"
     ? t("apps_note_proxy")

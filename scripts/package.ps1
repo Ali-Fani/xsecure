@@ -232,7 +232,7 @@ Copy-Item -LiteralPath (Join-Path $tauriRelease 'xsecure-ui.exe') -Destination (
 # Stage verified engines.
 $enginesBin = Join-Path $repo 'engines\bin'
 Get-ChildItem -LiteralPath $enginesBin -File | Where-Object {
-    $_.Extension -in '.exe', '.sha256', '.dll'
+    $_.Extension -in '.exe', '.sha256', '.dll' -or $_.Name -eq 'psiphon-network.json'
 } | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageEng $_.Name) -Force
 }

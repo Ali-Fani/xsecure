@@ -675,20 +675,25 @@ fn amneziawg_and_openconnect_sidecar_singbox_checks() {
             servercert: None,
         },
     );
-    assert_eq!(oc.engine(), EngineKind::Sidecar(SidecarKind::OpenConnect));
-    let mut o_oc = opts(ConnectMode::Tun);
-    o_oc.sidecar = Some(SidecarEndpoint { port: 11821, username: None, password: None, udp: false });
-    o_oc.sidecar_binaries = vec![r"C:\Program Files\xsecure\engines\openconnect.exe".into()];
-    let cfg_oc = build_config(&oc, &split(SplitMode::Off), &o_oc).unwrap();
-    check_refs("openconnect_sidecar", &cfg_oc);
-    let proxy_oc = &cfg_oc["outbounds"][0];
-    assert_eq!(proxy_oc["type"], "socks");
-    assert_eq!(proxy_oc["network"], "tcp");
-    let rules_oc = cfg_oc["route"]["rules"].as_array().unwrap();
-    assert!(rules_oc.iter().any(|r| r["network"] == "udp" && r["action"] == "reject"));
+    // OpenConnect and OpenVPN are native sing-box endpoints: no sidecar, no `.exe` of their own.
+    assert_eq!(oc.engine(), EngineKind::SingBox);
+    let cfg_oc = build_config(&oc, &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap();
+    check_refs("openconnect_endpoint", &cfg_oc);
+    assert_eq!(cfg_oc["endpoints"][0]["type"], "openconnect");
+    assert_eq!(cfg_oc["endpoints"][0]["flavor"], "gp");
+    assert_eq!(cfg_oc["endpoints"][0]["server"], "https://vpn.example.com:443");
+
+    let ovpn = xsecure_core::parse_openvpn_conf(
+        &format!("client\nremote vpn.example.com 1194\nauth SHA256\nverify-x509-name vpn.example.com name\nauth-user-pass\n<auth-user-pass>\nalice\npw\n</auth-user-pass>\n<ca>\n{TEST_CA}\n</ca>\n"),
+        "ovpn",
+    )
+    .unwrap();
+    let cfg_ovpn = build_config(&ovpn, &split(SplitMode::Off), &opts(ConnectMode::Tun)).unwrap();
+    check_refs("openvpn_endpoint", &cfg_ovpn);
+    assert_eq!(cfg_ovpn["endpoints"][0]["type"], "openvpn-client");
 
     if let Some(bin) = singbox_bin() {
-        for (label, cfg) in [("awg", &cfg_awg), ("openconnect", &cfg_oc)] {
+        for (label, cfg) in [("awg", &cfg_awg), ("openconnect", &cfg_oc), ("openvpn", &cfg_ovpn)] {
             let tmp = std::env::temp_dir().join(format!("xsecure-check-{label}.json"));
             std::fs::write(&tmp, serde_json::to_vec(cfg).unwrap()).unwrap();
             let out = std::process::Command::new(&bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
@@ -697,6 +702,9 @@ fn amneziawg_and_openconnect_sidecar_singbox_checks() {
         }
     }
 }
+
+/// Self-signed throwaway CA, public part only.
+const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nMIIBaDCCAQ6gAwIBAgIUBuFDLke+1H8CC0eJJJBNwS64O14wCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPeHNlY3VyZSB0ZXN0IENBMB4XDTI2MTIyMzA5MTQxN1oXDTM2\nMTIyMDA5MTQxN1owGjEYMBYGA1UEAwwPeHNlY3VyZSB0ZXN0IENBMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAE1bgp90S2+Z6FO/vCWfYAPectJBFIdD5S/k1wI7FM\ny+N7VlwlJwDib0ejsK8NA29JioGnxgFvF6Xxt198ByA+bqMyMDAwHQYDVR0OBBYE\nFA2DmN6iI/bby90sxyWhgGnZxGBeMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0E\nAwIDSAAwRQIhAK8VJTnmGjwCUO4/wu/Fb5QuMlqHjlIZmxBXxql5sM46AiBoqZ8k\nONvgsWk5hgjjU6Knpf0doAEBHBHVpmLwakElVw==\n-----END CERTIFICATE-----";
 
 #[test]
 fn tun_stack_options() {
@@ -884,4 +892,24 @@ fn group_members_reach_sidecar_profiles_through_their_port() {
         xsecure_core::build_urltest_config_with(&[("x", &xray)], 19090, "s", "l.log", &sidecars).unwrap();
     let out = &cfg["outbounds"][0];
     assert_eq!((out["tag"].as_str(), out["type"].as_str(), out["server_port"].as_u64()), (Some("p-x"), Some("socks"), Some(1001)));
+}
+
+#[test]
+fn ikev2_link_config_keeps_split_rules_and_passes_singbox_check() {
+    let mut s = split(SplitMode::Exclude);
+    s.app_routes = vec![xsecure_core::split_tunnel::AppRoute {
+        matcher: AppMatch::Name("Telegram.exe".into()),
+        target: xsecure_core::split_tunnel::RouteTarget::Direct,
+        enabled: true,
+    }];
+    let ips = ["203.0.113.7".to_string()];
+    let cfg = build_link_config("vpn.example.com", &ips, "xsecure-ikev2-test", false, &s, &opts(ConnectMode::Tun)).unwrap();
+
+    let proxy = cfg["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap();
+    assert_eq!(proxy["type"], "direct");
+    assert_eq!(proxy["bind_interface"], "xsecure-ikev2-test");
+    assert_eq!(cfg["inbounds"][0]["route_exclude_address"][0], "203.0.113.7/32");
+    assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
+    assert!(cfg["route"]["rules"].to_string().contains("Telegram.exe"));
+    golden("ikev2-link", &cfg);
 }

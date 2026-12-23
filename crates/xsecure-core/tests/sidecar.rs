@@ -2,9 +2,9 @@
 
 use serde_json::Value;
 use xsecure_core::{
-    AmneziaWgParams, OpenConnectProto, Profile, Protocol, Security, SidecarConfigError, TlsFragment,
-    Transport, build_awg_config, build_openconnect_config, build_psiphon_config, build_tor_config,
-    build_xray_config, openconnect_stdin_secret,
+    AmneziaWgParams, Profile, Protocol, Security, SidecarConfigError, TlsFragment,
+    Transport, build_awg_config, build_psiphon_config, build_tor_config,
+    build_xray_config,
 };
 
 fn tls() -> Security {
@@ -105,7 +105,7 @@ fn tor_config_direct_bridges_and_injection_guards() {
         port: 9050,
         protocol: Protocol::Tor { bridges: vec![], transport: None },
     };
-    let files = build_tor_config(&direct, 19050, r"C:\ProgramData\xsecure\tor-data", None).unwrap();
+    let files = build_tor_config(&direct, 19050, r"C:\ProgramData\xsecure\tor-data", None, None).unwrap();
     assert_eq!(files.files[0].0, "torrc");
     let text = String::from_utf8(files.files[0].1.clone()).unwrap();
     assert!(text.contains("SocksPort 127.0.0.1:19050\n"));
@@ -126,11 +126,13 @@ fn tor_config_direct_bridges_and_injection_guards() {
         19051,
         r"C:\ProgramData\xsecure\tor-data",
         Some(r"C:\Program Files\xsecure\engines\lyrebird.exe"),
+        Some(r"C:\Program Files\xsecure\engines\conjure-client.exe"),
     )
     .unwrap();
     let text = String::from_utf8(files.files[0].1.clone()).unwrap();
     assert!(text.contains("UseBridges 1\n"));
-    assert!(text.contains(r"ClientTransportPlugin obfs4,snowflake,conjure exec C:\Program Files\xsecure\engines\lyrebird.exe"));
+    assert!(text.contains(r"ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel,snowflake exec C:\Program Files\xsecure\engines\lyrebird.exe"));
+    assert!(text.contains(r"ClientTransportPlugin conjure exec C:\Program Files\xsecure\engines\conjure-client.exe -registerURL https://"));
     assert!(text.contains("Bridge obfs4 192.0.2.1:443 FINGERPRINT cert=abc iat-mode=0\n"));
 
     let injected = Profile {
@@ -143,7 +145,7 @@ fn tor_config_direct_bridges_and_injection_guards() {
         },
     };
     assert_eq!(
-        build_tor_config(&injected, 19050, "data", None),
+        build_tor_config(&injected, 19050, "data", None, None),
         Err(SidecarConfigError::InvalidValue("tor bridge"))
     );
 }
@@ -160,13 +162,21 @@ fn psiphon_config_generation_and_guards() {
             propagation_channel_id: None,
         },
     };
-    let files = build_psiphon_config(&ps, 11080, r"C:\ProgramData\xsecure\psiphon-data").unwrap();
+    let network = br#"{"SponsorId":"AAAA","PropagationChannelId":"BBBB","TargetServerEntry":"abc","LocalSocksProxyPort":1}"#;
+    let files = build_psiphon_config(&ps, 11080, r"C:\ProgramData\xsecure\psiphon-data", network).unwrap();
     assert_eq!(files.files[0].0, "psiphon.json");
     let cfg: Value = serde_json::from_slice(&files.files[0].1).unwrap();
     assert_eq!(cfg["LocalSocksProxyPort"], 11080);
     assert_eq!(cfg["DisableLocalHTTPProxy"], true);
     assert_eq!(cfg["EgressRegion"], "DE");
-    assert_eq!(cfg["SponsorId"], "0000000000000000");
+    assert_eq!(cfg["SponsorId"], "AAAA");
+    assert_eq!(cfg["TargetServerEntry"], "abc");
+
+    // IDs alone give tunnel-core nothing to connect to.
+    assert_eq!(
+        build_psiphon_config(&ps, 11080, "data", br#"{"SponsorId":"A","PropagationChannelId":"B"}"#),
+        Err(SidecarConfigError::Empty("psiphon server source"))
+    );
 
     let bad_region = Profile {
         name: "Bad".into(),
@@ -179,7 +189,7 @@ fn psiphon_config_generation_and_guards() {
         },
     };
     assert_eq!(
-        build_psiphon_config(&bad_region, 11080, "data"),
+        build_psiphon_config(&bad_region, 11080, "data", network),
         Err(SidecarConfigError::InvalidValue("psiphon region"))
     );
 }
@@ -277,54 +287,4 @@ fn awg_sidecar_config_emits_profile_dns() {
     let files = build_awg_config(&awg(vec![]), 11820, "u", "p").unwrap();
     let cfg: Value = serde_json::from_slice(&files.files[0].1).unwrap();
     assert!(cfg.get("dns").is_none(), "dns must be omitted when the profile has none");
-}
-
-#[test]
-fn openconnect_config_stdin_secret_and_guards() {
-    let oc = Profile {
-        name: "OC".into(),
-        server: "vpn.example.com".into(),
-        port: 443,
-        protocol: Protocol::OpenConnect {
-            protocol: OpenConnectProto::GlobalProtect,
-            username: Some("alice".into()),
-            password: Some("super-secret".into()),
-            authgroup: Some("corp".into()),
-            servercert: Some("pin-sha256:AbCdEf=".into()),
-        },
-    };
-    let files = build_openconnect_config(&oc).unwrap();
-    assert_eq!(files.files.len(), 1);
-    assert_eq!(files.files[0].0, "openconnect.conf");
-    let text = String::from_utf8(files.files[0].1.clone()).unwrap();
-    assert!(text.contains("protocol=gp\n"));
-    assert!(text.contains("non-inter\n"));
-    assert!(text.contains("passwd-on-stdin\n"));
-    assert!(text.contains("user=alice\n"));
-    assert!(text.contains("authgroup=corp\n"));
-    assert!(text.contains("servercert=pin-sha256:AbCdEf=\n"));
-    assert!(!text.contains("super-secret"), "password must never be written to openconnect.conf");
-    assert_eq!(openconnect_stdin_secret(&oc), Some("super-secret"));
-
-    for (server, user, group, cert) in [
-        ("-evil.com", None, None, None),
-        ("vpn.example.com", Some("-flag"), None, None),
-        ("vpn.example.com", Some("a=b"), None, None),
-        ("vpn.example.com", None, Some("a\nb"), None),
-        ("vpn.example.com", None, None, Some("-cert")),
-    ] {
-        let bad = Profile {
-            name: "Bad".into(),
-            server: server.into(),
-            port: 443,
-            protocol: Protocol::OpenConnect {
-                protocol: OpenConnectProto::AnyConnect,
-                username: user.map(String::from),
-                password: None,
-                authgroup: group.map(String::from),
-                servercert: cert.map(String::from),
-            },
-        };
-        assert!(build_openconnect_config(&bad).is_err(), "expected error for ({server}, {user:?}, {group:?}, {cert:?})");
-    }
 }

@@ -381,6 +381,50 @@ pub fn find_default_route(_family: u16, _excluded_if_index: Option<u32>) -> Opti
     None
 }
 
+/// Default and other broad routes (prefix /16 or shorter) plus host routes to tunnels, for logs.
+#[cfg(windows)]
+pub fn describe_wide_routes() -> Vec<String> {
+    let mut lines = Vec::new();
+    for family in [AF_INET, AF_INET6] {
+        let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        // SAFETY: the API allocates the table; it is freed below.
+        if unsafe { GetIpForwardTable2(family, &mut table_ptr) } != NO_ERROR || table_ptr.is_null() {
+            continue;
+        }
+        unsafe {
+            let table = &*table_ptr;
+            for row in std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize) {
+                let len = row.DestinationPrefix.PrefixLength;
+                let (prefix, next_hop): (IpAddr, IpAddr) = if family == AF_INET {
+                    let p = row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr;
+                    let n = row.NextHop.Ipv4.sin_addr.S_un.S_addr;
+                    (Ipv4Addr::from(u32::from_be(p)).into(), Ipv4Addr::from(u32::from_be(n)).into())
+                } else {
+                    (
+                        Ipv6Addr::from(row.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte).into(),
+                        Ipv6Addr::from(row.NextHop.Ipv6.sin6_addr.u.Byte).into(),
+                    )
+                };
+                let multicast_or_link = prefix.is_multicast()
+                    || matches!(prefix, IpAddr::V6(v6) if v6.segments()[0] == 0xfe80);
+                if len <= 16 && !multicast_or_link {
+                    lines.push(format!(
+                        "{prefix}/{len} via {next_hop} ifindex {} metric {}",
+                        row.InterfaceIndex, row.Metric
+                    ));
+                }
+            }
+            FreeMibTable(table_ptr as *const _);
+        }
+    }
+    lines
+}
+
+#[cfg(not(windows))]
+pub fn describe_wide_routes() -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(windows)]
 fn populate_forward_row(
     row: &mut MIB_IPFORWARD_ROW2,

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import {
+  Settings2,
   CheckCircle2,
   ClipboardPaste,
   Copy,
@@ -19,6 +20,7 @@ import {
   Waves,
   Zap,
 } from "lucide-react";
+import { ServerDetailModal } from "@/components/servers/ServerDetailModal";
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -99,6 +101,7 @@ export function ServersListTab({
   const [sort, setSort] = useState<SortKey>("default");
   const [compact, setCompact] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [editId, setEditId] = useState<string | null>(null);
   const [qrState, setQrState] = useState({ open: false, title: "", link: "" });
   const [removeTarget, setRemoveTarget] = useState<ProfileSummary | null>(null);
   const [useCase, setUseCase] = useState<QualityProfile>("Balanced");
@@ -456,6 +459,14 @@ export function ServersListTab({
                     <Button
                       variant="ghost"
                       size="icon"
+                      aria-label={formatTemplate(t("server_details_named"), p.name)}
+                      onClick={() => setEditId(p.id)}
+                    >
+                      <Settings2 className="h-4 w-4" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
                       aria-label={formatTemplate(t("profiles_copy_link_named"), p.name)}
                       onClick={() => void handleCopyLink(p)}
                     >
@@ -491,6 +502,13 @@ export function ServersListTab({
         profile={useCase}
         onProfileChange={setUseCase}
         onClose={() => setDetailId(null)}
+      />
+      <ServerDetailModal
+        profileId={editId}
+        onClose={() => setEditId(null)}
+        onSaved={async () => {
+          await refreshProfiles();
+        }}
       />
 
       <QrCodeModal

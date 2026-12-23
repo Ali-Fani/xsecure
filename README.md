@@ -2,7 +2,7 @@
 
 A desktop-first proxy/VPN client with proper split tunneling: apps, IPs, domains and geo rules, in both include and exclude modes. It uses a Rust core and service, and a native UI on each platform (WinUI 3 first).
 
-Status: M1, M1b, M2 SOCKS sidecars, M3a AmneziaWG/OpenConnect, M4 licensing (`licenses/`, `NOTICE`), WiX v5 installer (`installer/`), packaging (`scripts/package.ps1`), release workflow (`.github/workflows/release.yml`), and opt-in Sentry crash/bug reporting are implemented across Rust core, service, native host, CLI, WinUI 3 app, and browser extension. See [known issues](docs/known-issues.md) for operational notes and [ADR 0010](docs/adr/0010-installer-and-release-packaging.md) for installer and release details.
+Status: M1, M1b, M2 SOCKS sidecars, M3a AmneziaWG, OpenVPN/OpenConnect via sing-box, M4 licensing (`licenses/`, `NOTICE`), WiX v5 installer (`installer/`), packaging (`scripts/package.ps1`), release workflow (`.github/workflows/release.yml`), and opt-in Sentry crash/bug reporting are implemented across Rust core, service, native host, CLI, WinUI 3 app, and browser extension. See [known issues](docs/known-issues.md) for operational notes and [ADR 0010](docs/adr/0010-installer-and-release-packaging.md) for installer and release details.
 
 License:
 - **Rust core, service, and native host:** [GPL-2.0](LICENSE). Our code is GPL-2.0-or-later, and files ported from Windscribe Desktop-App are GPL-2.0-only.

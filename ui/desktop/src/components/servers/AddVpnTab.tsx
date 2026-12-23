@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import { useRef, useState } from "react";
-import { ClipboardPaste, FileUp, KeyRound, Loader2, Network, Plus, ShieldCheck, Waves } from "lucide-react";
+import { ClipboardPaste, FileUp, KeyRound, Loader2, Lock, Network, Plus, ShieldCheck, Waves } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -18,8 +18,14 @@ import {
 } from "@/components/ui/select";
 import { useI18n } from "@/i18n";
 import { ipc } from "@/lib/ipc";
+import {
+  IKEV2_AUTH_METHODS,
+  buildIkeV2Link,
+  formatIkeV2Host,
+  type IkeV2AuthMethod,
+} from "@/lib/ikev2-link";
 
-type Kind = "wireguard" | "tor" | "psiphon" | "openconnect" | "links";
+type Kind = "wireguard" | "tor" | "psiphon" | "openconnect" | "ikev2" | "links";
 
 const HAS_CONTROL = /[\u0000-\u001f\u007f"\\]/;
 
@@ -50,14 +56,23 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
   const [ocPass, setOcPass] = useState("");
   const [ocAuthGroup, setOcAuthGroup] = useState("");
   const [ocCert, setOcCert] = useState("");
+  const [ikeHost, setIkeHost] = useState("");
+  const [ikeAuth, setIkeAuth] = useState<IkeV2AuthMethod>("eap-mschapv2");
+  const [ikeUser, setIkeUser] = useState("");
+  const [ikePass, setIkePass] = useState("");
 
-  const tiles: { id: Kind; label: string; desc: string; icon: typeof Network }[] = [
+  // Psiphon is hidden until there is a network file to ship (Psiphon Inc. credentials or our own server).
+  const showPsiphon: boolean = false;
+
+  const allTiles: { id: Kind; label: string; desc: string; icon: typeof Network }[] = [
     { id: "wireguard", label: t("addvpn_wg"), desc: t("addvpn_wg_desc"), icon: KeyRound },
     { id: "tor", label: t("tor_kind_tor"), desc: t("addvpn_tor_desc"), icon: Waves },
     { id: "psiphon", label: t("tor_kind_psiphon"), desc: t("addvpn_psiphon_desc"), icon: ShieldCheck },
     { id: "openconnect", label: t("tor_kind_openconnect"), desc: t("addvpn_oc_desc"), icon: Network },
+    { id: "ikev2", label: t("engine_ikev2"), desc: t("addvpn_ikev2_desc"), icon: Lock },
     { id: "links", label: t("addvpn_links"), desc: t("addvpn_links_desc"), icon: Plus },
   ];
+  const tiles = allTiles.filter((tile) => showPsiphon || tile.id !== "psiphon");
 
   const importText = async () => {
     setBusy(true);
@@ -157,6 +172,42 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
     }
   };
 
+  const addIkeV2 = async () => {
+    const label = name.trim();
+    const username = ikeUser.trim();
+    if (label && HAS_CONTROL.test(label)) {
+      toast.error(t("tor_err_bad_name"));
+      return;
+    }
+    if (!formatIkeV2Host(ikeHost)) {
+      toast.error(t("oc_err_bad_host"));
+      return;
+    }
+    if (!username || !ikePass) {
+      toast.error(t("ikev2_err_credentials"));
+      return;
+    }
+    setBusy(true);
+    try {
+      const link = buildIkeV2Link({
+        host: ikeHost,
+        username,
+        password: ikePass,
+        auth: ikeAuth,
+        name: label || undefined,
+      });
+      // onImportText reports success, duplicates and errors itself.
+      if (await onImportText(link)) {
+        setName("");
+        setIkePass("");
+      }
+    } catch (e) {
+      toast.error(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const pasteBox = (placeholder: string) => (
     <div className="space-y-3">
       <Textarea
@@ -187,14 +238,14 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
       <input
         ref={fileRef}
         type="file"
-        accept=".conf,.json,.txt"
+        accept=".conf,.ovpn,.json,.txt"
         className="hidden"
         onChange={(e) => {
           void readFile(e.target.files?.[0]);
           e.target.value = "";
         }}
       />
-      <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-5">
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
         {tiles.map((tile) => {
           const Icon = tile.icon;
           const active = kind === tile.id;
@@ -245,7 +296,7 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
             </div>
           )}
 
-          {(kind === "tor" || kind === "psiphon" || kind === "openconnect") && (
+          {(kind === "tor" || kind === "psiphon" || kind === "openconnect" || kind === "ikev2") && (
             <div className="space-y-3 max-w-2xl">
               <div className="space-y-1.5">
                 <Label>{t("tor_name_label")}</Label>
@@ -257,7 +308,9 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
                       ? t("tor_name_placeholder")
                       : kind === "psiphon"
                       ? t("psiphon_name_placeholder")
-                      : t("oc_name_placeholder")
+                      : kind === "openconnect"
+                      ? t("oc_name_placeholder")
+                      : t("ikev2_name_placeholder")
                   }
                 />
               </div>
@@ -355,7 +408,54 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
                 </div>
               )}
 
-              <Button disabled={busy} onClick={() => void addCustom()}>
+              {kind === "ikev2" && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="ikev2-host">{t("oc_host_label")}</Label>
+                    <Input
+                      id="ikev2-host"
+                      value={ikeHost}
+                      onChange={(e) => setIkeHost(e.target.value)}
+                      placeholder={t("oc_host_placeholder")}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="ikev2-user">{t("ikev2_user_label")}</Label>
+                    <Input id="ikev2-user" value={ikeUser} onChange={(e) => setIkeUser(e.target.value)} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="ikev2-pass">{t("ikev2_pass_label")}</Label>
+                    <Input
+                      id="ikev2-pass"
+                      type="password"
+                      value={ikePass}
+                      onChange={(e) => setIkePass(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{t("ikev2_auth_label")}</Label>
+                    <Select value={ikeAuth} onValueChange={(v) => setIkeAuth(v as IkeV2AuthMethod)}>
+                      <SelectTrigger data-testid="ikev2-auth">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {IKEV2_AUTH_METHODS.map((m) => (
+                          <SelectItem key={m.value} value={m.value}>
+                            {m.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <p className="text-xs text-muted-foreground sm:col-span-2">{t("ikev2_hint")}</p>
+                </div>
+              )}
+
+              <Button
+                data-testid="addvpn-submit"
+                disabled={busy}
+                onClick={() => void (kind === "ikev2" ? addIkeV2() : addCustom())}
+              >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
                 {t("btn_add")}
               </Button>

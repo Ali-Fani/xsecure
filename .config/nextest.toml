@@ -1,0 +1,24 @@
+# Local test runner: `cargo nextest run --workspace --locked` runs test binaries in parallel.
+# CI still uses `cargo test`.
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The kill switch changes machine-wide firewall rules (elevated shells only): nothing may run beside it.
+[[profile.default.overrides]]
+filter = "binary(killswitch) | test(killswitch)"
+threads-required = "num-test-threads"
+# Run first: waiting for a free machine in the middle of the run stalls the whole queue.
+priority = 100
+
+# Timing budgets fail on a busy machine.
+[[profile.default.overrides]]
+filter = "binary(split_perf)"
+threads-required = "num-test-threads"
+# Run first: waiting for a free machine in the middle of the run stalls the whole queue.
+priority = 100
+
+[[profile.default.overrides]]
+filter = "test(restarts_with_backoff_then_gives_up)"
+priority = 50

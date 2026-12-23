@@ -3,14 +3,14 @@
 //! Finds the sing-box TUN adapter's LUID for the kill switch and checks for conflicting VPN adapters.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GAA_FLAG_SKIP_ANYCAST,
-    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIfEntry2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
-use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
 
 /// First address of the TUN inbound in `xsecure_core::singbox` (`172.19.0.1/30`).
 pub const TUN_ADDR: Ipv4Addr = Ipv4Addr::new(172, 19, 0, 1);
@@ -112,7 +112,7 @@ pub fn detect_conflicting_vpns() -> Vec<String> {
         let friendly = pwstr(ad.FriendlyName);
         let desc = pwstr(ad.Description);
         let fl = friendly.to_ascii_lowercase();
-        if fl == xsecure_core::TUN_NAME || fl == "xsecure-tun2" {
+        if fl == xsecure_core::TUN_NAME || fl == "xsecure-tun2" || fl == "xsecure ikev2" {
             return true;
         }
         let dl = desc.to_ascii_lowercase();
@@ -126,6 +126,95 @@ pub fn detect_conflicting_vpns() -> Vec<String> {
         true
     });
     found.into_iter().collect()
+}
+
+/// The address in a `SOCKADDR`, if it is IPv4 or IPv6.
+fn sockaddr_ip(sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null sockaddr from GetAdaptersAddresses matches its own family.
+    unsafe {
+        match (*sa).sa_family {
+            AF_INET => {
+                let v4 = &*(sa as *const SOCKADDR_IN);
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr))))
+            }
+            AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from((*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte))),
+            _ => None,
+        }
+    }
+}
+
+/// `(sent, received)` byte counters of the adapter with this `NET_LUID`.
+pub fn interface_bytes(luid: u64) -> Option<(u64, u64)> {
+    // SAFETY: a zeroed row with only the LUID set is what GetIfEntry2 expects.
+    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    row.InterfaceLuid = NET_LUID_LH { Value: luid };
+    (unsafe { GetIfEntry2(&mut row) } == 0).then_some((row.OutOctets, row.InOctets))
+}
+
+/// One line per adapter that is up: index, name, addresses, DNS servers and MTU.
+pub fn describe_adapters() -> Vec<String> {
+    let mut lines = Vec::new();
+    for_each_adapter(|ad| {
+        if ad.OperStatus != IfOperStatusUp {
+            return true;
+        }
+        let (mut addrs, mut dns) = (Vec::new(), Vec::new());
+        let mut u = ad.FirstUnicastAddress;
+        while !u.is_null() {
+            // SAFETY: the lists belong to the adapter record and live as long as it does.
+            let ua = unsafe { &*u };
+            addrs.extend(sockaddr_ip(ua.Address.lpSockaddr).map(|ip| ip.to_string()));
+            u = ua.Next;
+        }
+        let mut d = ad.FirstDnsServerAddress;
+        while !d.is_null() {
+            let server = unsafe { &*d };
+            dns.extend(sockaddr_ip(server.Address.lpSockaddr).map(|ip| ip.to_string()));
+            d = server.Next;
+        }
+        // SAFETY: reading the index from the union the API filled in.
+        let index = unsafe { ad.Anonymous1.Anonymous.IfIndex };
+        lines.push(format!(
+            "{index} '{}' mtu {} addr [{}] dns [{}]",
+            pwstr(ad.FriendlyName),
+            ad.Mtu,
+            addrs.join(" "),
+            dns.join(" ")
+        ));
+        true
+    });
+    lines
+}
+
+/// DNS servers of the adapter with this `NET_LUID`, and whether it has a global IPv6 address.
+pub fn adapter_dns_and_ipv6(luid: u64) -> (Vec<IpAddr>, bool) {
+    let (mut dns, mut has_v6) = (Vec::new(), false);
+    for_each_adapter(|ad| {
+        // SAFETY: the lists belong to the adapter record and live as long as it does.
+        if unsafe { ad.Luid.Value } != luid {
+            return true;
+        }
+        let mut u = ad.FirstUnicastAddress;
+        while !u.is_null() {
+            let ua = unsafe { &*u };
+            if let Some(IpAddr::V6(ip)) = sockaddr_ip(ua.Address.lpSockaddr) {
+                // 2000::/3 is global unicast.
+                has_v6 |= ip.segments()[0] & 0xe000 == 0x2000;
+            }
+            u = ua.Next;
+        }
+        let mut d = ad.FirstDnsServerAddress;
+        while !d.is_null() {
+            let server = unsafe { &*d };
+            dns.extend(sockaddr_ip(server.Address.lpSockaddr));
+            d = server.Next;
+        }
+        false
+    });
+    (dns, has_v6)
 }
 
 /// Returns `true` if `Tcpip6\Parameters\DisabledComponents` disables non-loopback IPv6 globally

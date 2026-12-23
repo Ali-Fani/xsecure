@@ -3,6 +3,12 @@
 - Status: Accepted (revised 2026-11-20 after the [bind-interface spike](../../spikes/0006-bind-interface/README.md))
 - Date: 2026-11-20
 
+## Update 2026-12-23
+
+OpenVPN and OpenConnect are now native sing-box endpoints (kind A), so no second adapter or driver is needed for them. The kernel-tunnel design below applies to IKEv2 only.
+
+IKEv2 update (2026-12-23): Windows RAS still dials the connection, but only as a link. Its adapter gets a default route of metric 9999, and sing-box runs in front with `proxy` as a direct outbound bound to that adapter. Split tunneling therefore works as for any sing-box server, with no split driver and no route rules, which replaces the IKEv2 parts of the design below. The entry lives in the all-users phonebook as `XSecure IKEv2`, so Windows lists it; one IKEv2 link can run at a time.
+
 ## Context
 
 v1 must support AmneziaWG, WireGuard, OpenVPN, IKEv2 and OpenConnect next to the proxy protocols.

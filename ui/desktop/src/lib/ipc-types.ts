@@ -92,6 +92,20 @@ export interface ProfileSummary {
   tcp_only?: boolean;
 }
 
+/** A server's full settings as the service stores them; `protocol` is `{ "<Kind>": {…} }`. */
+export interface ProfileData {
+  name: string;
+  server: string;
+  port: number;
+  protocol: Record<string, Record<string, unknown>>;
+}
+
+export interface ProfileDetail {
+  profile: ProfileData;
+  /** Owned by a subscription: only a copy can be changed. */
+  managed: boolean;
+}
+
 export interface PingEntry {
   id: string;
   ms?: number | null;

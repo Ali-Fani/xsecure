@@ -5,7 +5,7 @@
 use serde_json::{Map, Value, json};
 
 use super::BuildError;
-use crate::profile::{Profile, Protocol, Security, Transport};
+use crate::profile::{OpenConnectProto, Profile, Protocol, Security, Transport};
 
 pub(super) enum Proxy {
     Outbound(Value),
@@ -245,11 +245,27 @@ pub(super) fn build_tagged(p: &Profile, tag: &str) -> Result<Proxy, BuildError> 
             e.insert("peers".into(), json!([Value::Object(peer)]));
             return Ok(Proxy::Endpoint(Value::Object(e)));
         }
+        Protocol::OpenVpn { .. } => return Ok(Proxy::Endpoint(crate::links::openvpn_endpoint(p, tag)?)),
+        Protocol::OpenConnect { protocol, username, password, authgroup, servercert } => {
+            if *protocol == OpenConnectProto::Array {
+                return Err(BuildError::Unsupported("sing-box has no Array Networks support"));
+            }
+            let host = p.server.as_str();
+            let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+            let mut e = Map::new();
+            e.insert("type".into(), json!("openconnect"));
+            e.insert("tag".into(), json!(tag));
+            e.insert("server".into(), json!(format!("https://{host}:{}", p.port)));
+            e.insert("flavor".into(), json!(protocol.as_str()));
+            put(&mut e, "username", username.as_ref().map(|v| json!(v)));
+            put(&mut e, "password", password.as_ref().map(|v| json!(v)));
+            put(&mut e, "auth_group", authgroup.as_ref().map(|v| json!(v)));
+            put(&mut e, "tls", servercert.as_ref().map(|v| json!({"peer_fingerprint": [v]})));
+            return Ok(Proxy::Endpoint(Value::Object(e)));
+        }
         Protocol::Tor { .. }
         | Protocol::Psiphon { .. }
         | Protocol::AmneziaWg { .. }
-        | Protocol::OpenConnect { .. }
-        | Protocol::OpenVpn { .. }
         | Protocol::IkeV2 { .. } => return Err(BuildError::NotSingBox),
     }
     Ok(Proxy::Outbound(Value::Object(o)))

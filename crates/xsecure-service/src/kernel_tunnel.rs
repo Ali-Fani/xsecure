@@ -1,39 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Kernel tunnel controllers for OpenVPN and Windows RAS IKEv2 (ADR 0001, ADR 0005).
+//! Kernel tunnel controller for Windows RAS IKEv2 (ADR 0001, ADR 0005).
 //!
-//! Handles process supervision and loopback management interface for OpenVPN (`openvpn.exe`),
-//! as well as Windows Remote Access Service (`rasapi32.dll`) phonebook and connection
+//! Handles the Windows Remote Access Service (`rasapi32.dll`) phonebook and connection
 //! lifecycle management for IKEv2 tunnels.
 
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
 
-use xsecure_core::links::{OpenVpnBuildOptions, build_openvpn_config};
 use xsecure_core::profile::{IkeV2AuthMethod, Profile, Protocol};
-use xsecure_core::SplitTunnel;
 
-use crate::routes::{RouteSession, apply_split_routes};
-use crate::sidecar::open_verified_exe_with;
-use crate::supervisor::{EnginePins, Job, RunSecretsGuard, new_job, remove_run_secrets, spawn_in_job, strip_ansi};
-use crate::{log_info, log_warn};
-
-fn pump_ovpn(src: impl Read + Send + 'static) {
-    std::thread::spawn(move || {
-        for line in BufReader::new(src).lines().map_while(Result::ok) {
-            let clean = strip_ansi(&line);
-            if !clean.trim().is_empty() {
-                crate::log::write_source(crate::log::Level::Info, "openvpn", format_args!("{clean}"));
-            }
-        }
-    });
-}
+use crate::routes::{IpCidr, RouteSession, add_ip_route};
+use crate::log_info;
 
 /// Status of an active or stopped kernel tunnel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,303 +23,6 @@ pub enum KernelTunnelState {
     Connected { ip: Option<String> },
     Failed(String),
 }
-
-/// Controller for OpenVPN kernel tunnels using `openvpn.exe`.
-pub struct OpenVpnSession {
-    child: Child,
-    _job: Job,
-    /// Held open with `FILE_SHARE_READ` while running when an `openvpn.exe` pin exists.
-    _exe_lock: Option<File>,
-    mgmt_port: u16,
-    /// Random per-session management password (also written to `pass_path`).
-    mgmt_pw: String,
-    pass_path: PathBuf,
-    config_path: PathBuf,
-    run_dir: PathBuf,
-    auth_path: Option<PathBuf>,
-    route_session: Option<RouteSession>,
-    /// What the split routes could not honour, for the connection warning.
-    pub route_warning: Option<String>,
-    #[allow(dead_code)]
-    cancel: Arc<AtomicBool>,
-}
-
-/// Connects to the loopback management port and answers its password prompt.
-fn mgmt_connect(port: u16, pw: &str, timeout: Duration) -> std::io::Result<TcpStream> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    stream.write_all(format!("{pw}\n").as_bytes())?;
-    Ok(stream)
-}
-
-impl OpenVpnSession {
-    /// Launches `openvpn.exe` with a sanitized config and loopback management interface.
-    pub fn start(
-        profile: &Profile,
-        split: &SplitTunnel,
-        engine_dir: &Path,
-        run_dir: &Path,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        let exe = engine_dir.join("openvpn.exe");
-        if !exe.exists() {
-            return Err(format!(
-                "openvpn.exe not found in {}; kernel tunnel requires OpenVPN binary",
-                engine_dir.display()
-            ));
-        }
-
-        remove_run_secrets(run_dir);
-        let mut secrets = RunSecretsGuard { run_dir, armed: true };
-
-        let exe_lock = match EnginePins::embedded().get("openvpn", "exe_sha256") {
-            Some(want) => Some(open_verified_exe_with(&exe, want, "openvpn.exe")?),
-            None => {
-                log_warn!("openvpn.exe has no exe_sha256 pin in engines/versions.toml; running unverified");
-                None
-            }
-        };
-
-        let job = new_job()?;
-        let mgmt_listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("failed to bind OpenVPN management port: {e}"))?;
-        let mgmt_port = mgmt_listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .port();
-        drop(mgmt_listener);
-
-        let id = crate::store::new_id();
-        let config_path = run_dir.join(format!("openvpn-{id}.ovpn"));
-        let mut auth_path = None;
-
-        let mgmt_pw = crate::store::new_id();
-        let pass_path = run_dir.join(format!("openvpn-mgmt-{id}.pw"));
-        fs::write(&pass_path, format!("{mgmt_pw}\n"))
-            .map_err(|e| format!("failed to write OpenVPN management password file: {e}"))?;
-
-        let (username, password) = match &profile.protocol {
-            Protocol::OpenVpn { username, password, .. } => (username.clone(), password.clone()),
-            _ => (None, None),
-        };
-
-        if username.is_some() || password.is_some() {
-            let ap = run_dir.join(format!("openvpn-auth-{id}.txt"));
-            let user_str = username.unwrap_or_default();
-            let pass_str = password.unwrap_or_default();
-            fs::write(&ap, format!("{user_str}\n{pass_str}\n"))
-                .map_err(|e| format!("failed to write OpenVPN auth file: {e}"))?;
-            auth_path = Some(ap);
-        }
-
-        let build_opts = OpenVpnBuildOptions {
-            management_port: Some(mgmt_port),
-            management_pass_file: Some(pass_path.to_string_lossy().into_owned()),
-            auth_user_pass_file: auth_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-            prefer_dco: true,
-            windows_driver: None,
-            route_noexec: split.mode != xsecure_core::SplitMode::Off,
-            route_nopull: false,
-        };
-
-        let conf_content = build_openvpn_config(profile, &build_opts)
-            .map_err(|e| format!("failed to build OpenVPN config: {e}"))?;
-        fs::write(&config_path, conf_content)
-            .map_err(|e| format!("failed to write OpenVPN config to {}: {e}", config_path.display()))?;
-
-        let mut cmd = Command::new(&exe);
-        cmd.arg("--config").arg(&config_path);
-        cmd.current_dir(run_dir);
-
-        let mut child = spawn_in_job(&mut cmd, &job, "openvpn")?;
-        if let Some(out) = child.stdout.take() {
-            pump_ovpn(out);
-        }
-        if let Some(err) = child.stderr.take() {
-            pump_ovpn(err);
-        }
-
-        let mut session = Self {
-            child,
-            _job: job,
-            _exe_lock: exe_lock,
-            mgmt_port,
-            mgmt_pw,
-            pass_path,
-            config_path,
-            run_dir: run_dir.to_path_buf(),
-            auth_path,
-            route_session: None,
-            route_warning: None,
-            cancel: cancel.clone(),
-        };
-
-        // Connect to management interface and release hold
-        match session.wait_and_release_hold(Duration::from_secs(5)) {
-            Ok(()) => log_info!("OpenVPN management hold released on port {mgmt_port}"),
-            Err(e) => {
-                session.stop();
-                return Err(format!("OpenVPN management interface startup failed: {e}"));
-            }
-        }
-
-        // Wait for connection or exit
-        let status = match session.wait_connected(Duration::from_secs(15)) {
-            Ok(st) => st,
-            Err(e) => {
-                session.stop();
-                return Err(e);
-            }
-        };
-        log_info!("OpenVPN tunnel connected: {status:?}");
-
-        // If split tunneling is active, apply route surgery
-        if split.mode != xsecure_core::SplitMode::Off {
-            let if_index = session.find_tun_if_index().unwrap_or(0);
-            if if_index > 0 {
-                let (routes, warn) = apply_split_routes(if_index, split)?;
-                if let Some(w) = &warn {
-                    log_warn!("split routes: {w}");
-                }
-                session.route_warning = warn;
-                session.route_session = Some(routes);
-            }
-        }
-
-        secrets.armed = false;
-        Ok(session)
-    }
-
-    fn wait_and_release_hold(&mut self, timeout: Duration) -> Result<(), String> {
-        let start = Instant::now();
-
-        while start.elapsed() < timeout {
-            if self.cancel.load(Ordering::SeqCst) {
-                return Err("connection cancelled".into());
-            }
-            if let Ok(mut stream) = mgmt_connect(self.mgmt_port, &self.mgmt_pw, Duration::from_millis(200)) {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                // Read greeting until >HOLD:
-                let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line) {
-                    if n == 0 || line.contains(">HOLD:Waiting for hold release") {
-                        break;
-                    }
-                    line.clear();
-                }
-                stream
-                    .write_all(b"hold release\n")
-                    .map_err(|e| format!("failed to write hold release: {e}"))?;
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Err(format!("timed out waiting for management port {}", self.mgmt_port))
-    }
-
-    /// Queries the OpenVPN management interface for connection state.
-    pub fn query_state(&self) -> Result<KernelTunnelState, String> {
-        let mut stream = mgmt_connect(self.mgmt_port, &self.mgmt_pw, Duration::from_millis(500))
-            .map_err(|e| format!("management connect error: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        stream
-            .write_all(b"state\n")
-            .map_err(|e| format!("management write error: {e}"))?;
-
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        while let Ok(n) = reader.read_line(&mut line) {
-            if n == 0 || line.starts_with("END") {
-                break;
-            }
-            // Format: <timestamp>,<state>,<desc>,<local_ip>,<remote_ip>,...
-            let parts: Vec<&str> = line.trim().split(',').collect();
-            if parts.len() >= 2 {
-                let st = parts[1];
-                if st == "CONNECTED" {
-                    let local_ip = parts.get(3).copied().filter(|s| !s.is_empty()).map(str::to_string);
-                    return Ok(KernelTunnelState::Connected { ip: local_ip });
-                } else if st == "WAIT" || st == "AUTH" || st == "GET_CONFIG" || st == "ASSIGN_IP" {
-                    return Ok(KernelTunnelState::Connecting);
-                } else if st == "EXITING" {
-                    return Ok(KernelTunnelState::Disconnected);
-                }
-            }
-            line.clear();
-        }
-        Ok(KernelTunnelState::Connecting)
-    }
-
-    fn wait_connected(&mut self, timeout: Duration) -> Result<KernelTunnelState, String> {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if self.cancel.load(Ordering::SeqCst) {
-                return Err("connection cancelled".into());
-            }
-            if self.has_exited() {
-                return Err("openvpn.exe exited before connecting".into());
-            }
-            if let Ok(st) = self.query_state() {
-                match st {
-                    KernelTunnelState::Connected { .. } => return Ok(st),
-                    KernelTunnelState::Disconnected => {
-                        return Err("OpenVPN disconnected during handshake".into());
-                    }
-                    KernelTunnelState::Failed(msg) => return Err(msg),
-                    KernelTunnelState::Connecting => {}
-                }
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        Err(format!("OpenVPN tunnel did not connect within {}s", timeout.as_secs()))
-    }
-
-    fn find_tun_if_index(&self) -> Option<u32> {
-        crate::netif::luid_by_alias("OpenVPN")
-            .or_else(crate::netif::tun_luid)
-            .and_then(crate::netif::if_index_from_luid)
-    }
-
-    /// Non-blocking: true once the `openvpn.exe` child has exited on its own.
-    pub fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
-    }
-
-    pub fn stop(&mut self) {
-        log_info!("stopping OpenVPN kernel tunnel");
-        if let Some(mut routes) = self.route_session.take() {
-            routes.rollback();
-        }
-
-        // Try gentle shutdown via management interface signal SIGTERM
-        if let Ok(mut stream) = mgmt_connect(self.mgmt_port, &self.mgmt_pw, Duration::from_millis(200)) {
-            let _ = stream.write_all(b"signal SIGTERM\n");
-            let _ = stream.flush();
-        }
-
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-
-        if let Some(ref auth) = self.auth_path {
-            let _ = fs::remove_file(auth);
-        }
-        let _ = fs::remove_file(&self.pass_path);
-        let _ = fs::remove_file(&self.config_path);
-        remove_run_secrets(&self.run_dir);
-    }
-}
-
-impl Drop for OpenVpnSession {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Windows RAS IKEv2 Controller
-// ---------------------------------------------------------------------------
 
 #[allow(non_snake_case, dead_code)]
 #[repr(C, packed(4))]
@@ -413,47 +96,96 @@ fn copy_to_wide_buf(dest: &mut [u16], src: &str) {
     dest[written] = 0;
 }
 
-/// Controller for Windows RAS IKEv2 connections.
+/// Metric of the default route on the IKEv2 adapter: high enough that nothing picks it unless bound
+/// to the adapter, as sing-box's `proxy` outbound is.
+const LINK_METRIC: u32 = 9999;
+
+/// The entry's name in Windows' VPN list; the tunnel adapter gets the same one.
+const ENTRY_NAME: &str = "XSecure IKEv2";
+
+/// Identifies our entry to Windows; constant so that each connect is the same VPN to it.
+const ENTRY_GUID: &str = "7C0E3A5291B44F0A8D6E2B5FC1A94E20";
+
+/// The all-users phonebook. Windows lists these entries, so a connected one shows in the taskbar.
+/// The file also holds the user's own entries: change only ours, and never delete the file.
+fn phonebook_path() -> Result<PathBuf, String> {
+    let base = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
+    Ok(PathBuf::from(base).join(r"Microsoft\Network\Connections\Pbk\rasphone.pbk"))
+}
+
+/// `existing` with `entry` appended as a new section; every byte already there is kept.
+fn append_entry(existing: &[u8], entry: &str) -> Vec<u8> {
+    let mut out = existing.to_vec();
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(entry.replace('\n', "\r\n").as_bytes());
+    out
+}
+
+/// Removes our entry, also one left behind by a service that did not shut down cleanly.
+pub fn remove_entry() {
+    #[cfg(windows)]
+    if let Ok(path) = phonebook_path() {
+        let pbk = to_wide_null(&path.to_string_lossy());
+        let entry = to_wide_null(ENTRY_NAME);
+        // SAFETY: both strings are NUL-terminated. A missing entry is not an error worth reporting.
+        unsafe { RasDeleteEntryW(pbk.as_ptr(), entry.as_ptr()) };
+    }
+}
+
+/// A Windows RAS IKEv2 connection used as a link under sing-box: it takes no traffic by itself, so
+/// split rules (apps, sites, addresses) are decided by sing-box like for any other server.
 pub struct IkeV2Session {
     entry_name: String,
     pbk_path: PathBuf,
     hrasconn: usize,
     route_session: Option<RouteSession>,
-    /// What the split routes could not honour, for the connection warning.
-    pub route_warning: Option<String>,
+    has_v6: bool,
     #[allow(dead_code)]
     cancel: Arc<AtomicBool>,
 }
 
 impl IkeV2Session {
-    /// Configures a per-session phonebook in `run_dir` and dials the IKEv2 connection.
+    /// Adds our entry to the phonebook and dials the IKEv2 connection.
     pub fn start(
         profile: &Profile,
-        split: &SplitTunnel,
-        run_dir: &Path,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let (username, password, remote_id, auth_method) = match &profile.protocol {
-            Protocol::IkeV2 { username, password, remote_id, auth_method, .. } => {
-                (username.clone(), password.clone(), remote_id.clone(), *auth_method)
+        // `remote_id` and `ca_cert_pem` have no RAS equivalent: Windows checks the server certificate
+        // against the server address and its own trust store.
+        let (username, password, auth_method) = match &profile.protocol {
+            Protocol::IkeV2 { username, password, auth_method, .. } => {
+                (username.clone(), password.clone(), *auth_method)
             }
             _ => return Err("expected IKEv2 profile".into()),
         };
 
-        let id = crate::store::new_id();
-        let entry_name = format!("xsecure-ikev2-{id}");
-        let pbk_path = run_dir.join(format!("{entry_name}.pbk"));
+        // 500 and 4500 are the ports IKEv2 itself uses; RAS offers no way to dial any other.
+        if !matches!(profile.port, 500 | 4500) {
+            return Err("Windows IKEv2 cannot use a custom server port".into());
+        }
 
-        // Generate per-session .pbk INI phonebook
+        let entry_name = ENTRY_NAME.to_string();
+        let pbk_path = phonebook_path()?;
+
+        // Our section of the phonebook
         let pbk_content = generate_ikev2_pbk(
             &entry_name,
             &profile.server,
-            remote_id.as_deref(),
             auth_method,
-            split.mode == xsecure_core::SplitMode::Off,
         )?;
-        fs::write(&pbk_path, pbk_content)
-            .map_err(|e| format!("failed to write IKEv2 phonebook {}: {e}", pbk_path.display()))?;
+        remove_entry();
+        let existing = match fs::read(&pbk_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("failed to read the Windows phonebook: {e}")),
+        };
+        if let Some(dir) = pbk_path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("failed to create the phonebook folder: {e}"))?;
+        }
+        fs::write(&pbk_path, append_entry(&existing, &pbk_content))
+            .map_err(|e| format!("failed to add the IKEv2 entry to the Windows phonebook: {e}"))?;
 
         let mut dial_params: RASDIALPARAMSW = unsafe { std::mem::zeroed() };
         dial_params.dwSize = std::mem::size_of::<RASDIALPARAMSW>() as u32;
@@ -496,8 +228,8 @@ impl IkeV2Session {
             if hrasconn != 0 {
                 unsafe { RasHangUpW(hrasconn) };
             }
-            let _ = fs::remove_file(&pbk_path);
-            return Err(format!("RasDial failed for IKEv2 connection: Windows error {ret}"));
+            remove_entry();
+            return Err(format!("IKEv2 connection failed: {} (Windows error {ret})", ras_error_hint(ret)));
         }
 
         let mut session = Self {
@@ -505,22 +237,20 @@ impl IkeV2Session {
             pbk_path,
             hrasconn,
             route_session: None,
-            route_warning: None,
+            has_v6: false,
             cancel,
         };
 
-        // If split tunneling is active, apply routes
-        if split.mode != xsecure_core::SplitMode::Off {
-            let if_index = session.find_ikev2_if_index().unwrap_or(0);
-            if if_index > 0 {
-                let (routes, warn) = apply_split_routes(if_index, split)?;
-                if let Some(w) = &warn {
-                    log_warn!("split routes: {w}");
-                }
-                session.route_warning = warn;
-                session.route_session = Some(routes);
-            }
+        let luid = session.find_ikev2_luid().ok_or("IKEv2: the tunnel adapter was not found")?;
+        let if_index = crate::netif::if_index_from_luid(luid).ok_or("IKEv2: the tunnel adapter has no index")?;
+        session.has_v6 = crate::netif::adapter_dns_and_ipv6(luid).1;
+        let mut routes = RouteSession::new();
+        routes.record(add_ip_route(&IpCidr::parse("0.0.0.0/0")?, if_index, None, LINK_METRIC)?);
+        if session.has_v6 {
+            routes.record(add_ip_route(&IpCidr::parse("::/0")?, if_index, None, LINK_METRIC)?);
         }
+        session.route_session = Some(routes);
+        crate::diagnostics::watch_kernel_tunnel(luid);
 
         Ok(session)
     }
@@ -550,10 +280,17 @@ impl IkeV2Session {
         Ok(KernelTunnelState::Connected { ip: None })
     }
 
-    fn find_ikev2_if_index(&self) -> Option<u32> {
+    /// Windows names the tunnel adapter after the phonebook entry.
+    pub fn adapter_name(&self) -> &str {
+        &self.entry_name
+    }
+
+    pub fn has_ipv6(&self) -> bool {
+        self.has_v6
+    }
+
+    fn find_ikev2_luid(&self) -> Option<u64> {
         crate::netif::luid_by_alias(&self.entry_name)
-            .or_else(|| crate::netif::luid_by_alias("WAN Miniport (IKEv2)"))
-            .and_then(crate::netif::if_index_from_luid)
     }
 
     pub fn stop(&mut self) {
@@ -573,13 +310,22 @@ impl IkeV2Session {
             let _ = RasDeleteEntryW(pbk_wide.as_ptr(), entry_wide.as_ptr());
         }
 
-        let _ = fs::remove_file(&self.pbk_path);
     }
 }
 
 impl Drop for IkeV2Session {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// The RAS errors a user can act on.
+fn ras_error_hint(code: u32) -> &'static str {
+    match code {
+        691 => "wrong username or password",
+        809 => "no answer from the server (check the address, and that UDP 500/4500 is not blocked)",
+        13801 => "the server certificate is not trusted by Windows, or does not match the server address",
+        _ => "Windows could not dial",
     }
 }
 
@@ -590,89 +336,214 @@ fn ensure_single_line_pbk(s: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Generates the standard Windows RAS phonebook (`.pbk`) content for an IKEv2 connection.
-pub fn generate_ikev2_pbk(
-    entry_name: &str,
-    server: &str,
-    remote_id: Option<&str>,
-    auth_method: IkeV2AuthMethod,
-    default_gateway: bool,
-) -> Result<String, String> {
+/// EAP configuration blob that Windows writes for EAP-MSCHAPv2 (EAP type 26), taken from an
+/// entry created with `Add-VpnConnection -EapConfigXmlStream (New-EapConfiguration)`.
+const EAP_MSCHAPV2_DATA: &str = "314442431A00000008000000010000000000000000000000";
+
+/// The whole entry as Windows writes one. Dialling needs only a few of these keys, but Settings'
+/// VPN page leaves out an entry that lacks the rest.
+pub fn generate_ikev2_pbk(entry_name: &str, server: &str, auth_method: IkeV2AuthMethod) -> Result<String, String> {
     ensure_single_line_pbk(entry_name, "entry name")?;
     ensure_single_line_pbk(server, "server")?;
-    if let Some(id) = remote_id {
-        ensure_single_line_pbk(id, "remote_id")?;
+    if auth_method != IkeV2AuthMethod::EapMschapv2 {
+        return Err(format!("IKEv2 auth method '{auth_method}' is not supported; use EAP-MSCHAPv2"));
     }
-    let mut out = String::new();
-    out.push_str(&format!("[{entry_name}]\n"));
-    out.push_str("Encoding=1\n");
-    out.push_str("PBVersion=1\n");
-    out.push_str("Type=2\n");
-    out.push_str("AutoLogon=0\n");
-    out.push_str("DialParamsUID=1\n");
-    out.push_str("MEDIA=rastapi\n");
-    out.push_str("Port=VPN2-0\n");
-    out.push_str("Device=WAN Miniport (IKEv2)\n");
-    out.push_str("DEVICE=vpn\n");
-    out.push_str(&format!("PhoneNumber={server}\n"));
-    out.push_str("VpnStrategy=7\n"); // 7 = IKEv2 only
-    out.push_str("DataEncryption=8\n"); // Require encryption
+    // `PhoneNumber` belongs to the `DEVICE=vpn` section.
+    Ok(format!(
+        r"[{entry_name}]
+Encoding=1
+PBVersion=8
+Type=2
+AutoLogon=0
+UseRasCredentials=1
+LowDateTime=860025856
+HighDateTime=31298264
+DialParamsUID=18577296
+Guid={ENTRY_GUID}
+VpnStrategy=7
+ExcludedProtocols=0
+LcpExtensions=1
+DataEncryption=256
+SwCompression=0
+NegotiateMultilinkAlways=0
+SkipDoubleDialDialog=0
+DialMode=0
+OverridePref=15
+RedialAttempts=3
+RedialSeconds=60
+IdleDisconnectSeconds=0
+RedialOnLinkFailure=1
+CallbackMode=0
+CustomDialDll=
+CustomDialFunc=
+CustomRasDialDll=
+ForceSecureCompartment=0
+DisableIKENameEkuCheck=0
+AuthenticateServer=0
+ShareMsFilePrint=0
+BindMsNetClient=1
+SharedPhoneNumbers=0
+GlobalDeviceSettings=0
+PrerequisiteEntry=
+PrerequisitePbk=
+PreferredPort=VPN2-0
+PreferredDevice=WAN Miniport (IKEv2)
+PreferredBps=0
+PreferredHwFlow=0
+PreferredProtocol=0
+PreferredCompression=0
+PreferredSpeaker=0
+PreferredMdmProtocol=0
+PreviewUserPw=1
+PreviewDomain=0
+PreviewPhoneNumber=0
+ShowDialingProgress=0
+ShowMonitorIconInTaskBar=1
+CustomAuthKey=26
+CustomAuthData={EAP_MSCHAPV2_DATA}
+AuthRestrictions=128
+IpPrioritizeRemote=0
+IpInterfaceMetric=0
+IpHeaderCompression=0
+IpAddress=0.0.0.0
+IpDnsAddress=0.0.0.0
+IpDns2Address=0.0.0.0
+IpWinsAddress=0.0.0.0
+IpWins2Address=0.0.0.0
+IpAssign=1
+IpNameAssign=1
+IpDnsFlags=0
+IpNBTFlags=1
+TcpWindowSize=0
+UseFlags=2
+IpSecFlags=0
+IpDnsSuffix=
+Ipv6Assign=1
+Ipv6Address=::
+Ipv6PrefixLength=0
+Ipv6PrioritizeRemote=0
+Ipv6InterfaceMetric=0
+Ipv6NameAssign=1
+Ipv6DnsAddress=::
+Ipv6Dns2Address=::
+Ipv6Prefix=0000000000000000
+Ipv6InterfaceId=0000000000000000
+DisableClassBasedDefaultRoute=0
+DisableMobility=0
+NetworkOutageTime=1800
+IDI=
+IDR=
+ImsConfig=0
+IdiType=0
+IdrType=0
+ProvisionType=0
+PreSharedKey=
+CacheCredentials=0
+NumCustomPolicy=0
+NumEku=0
+UseMachineRootCert=0
+Disable_IKEv2_Fragmentation=0
+PlumbIKEv2TSAsRoutes=0
+NumServers=0
+RouteVersion=1
+NumRoutes=0
+NumNrptRules=0
+AutoTiggerCapable=0
+NumAppIds=0
+NumClassicAppIds=0
+SecurityDescriptor=
+ApnInfoProviderId=
+ApnInfoUsername=
+ApnInfoPassword=
+ApnInfoAccessPoint=
+ApnInfoAuthentication=1
+ApnInfoCompression=0
+DeviceComplianceEnabled=0
+DeviceComplianceSsoEnabled=0
+DeviceComplianceSsoEku=
+DeviceComplianceSsoIssuer=
+FlagsSet=0
+Options=0
+DisableDefaultDnsSuffixes=0
+NumTrustedNetworks=0
+NumDnsSearchSuffixes=0
+PowershellCreatedProfile=0
+ProxyFlags=0
+ProxySettingsModified=0
+ProvisioningAuthority=
+AuthTypeOTP=0
+GREKeyDefined=0
+NumPerAppTrafficFilters=0
+AlwaysOnCapable=0
+DeviceTunnel=0
+PrivateNetwork=0
+ManagementApp=
 
-    if default_gateway {
-        out.push_str("IpPrioritizeRemote=1\n");
-        out.push_str("IpInterfaceMetric=1\n");
-    } else {
-        out.push_str("IpPrioritizeRemote=0\n");
-    }
+NETCOMPONENTS=
+ms_msclient=1
+ms_server=0
 
-    match auth_method {
-        IkeV2AuthMethod::EapMschapv2 => {
-            out.push_str("AuthRestrictions=608\n"); // EAP
-            out.push_str("AuthType=4\n");
-        }
-        IkeV2AuthMethod::Mschapv2 => {
-            out.push_str("AuthRestrictions=544\n"); // MSCHAPv2
-        }
-        IkeV2AuthMethod::Psk => {
-            out.push_str("AuthRestrictions=512\n");
-        }
-        IkeV2AuthMethod::Certificate => {
-            out.push_str("AuthRestrictions=608\n");
-        }
-    }
+MEDIA=rastapi
+Port=VPN2-0
+Device=WAN Miniport (IKEv2)
 
-    if let Some(id) = remote_id {
-        out.push_str(&format!("NumCustomAuthKey=1\nCustomAuthKey={id}\n"));
-    }
-
-    Ok(out)
+DEVICE=vpn
+PhoneNumber={server}
+AreaCode=
+CountryCode=0
+CountryID=0
+UseDialingRules=0
+Comment=
+FriendlyName=
+LastSelectedPhone=0
+PromoteAlternates=0
+TryNextAlternateOnFail=1
+"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xsecure_core::profile::OpenVpnProto;
 
     #[test]
-    fn ikev2_pbk_format_valid() {
-        let pbk = generate_ikev2_pbk("TestEntry", "vpn.example.com", Some("server.id"), IkeV2AuthMethod::EapMschapv2, true).unwrap();
-        assert!(pbk.contains("[TestEntry]"));
-        assert!(pbk.contains("PhoneNumber=vpn.example.com"));
-        assert!(pbk.contains("VpnStrategy=7"));
-        assert!(pbk.contains("IpPrioritizeRemote=1"));
-        assert!(pbk.contains("CustomAuthKey=server.id"));
+    fn adding_our_entry_keeps_the_users_entries() {
+        let users = b"[Work VPN]\r\nType=2\r\nPhoneNumber=\xff";
+        let out = append_entry(users, "[XSecure IKEv2]\nType=2\n");
+        assert!(out.starts_with(users));
+        assert!(out.ends_with(b"\xff\r\n[XSecure IKEv2]\r\nType=2\r\n"));
+        assert_eq!(append_entry(b"", "[a]\n"), b"[a]\r\n");
     }
 
     #[test]
-    fn ikev2_pbk_split_disables_prioritize_remote() {
-        let pbk = generate_ikev2_pbk("TestSplit", "vpn.example.com", None, IkeV2AuthMethod::Mschapv2, false).unwrap();
-        assert!(pbk.contains("IpPrioritizeRemote=0"));
+    fn ikev2_pbk_requires_eap_mschapv2() {
+        let pbk = generate_ikev2_pbk("TestEntry", "vpn.example.com", IkeV2AuthMethod::EapMschapv2).unwrap();
+        assert!(pbk.starts_with("[TestEntry]\n"));
+        assert!(pbk.contains("\nDEVICE=vpn\nPhoneNumber=vpn.example.com\n"));
+        for line in ["VpnStrategy=7", "AuthRestrictions=128", "CustomAuthKey=26", "IpPrioritizeRemote=0"] {
+            assert!(pbk.lines().any(|l| l == line), "missing {line}");
+        }
+        assert!(pbk.lines().any(|l| l.strip_prefix("Guid=").is_some_and(|g| g.len() == 32)));
+        for unsupported in [IkeV2AuthMethod::Mschapv2, IkeV2AuthMethod::Psk, IkeV2AuthMethod::Certificate] {
+            assert!(generate_ikev2_pbk("e", "vpn.example.com", unsupported).is_err());
+        }
     }
 
     #[test]
     fn ikev2_pbk_rejects_ini_newline_injection() {
-        assert!(generate_ikev2_pbk("ok", "vpn.example.com\nCustom=1", None, IkeV2AuthMethod::EapMschapv2, true).is_err());
-        assert!(generate_ikev2_pbk("ok", "vpn.example.com", Some("id\r\n[Evil]"), IkeV2AuthMethod::EapMschapv2, true).is_err());
+        let auth = IkeV2AuthMethod::EapMschapv2;
+        assert!(generate_ikev2_pbk("ok", "vpn.example.com\nCustom=1", auth).is_err());
+        assert!(generate_ikev2_pbk("ok\r\n[Evil]", "vpn.example.com", auth).is_err());
+    }
+
+    /// Dials a documentation address with the real RAS stack. A network error (not a phonebook or
+    /// structure error) shows Windows accepted the entry. Slow and Windows-only, so run by hand.
+    #[test]
+    #[ignore]
+    fn ikev2_dial_probe() {
+        let profile = xsecure_core::parse_link("ikev2://u:p@203.0.113.1#probe").unwrap();
+        let result = IkeV2Session::start(&profile, Arc::new(AtomicBool::new(false)));
+        println!("dial result: {:?}", result.err());
     }
 
     #[test]
@@ -680,46 +551,5 @@ mod tests {
         assert_eq!(std::mem::size_of::<RASCONNSTATUSW>(), 564);
         let expected_dial = if cfg!(target_pointer_width = "64") { 2108 } else { 2104 };
         assert_eq!(std::mem::size_of::<RASDIALPARAMSW>(), expected_dial);
-    }
-
-    #[test]
-    fn missing_openvpn_binary_fails_gracefully() {
-        let empty_dir = std::env::temp_dir().join(format!("xsecure-ovpn-test-{}", crate::store::new_id()));
-        fs::create_dir_all(&empty_dir).unwrap();
-
-        let profile = Profile {
-            name: "test".to_string(),
-            server: "1.2.3.4".to_string(),
-            port: 1194,
-            protocol: Protocol::OpenVpn {
-                proto: OpenVpnProto::Udp,
-                ovpn_config: "client\ndev tun\nremote 1.2.3.4 1194\n".to_string(),
-                username: None,
-                password: None,
-                prefer_dco: true,
-            },
-        };
-
-        let split = SplitTunnel {
-            mode: xsecure_core::SplitMode::Off,
-            apps: vec![],
-            ips: vec![],
-            domains: vec![],
-            geoip: vec![],
-            geosite: vec![],
-            app_routes: vec![],
-            rule_groups: Default::default(),
-            groups: vec![],
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let res = OpenVpnSession::start(&profile, &split, &empty_dir, &empty_dir, cancel);
-        let err = match res {
-            Err(e) => e,
-            Ok(_) => panic!("missing openvpn binary must return Err"),
-        };
-        assert!(err.contains("openvpn.exe not found"), "{err}");
-
-        let _ = fs::remove_dir_all(&empty_dir);
     }
 }

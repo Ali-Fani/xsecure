@@ -7,11 +7,13 @@ Source: ZedSecure README and `tools/cores.txt` (reviewed 2026-12-03). ZedSecure 
 - **Engine chaining** in both directions, for example Xray over Tor (features.md: "Later").
 
 ## Planned but not working yet
-- OpenVPN `.ovpn` and IKEv2 kernel tunnels (M3b).
+- OpenVPN and OpenConnect: built into sing-box, not yet tested against a real server. VPN-pushed DNS is not applied.
+- IKEv2: EAP-MSCHAPv2 only, UDP 500/4500 only, not tested against a real server. `remote_id` and a custom CA are ignored (install the CA in Windows).
+- Psiphon: hidden in the UI until there is a `psiphon-network.json` (Psiphon Inc. credentials or our own server).
 - Naive: links parse and export, but connecting waits for `libcronet.dll`.
 
 ## Already covered
-VLESS (Reality, Vision, XHTTP), VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, AmneziaWG, TUIC, AnyTLS, ShadowTLS, SSH, Psiphon, Tor (obfs4, Snowflake, Conjure), OpenConnect.
+VLESS (Reality, Vision, XHTTP), VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, AmneziaWG, TUIC, AnyTLS, ShadowTLS, SSH, Tor (obfs4, WebTunnel, Snowflake, Conjure).
 
 ## Features worth considering (not protocols)
 - Raw Xray / sing-box JSON import (features.md: v1.x).

@@ -170,6 +170,25 @@ pub struct ExportResult {
     pub link: String,
 }
 
+/// One server's full settings, secrets included (the same data `profiles.export` returns).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileDetail {
+    pub profile: serde_json::Value,
+    /// Owned by a subscription: a refresh would overwrite edits, so only a copy can be changed.
+    pub managed: bool,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateProfileParams {
+    pub id: String,
+    pub profile: serde_json::Value,
+    /// Save as a new server and leave the original as it is.
+    #[serde(default)]
+    pub as_copy: bool,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingProfile {
@@ -630,6 +649,8 @@ pub fn schema() -> Value {
             "quality.status": m(s::<Empty>(), s::<QualityState>()),
             "quality.cancel": m(s::<Empty>(), s::<()>()),
             "profiles.export": m(s::<IdParams>(), s::<ExportResult>()),
+            "profiles.get": m(s::<IdParams>(), s::<ProfileDetail>()),
+            "profiles.update": m(s::<UpdateProfileParams>(), s::<IdParams>()),
             "routing.list": m(s::<Empty>(), s::<RoutingSet>()),
             "routing.set": m(s::<RoutingSet>(), s::<ApplyResult>()),
             "routing.upsert": m(s::<RoutingProfile>(), s::<ApplyResult>()),

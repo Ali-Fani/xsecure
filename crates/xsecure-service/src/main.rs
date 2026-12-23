@@ -139,6 +139,8 @@ mod win {
     /// leave them alone. A crash then keeps the machine blocked (fail-closed) until the service
     /// is up again and the user connects, or runs `--cleanup-killswitch`.
     fn startup_killswitch(store: &Store) {
+        // A run that did not shut down cleanly leaves its IKEv2 entry in Windows' VPN list.
+        xsecure_service::kernel_tunnel::remove_entry();
         if store.settings().kill_switch {
             log_info!("startup: kill switch is on, leaving any existing filters in place");
             return;

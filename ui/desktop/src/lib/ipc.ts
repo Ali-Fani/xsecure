@@ -10,6 +10,8 @@ import type {
   LogEntry,
   Mode,
   PingEntry,
+  ProfileData,
+  ProfileDetail,
   ProfileSummary,
   RefreshItem,
   RouteMatchResult,
@@ -133,6 +135,20 @@ export const ipc = {
       return res.link;
     }
     return mockBackend.exportProfile(id);
+  },
+
+  async getProfile(id: string): Promise<ProfileDetail> {
+    if (isTauriRuntime()) return tauriInvoke<ProfileDetail>("ipc_profiles_get", { id });
+    return mockBackend.getProfile(id);
+  },
+
+  /** Saves edited settings (`asCopy` keeps the original). Returns the saved profile's id. */
+  async updateProfile(id: string, profile: ProfileData, asCopy: boolean): Promise<string> {
+    if (isTauriRuntime()) {
+      const res = await tauriInvoke<{ id: string }>("ipc_profiles_update", { id, profile, asCopy });
+      return res.id;
+    }
+    return mockBackend.updateProfile(id, profile, asCopy);
   },
 
   async pingProfiles(ids: string[]): Promise<PingEntry[]> {

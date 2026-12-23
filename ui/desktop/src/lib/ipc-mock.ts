@@ -14,6 +14,8 @@ import type {
   Mode,
   PathBytes,
   PingEntry,
+  ProfileData,
+  ProfileDetail,
   ProfileSummary,
   RefreshItem,
   RouteMatchResult,
@@ -676,6 +678,33 @@ export class MockIpcBackend {
     return { ...this.status };
   }
 
+  async getProfile(id: string): Promise<ProfileDetail> {
+    const p = this.profiles.find((x) => x.id === id);
+    if (!p) throw new Error("unknown profile");
+    return {
+      managed: Boolean(p.group),
+      profile: {
+        name: p.name,
+        server: p.server,
+        port: p.port,
+        protocol: { Trojan: { password: "mock-password", security: "None", transport: "Tcp", mux: false } },
+      },
+    };
+  }
+
+  async updateProfile(id: string, data: ProfileData, asCopy: boolean): Promise<string> {
+    const p = this.profiles.find((x) => x.id === id);
+    if (!p) throw new Error("unknown profile");
+    const saved = { ...p, name: data.name, server: data.server, port: data.port };
+    if (asCopy) {
+      const copy = { ...saved, id: `${id}-copy`, group: null };
+      this.profiles.push(copy);
+      return copy.id;
+    }
+    Object.assign(p, saved);
+    return id;
+  }
+
   async importProfiles(text: string): Promise<ImportResult> {
     const lines = text
       .split(/\r?\n/)
@@ -685,7 +714,7 @@ export class MockIpcBackend {
     const errors: string[] = [];
     for (const line of lines) {
       if (
-        /^(vless|vmess|trojan|ss|hysteria2|hy2|awg|wg):\/\//i.test(line) ||
+        /^(vless|vmess|trojan|ss|hysteria2|hy2|awg|wg|ikev2):\/\//i.test(line) ||
         line.includes("[Interface]")
       ) {
         const id = `imp-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
@@ -697,7 +726,7 @@ export class MockIpcBackend {
           port: 443,
           protocol: proto,
           group: "Imported",
-          engine: proto === "awg" ? "xsecure-awg" : "sing-box",
+          engine: proto === "awg" ? "xsecure-awg" : proto === "ikev2" ? "ikev2" : "sing-box",
         });
         added.push(id);
       } else {

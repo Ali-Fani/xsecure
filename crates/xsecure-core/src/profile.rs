@@ -372,8 +372,7 @@ impl Profile {
             Protocol::Tor { .. } => EngineKind::Sidecar(SidecarKind::Tor),
             Protocol::Psiphon { .. } => EngineKind::Sidecar(SidecarKind::Psiphon),
             Protocol::AmneziaWg { .. } => EngineKind::Sidecar(SidecarKind::AmneziaWg),
-            Protocol::OpenConnect { .. } => EngineKind::Sidecar(SidecarKind::OpenConnect),
-            Protocol::OpenVpn { .. } | Protocol::IkeV2 { .. } => EngineKind::KernelTunnel,
+            Protocol::IkeV2 { .. } => EngineKind::KernelTunnel,
             _ => EngineKind::SingBox,
         }
     }
@@ -385,11 +384,13 @@ impl Profile {
 
     /// Whether this profile's underlying transport/sidecar supports UDP forwarding.
     pub fn supports_udp(&self) -> bool {
-        match &self.protocol {
-            Protocol::Tor { .. } | Protocol::Psiphon { .. } | Protocol::OpenConnect { .. } => false,
-            Protocol::OpenVpn { proto, .. } => *proto == OpenVpnProto::Udp,
-            _ => true,
-        }
+        !matches!(&self.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. })
+    }
+
+    /// Whether starting an engine with this profile logs in to the server straight away. Such
+    /// profiles must stay out of server groups, or every one of them would connect at once.
+    pub fn logs_in_on_start(&self) -> bool {
+        matches!(self.protocol, Protocol::OpenVpn { .. } | Protocol::OpenConnect { .. })
     }
 
     /// Lowercase engine identifier used by logs and supervisor.
@@ -400,7 +401,6 @@ impl Profile {
             EngineKind::Sidecar(SidecarKind::Tor) => "tor",
             EngineKind::Sidecar(SidecarKind::Psiphon) => "psiphon",
             EngineKind::Sidecar(SidecarKind::AmneziaWg) => "xsecure-awg",
-            EngineKind::Sidecar(SidecarKind::OpenConnect) => "openconnect",
             EngineKind::KernelTunnel => "kernel-tunnel",
         }
     }
@@ -540,11 +540,11 @@ mod tests {
                 servercert: None,
             },
         };
-        assert_eq!(oc.engine(), EngineKind::Sidecar(SidecarKind::OpenConnect));
-        assert_eq!(oc.kind(), ProtocolKind::Sidecar);
-        assert_eq!(oc.engine_name(), "openconnect");
+        assert_eq!(oc.engine(), EngineKind::SingBox);
+        assert_eq!(oc.kind(), ProtocolKind::SingBox);
+        assert_eq!(oc.engine_name(), "sing-box");
         assert_eq!(oc.protocol_name(), "openconnect");
-        assert!(!oc.supports_udp());
+        assert!(oc.supports_udp());
 
         let ovpn = Profile {
             name: "ovpn".into(),
@@ -558,9 +558,9 @@ mod tests {
                 prefer_dco: true,
             },
         };
-        assert_eq!(ovpn.engine(), EngineKind::KernelTunnel);
-        assert_eq!(ovpn.kind(), ProtocolKind::KernelTunnel);
-        assert_eq!(ovpn.engine_name(), "kernel-tunnel");
+        assert_eq!(ovpn.engine(), EngineKind::SingBox);
+        assert_eq!(ovpn.kind(), ProtocolKind::SingBox);
+        assert_eq!(ovpn.engine_name(), "sing-box");
         assert_eq!(ovpn.protocol_name(), "openvpn");
         assert!(ovpn.supports_udp());
 
@@ -576,7 +576,7 @@ mod tests {
                 prefer_dco: false,
             },
         };
-        assert!(!ovpn_tcp.supports_udp());
+        assert!(ovpn_tcp.supports_udp());
 
         let ike = Profile {
             name: "ike".into(),
