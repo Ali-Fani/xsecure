@@ -2331,3 +2331,83 @@ fn a_big_url_test_dials_a_vpn_entry_once() {
     assert_eq!(logins.load(Ordering::SeqCst), 1);
     rig.finish();
 }
+
+/// Config folders of temporary and connected engines under the service's run folder.
+fn engine_folders(state: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(state.join("run"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Every `xray.json` below the run folder.
+fn xray_configs(state: &std::path::Path) -> Vec<PathBuf> {
+    let (mut found, mut dirs) = (Vec::new(), engine_folders(state));
+    while let Some(dir) = dirs.pop() {
+        for path in std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())) {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.ends_with("xray.json") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn xray_missing() -> bool {
+    if engine_dir().join("xray.exe").is_file() {
+        return false;
+    }
+    skip_or_fail("xray.exe missing", false);
+    true
+}
+
+const XRAY_LOCAL: &str = "vless://11111111-2222-3333-4444-555555555555@127.0.0.1";
+
+#[test]
+fn switching_sidecars_leaves_only_the_running_ones_config() {
+    if !e2e_or_skip() || xray_missing() {
+        return;
+    }
+    watchdog(60);
+    let mut rig = AutoRig::new();
+    let ids = import_all(&mut rig.c, &format!("{XRAY_LOCAL}:9?type=xhttp#a\n{XRAY_LOCAL}:10?type=xhttp#b"));
+    rig.connect(&ids[0]);
+    for id in [&ids[1], &ids[0], &ids[1]] {
+        rig.switch(id);
+        let configs = xray_configs(&rig.state);
+        assert_eq!(configs.len(), 1, "exactly the running sidecar has a config: {configs:?}");
+        let port = if *id == ids[0] { "9" } else { "10" };
+        let cfg: Value = serde_json::from_slice(&std::fs::read(&configs[0]).unwrap()).unwrap();
+        assert_eq!(cfg["outbounds"][0]["settings"]["vnext"][0]["port"].to_string(), port);
+    }
+    // A switch that fails must not touch the running sidecar's files.
+    let live = xray_configs(&rig.state);
+    let bad = import_all(&mut rig.c, XRAY_REFUSED).remove(0);
+    rig.c.call("server.switch", json!({ "profile_id": bad, "flush_connections": true })).unwrap_err();
+    assert_eq!(xray_configs(&rig.state), live);
+    rig.c.call("disconnect", json!({})).unwrap();
+    assert_eq!(xray_configs(&rig.state), Vec::<PathBuf>::new(), "a plain-text config remains");
+    assert_eq!(engine_folders(&rig.state), Vec::<PathBuf>::new(), "nothing may remain after a disconnect");
+    rig.finish();
+}
+
+#[test]
+fn service_start_removes_leftover_engine_folders() {
+    let state = tmp("state");
+    let run = state.join("run");
+    for dir in ["sidecar", "sidecar-switch", "sidecar-check", "sidecar-0123", "urltest-0123", "urltest-xray-0123", "quality-0123"] {
+        let dir = run.join(dir).join("sidecar");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("xray.json"), "SECRET").unwrap();
+        std::fs::write(dir.parent().unwrap().join("config.json"), "SECRET").unwrap();
+    }
+    std::fs::write(run.join("cache.db"), "keep").unwrap();
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let _server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    assert_eq!(engine_folders(&state), Vec::<PathBuf>::new());
+    assert!(run.join("cache.db").exists());
+}

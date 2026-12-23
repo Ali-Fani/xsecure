@@ -21,7 +21,7 @@ use xsecure_ipquality::{
 
 use crate::log_warn;
 use crate::sidecar::RunningSidecar;
-use crate::supervisor::{Job as ProcessJob, RemoveDirOnDrop, TempEngine, lock_or_recover, new_job, random_hex};
+use crate::supervisor::{Job as ProcessJob, TempEngine, lock_or_recover, new_job, random_hex};
 
 /// Profiles per temporary engine instance (and at most this many Xray sidecars at once).
 const CHUNK: usize = 16;
@@ -219,15 +219,11 @@ impl Quality {
     /// The server's own Xray sidecar, whose SOCKS inbound is the probe proxy: its config has no
     /// routing rules, so everything goes to that server.
     fn start_xray(&self, profile: &Profile) -> Result<(XrayProbe, String), String> {
-        let dir = self.run_dir.join(format!("quality-{}", random_hex::<8>()?));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create quality dir: {e}"))?;
-        // The directory holds the config with the server's credentials.
-        let guard = RemoveDirOnDrop(dir.clone());
         let job = new_job()?;
         // A stopped check is noticed between servers; a start takes at most the sidecar timeout.
         let never = AtomicBool::new(false);
         // A hub of one: its probe mode goes around our TUN.
-        let sidecar = RunningSidecar::start_xray_hub(&[("probe", profile, false)], None, &self.engine_dir, &dir, &job, &never, true)
+        let sidecar = RunningSidecar::start_xray_hub(&[("probe", profile, false)], None, &self.engine_dir, &self.run_dir, &job, &never, true)
             // Engine output after the first line may quote the profile.
             .map_err(|e| e.lines().next().unwrap_or_default().trim_end_matches(':').to_string())?;
         let endpoint = sidecar.endpoint();
@@ -236,7 +232,7 @@ impl Quality {
             endpoint.password.as_deref().unwrap_or_default(),
             endpoint.port,
         );
-        Ok((XrayProbe { _sidecar: sidecar, _job: job, _dir: guard }, url))
+        Ok((XrayProbe { _sidecar: sidecar, _job: job }, url))
     }
 }
 
@@ -244,10 +240,8 @@ impl Quality {
 type ProxyUrls = Vec<(String, String)>;
 
 struct XrayProbe {
-    // Field order is drop order: the process stops before its directory is removed.
     _sidecar: RunningSidecar,
     _job: ProcessJob,
-    _dir: RemoveDirOnDrop,
 }
 
 fn proxy_url(user: &str, password: &str, port: u16) -> String {

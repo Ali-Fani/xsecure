@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -157,7 +158,7 @@ pub(crate) struct TempEngine {
     _child: KillOnDrop,
     _job: Job,
     _exe_lock: File,
-    _dir: RemoveDirOnDrop,
+    _dir: RunFolder,
 }
 
 struct KillOnDrop(Child);
@@ -169,11 +170,79 @@ impl Drop for KillOnDrop {
     }
 }
 
-pub(crate) struct RemoveDirOnDrop(pub PathBuf);
+/// Open without sharing while the folder's owner is alive, so a sweep can tell it is in use.
+const OWNER_FILE: &str = "owner.lock";
 
-impl Drop for RemoveDirOnDrop {
+/// The private folder of one engine start, removed on drop: it holds server credentials.
+pub(crate) struct RunFolder {
+    path: PathBuf,
+    lock: Option<File>,
+}
+
+impl RunFolder {
+    /// `prefix` must be one that [`sweep_run_folders`] knows.
+    pub(crate) fn create(run_dir: &Path, prefix: &str) -> Result<Self, String> {
+        let path = run_dir.join(format!("{prefix}-{}", random_hex::<8>()?));
+        std::fs::create_dir_all(&path).map_err(|e| format!("create {prefix} dir: {e}"))?;
+        let mut folder = Self { path, lock: None };
+        let lock = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(folder.path.join(OWNER_FILE));
+        folder.lock = Some(lock.map_err(|e| format!("lock {prefix} dir: {e}"))?);
+        Ok(folder)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RunFolder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(self.lock.take());
+        remove_run_folder(&self.path);
+    }
+}
+
+fn remove_files(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_files(&entry.path());
+        } else {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A helper's own child (Tor's lyrebird) may keep the folder busy for a moment after the helper is
+/// killed, so the files go first and the folder itself is retried.
+fn remove_run_folder(path: &Path) {
+    remove_files(path);
+    for attempt in 1.. {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 20 => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                log_warn!("could not remove run folder {name}: {e}; it is removed at the next service start");
+                return;
+            }
+        }
+    }
+}
+
+/// Removes engine folders that a crashed run or an older version left behind, skipping those whose
+/// owner is still running.
+pub(crate) fn sweep_run_folders(run_dir: &Path) {
+    for entry in std::fs::read_dir(run_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = name == "sidecar" || ["sidecar-", "urltest-", "quality-"].iter().any(|p| name.starts_with(p));
+        if !ours || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path().join(OWNER_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
+            _ => remove_run_folder(&entry.path()),
+        }
     }
 }
 
@@ -185,9 +254,8 @@ impl TempEngine {
         run_dir: &Path,
         config: impl FnOnce(u16, &str, &str) -> Result<serde_json::Value, String>,
     ) -> Result<Self, String> {
-        let tmp_dir = run_dir.join(format!("{prefix}-{}", random_hex::<8>()?));
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("create {prefix} dir: {e}"))?;
-        let dir = RemoveDirOnDrop(tmp_dir.clone());
+        let dir = RunFolder::create(run_dir, prefix)?;
+        let tmp_dir = dir.path().to_path_buf();
 
         let pins = EnginePins::embedded();
         let want = pins.get("sing-box", "exe_sha256").ok_or("exe_sha256 pin missing")?;
@@ -536,14 +604,10 @@ fn remove_secret_file(path: &Path) {
     }
 }
 
-/// Removes plaintext secrets from the service run dir, leaving logs, caches and rule-sets alone.
+/// Removes the main engine's plaintext secrets from the run dir, leaving logs, caches and rule-sets
+/// alone. Sidecars and temporary engines own a [`RunFolder`] instead.
 pub(crate) fn remove_run_secrets(run_dir: &Path) {
     remove_secret_file(&run_dir.join("config.json"));
-    let sidecar = run_dir.join("sidecar");
-    for name in ["xray.json", "torrc", "psiphon.json", "awg.json", "openconnect.conf"] {
-        remove_secret_file(&sidecar.join(name));
-    }
-
     let entries = match std::fs::read_dir(run_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -784,20 +848,19 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Starts and health-checks a sidecar in an isolated directory (`sidecar_run_dir`) on a fresh
-    /// loopback port without disturbing any currently running engine. Used by `server.switch` for
+    /// Starts and health-checks a sidecar in its own folder on a fresh loopback port without disturbing any currently running engine. Used by `server.switch` for
     /// atomic make-before-break sidecar switching.
     pub(crate) fn prestart_sidecar(
         profile: &Profile,
         engine_dir: &Path,
-        sidecar_run_dir: &Path,
+        run_dir: &Path,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(Arc<Job>, Arc<RunningSidecar>), String> {
         let EngineKind::Sidecar(kind) = profile.engine() else {
             return Err("target profile is not a sidecar engine".into());
         };
         let job = Arc::new(new_job()?);
-        let sidecar = Arc::new(RunningSidecar::start(profile, kind, engine_dir, sidecar_run_dir, &job, cancel)?);
+        let sidecar = Arc::new(RunningSidecar::start(profile, kind, engine_dir, run_dir, &job, cancel)?);
         Ok((job, sidecar))
     }
 
@@ -896,6 +959,8 @@ impl Supervisor {
             Err(e) if try_v6 && opts.mode == ConnectMode::Tun && e.contains("set ipv6 address") && !opts.cancel.load(Ordering::SeqCst) => {
                 log_warn!("TUN IPv6 address failed; retrying IPv4-only: {e}");
                 let tun_name = free_tun_name(&opts.cancel)?;
+                // The failed attempt stopped its sidecar and removed its config; start a new one then.
+                let pre = pre.filter(|(_, sidecar)| matches!(sidecar.try_wait(), Ok(None)));
                 Self::start_once(target, split, opts, engine_dir, run_dir, false, tun_name, pre)
             }
             r => r,
@@ -1187,12 +1252,9 @@ impl Supervisor {
         let mut failed = Vec::new();
         let mut hub = None;
         if !xray.is_empty() {
-            let tmp = run_dir.join(format!("urltest-xray-{}", random_hex::<8>()?));
-            std::fs::create_dir_all(&tmp).map_err(|e| format!("create urltest dir: {e}"))?;
-            let dir = RemoveDirOnDrop(tmp.clone());
             let job = new_job()?;
-            match RunningSidecar::start_xray_hub(&xray, bridge.as_ref().map(|(_, ep)| ep), engine_dir, &tmp, &job, &AtomicBool::new(false), true) {
-                Ok(sidecar) => hub = Some((sidecar, job, dir)),
+            match RunningSidecar::start_xray_hub(&xray, bridge.as_ref().map(|(_, ep)| ep), engine_dir, run_dir, &job, &AtomicBool::new(false), true) {
+                Ok(sidecar) => hub = Some((sidecar, job)),
                 Err(e) => log_warn!("urltest without Xray servers: {}", e.lines().next().unwrap_or_default()),
             }
         }
@@ -1609,16 +1671,8 @@ mod tests {
     fn remove_run_secrets_deletes_secrets_and_keeps_state() {
         let dir = ScratchDir::new("secrets");
         let run = &dir.0;
-        let sidecar = run.join("sidecar");
-        std::fs::create_dir_all(sidecar.join("data")).unwrap();
-
         let secrets = [
             run.join("config.json"),
-            sidecar.join("xray.json"),
-            sidecar.join("torrc"),
-            sidecar.join("psiphon.json"),
-            sidecar.join("awg.json"),
-            sidecar.join("openconnect.conf"),
             run.join("openvpn-abc.ovpn"),
             run.join("openvpn-auth-abc.txt"),
             run.join("openvpn-mgmt-abc.pw"),
@@ -1644,7 +1698,43 @@ mod tests {
         for p in &kept {
             assert!(p.exists(), "{} was removed", p.display());
         }
-        assert!(sidecar.join("data").exists());
+    }
+
+    #[test]
+    fn run_folders_are_separate_and_removed_on_drop() {
+        let dir = ScratchDir::new("run-folder");
+        let (a, b) = (RunFolder::create(&dir.0, "sidecar").unwrap(), RunFolder::create(&dir.0, "sidecar").unwrap());
+        assert_ne!(a.path(), b.path());
+        for f in [&a, &b] {
+            std::fs::create_dir(f.path().join("data")).unwrap();
+            std::fs::write(f.path().join("torrc"), "secret").unwrap();
+        }
+        let (gone, kept) = (a.path().to_path_buf(), b.path().join("torrc"));
+        drop(a);
+        assert!(!gone.exists());
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn sweep_removes_leftovers_but_not_a_live_folder() {
+        let dir = ScratchDir::new("sweep");
+        let live = RunFolder::create(&dir.0, "sidecar").unwrap();
+        std::fs::write(live.path().join("xray.json"), "secret").unwrap();
+        // What a crash leaves: the owner file exists but nobody holds it.
+        let crashed = dir.0.join("sidecar-00ff");
+        let old = dir.0.join("sidecar");
+        for d in [&crashed, &old] {
+            std::fs::create_dir_all(d.join("data")).unwrap();
+            std::fs::write(d.join("xray.json"), "secret").unwrap();
+        }
+        std::fs::write(crashed.join(OWNER_FILE), "").unwrap();
+        std::fs::create_dir(dir.0.join("ipdb")).unwrap();
+
+        sweep_run_folders(&dir.0);
+
+        assert!(live.path().join("xray.json").exists());
+        assert!(!crashed.exists() && !old.exists());
+        assert!(dir.0.join("ipdb").exists());
     }
 
     #[test]

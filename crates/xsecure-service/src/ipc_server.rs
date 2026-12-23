@@ -273,6 +273,7 @@ impl Server {
         log_info!("run dir: {}", run_dir.display());
         // Drop secrets a crashed earlier run left behind; nothing is running yet.
         crate::supervisor::remove_run_secrets(&run_dir);
+        crate::supervisor::sweep_run_folders(&run_dir);
         let auto = if cfg.runtime_mode == ipc::RuntimeMode::PrivilegedDaemon {
             let s = store.settings();
             if s.auto_connect {
@@ -2685,20 +2686,15 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
     };
 
     // Make-before-break: if the target is a sidecar, start and verify it on a fresh loopback port
-    // in an isolated directory BEFORE touching the currently running engine!
+    // in its own folder BEFORE touching the currently running engine!
     let sidecar_prof = match &new_target {
         Target::Single(prof) if matches!(prof.engine(), EngineKind::Sidecar(_)) => Some(prof),
         _ => None,
     };
     let prestarted = if let Some(new_prof) = sidecar_prof {
-        let stage_dir = sh.run_dir.join("sidecar-switch");
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        let _ = std::fs::create_dir_all(&stage_dir);
-        match Supervisor::prestart_sidecar(new_prof, &sh.engine_dir, &stage_dir, &cancel) {
-            Ok(pair) => Some((pair, stage_dir)),
+        match Supervisor::prestart_sidecar(new_prof, &sh.engine_dir, &sh.run_dir, &cancel) {
+            Ok(pair) => Some(pair),
             Err(e) => {
-                crate::supervisor::remove_run_secrets(&stage_dir);
-                let _ = std::fs::remove_dir_all(&stage_dir);
                 let scrubbed = sh.scrub(&e);
                 log_warn!("server.switch prestart failed for {}: {scrubbed}; keeping {old_id}", p.profile_id);
                 if !superseded() {
@@ -2738,14 +2734,9 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
     };
     drop(old_sessions);
 
-    let (pre_pair, stage_dir_opt) = match prestarted {
-        Some((pair, dir)) => (Some(pair), Some(dir)),
-        None => (None, None),
-    };
-
     let start_id = new_auto.as_ref().and_then(|a| a.resolved.as_ref()).map_or_else(|| p.profile_id.clone(), |r| r.id.clone());
     let live_auto = new_auto.as_ref().is_some_and(|a| a.live);
-    match Supervisor::start_with_sidecar(&new_target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, pre_pair) {
+    match Supervisor::start_with_sidecar(&new_target, &split, &start_opts, &sh.engine_dir, &sh.run_dir, prestarted) {
         Ok(new_sup) => {
             let tun_name = new_sup.tun_name().to_string();
             let mixed_port = new_sup.mixed_port();
@@ -2792,10 +2783,6 @@ fn server_switch(sh: &Shared, p: ipc::SwitchParams) -> Result<Value, String> {
             json(st)
         }
         Err(e) => {
-            if let Some(d) = stage_dir_opt {
-                crate::supervisor::remove_run_secrets(&d);
-                let _ = std::fs::remove_dir_all(&d);
-            }
             if superseded() {
                 return Err("connection cancelled".into());
             }

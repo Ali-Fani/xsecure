@@ -22,7 +22,7 @@ use xsecure_core::{
 
 use xsecure_core::sidecar::xray::build_xray_chain_hub_config;
 
-use crate::supervisor::{EnginePins, Job, free_port, hex, spawn_in_job, strip_ansi};
+use crate::supervisor::{EnginePins, Job, RunFolder, free_port, hex, spawn_in_job, strip_ansi};
 
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const MAX_SIDECAR_LINES: usize = 64;
@@ -298,6 +298,8 @@ pub struct RunningSidecar {
     command: (PathBuf, Vec<OsString>, PathBuf),
     /// Per-profile SOCKS endpoints of a shared Xray process; empty for a single-profile sidecar.
     members: BTreeMap<String, SidecarEndpoint>,
+    /// Holds the config with the credentials; removed as soon as the process is stopped.
+    folder: Mutex<Option<RunFolder>>,
 }
 
 fn launch_process(
@@ -392,7 +394,6 @@ fn is_ready(kind: Readiness, port: u16, lines: &Arc<Mutex<VecDeque<String>>>) ->
 }
 
 fn write_sidecar_files(sidecar_dir: &Path, files: &SidecarFiles) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(sidecar_dir);
     std::fs::create_dir_all(sidecar_dir.join("data")).map_err(|e| format!("create sidecar dir: {e}"))?;
     for (name, bytes) in &files.files {
         if name.is_empty() || name.contains(['/', '\\', '\0']) || name == ".." {
@@ -444,15 +445,15 @@ impl RunningSidecar {
         job: &Job,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
-        let sidecar_dir = run_dir.join("sidecar");
+        let folder = RunFolder::create(run_dir, "sidecar")?;
         let impl_box: Box<dyn Sidecar> = match kind {
             SidecarKind::Xray => Box::new(XraySidecar),
             SidecarKind::Tor => Box::new(TorSidecar),
             SidecarKind::Psiphon => Box::new(PsiphonSidecar),
             SidecarKind::AmneziaWg => Box::new(AmneziaWgSidecar),
         };
-        let spec = impl_box.build_config(profile, engine_dir, &sidecar_dir)?;
-        Self::launch(spec, sidecar_dir, BTreeMap::new(), job, cancel)
+        let spec = impl_box.build_config(profile, engine_dir, folder.path())?;
+        Self::launch(spec, folder, BTreeMap::new(), job, cancel)
     }
 
     /// One Xray process serving every profile in `profiles` on its own port. Profiles whose config
@@ -486,7 +487,8 @@ impl RunningSidecar {
             .map_err(|e| e.to_string())?;
         drop(listeners);
 
-        let check_dir = run_dir.join("sidecar-check");
+        let folder = RunFolder::create(run_dir, "sidecar")?;
+        let check_dir = folder.path().join("check");
         let config = |members: &[(&Profile, u16, bool)]| build_xray_chain_hub_config(members, &username, &password, bridge);
         let mut members: Vec<(&str, &Profile, u16, bool)> =
             profiles.iter().zip(ports).map(|(&(id, p, chained), port)| (id, p, port, chained)).collect();
@@ -521,8 +523,7 @@ impl RunningSidecar {
             udp: true,
         };
         let endpoints = members.iter().map(|&(id, _, port, _)| (id.to_string(), endpoint(port))).collect();
-        let sidecar_dir = run_dir.join("sidecar");
-        let cfg_path = sidecar_dir.join("xray.json");
+        let cfg_path = folder.path().join("xray.json");
         let spec = SidecarSpec {
             label: "xray",
             exe_path: exe_path.clone(),
@@ -534,18 +535,19 @@ impl RunningSidecar {
             readiness: Readiness::TcpConnect,
             timeout: Duration::from_secs(15),
         };
-        let mut running = Self::launch(spec, sidecar_dir, endpoints, job, cancel)?;
+        let mut running = Self::launch(spec, folder, endpoints, job, cancel)?;
         running._permit = permit;
         Ok(running)
     }
 
     fn launch(
         spec: SidecarSpec,
-        sidecar_dir: PathBuf,
+        folder: RunFolder,
         members: BTreeMap<String, SidecarEndpoint>,
         job: &Job,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
+        let sidecar_dir = folder.path().to_path_buf();
         write_sidecar_files(&sidecar_dir, &spec.files)?;
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let child = launch_process(&spec.exe_path, &spec.args, &sidecar_dir, job, spec.label, &lines)?;
@@ -559,6 +561,7 @@ impl RunningSidecar {
             lines,
             command: (spec.exe_path, spec.args, sidecar_dir),
             members,
+            folder: Mutex::new(Some(folder)),
         };
 
         let deadline = Instant::now() + spec.timeout;
@@ -623,6 +626,7 @@ impl RunningSidecar {
         let mut c = self.child.lock().unwrap();
         let _ = c.kill();
         let _ = c.wait();
+        drop(self.folder.lock().unwrap().take());
     }
 }
 
@@ -672,7 +676,50 @@ mod tests {
             .expect("missing psiphon-tunnel-core.exe must fail");
         assert!(err.contains("psiphon-tunnel-core.exe"), "{err}");
 
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "a failed start leaves nothing");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Success, failure and cancel, with a stand-in helper so no engine is needed.
+    #[test]
+    fn every_way_a_sidecar_ends_removes_its_folder() {
+        let run = std::env::temp_dir().join(format!("xsecure-sidecar-folder-{}", crate::store::new_id()));
+        let job = crate::supervisor::new_job().unwrap();
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe");
+        let start = |count: &str, port: u16, cancel: bool| {
+            let spec = SidecarSpec {
+                label: "test",
+                exe_path: ping.clone(),
+                args: ["-n", count, "127.0.0.1"].map(OsString::from).to_vec(),
+                files: SidecarFiles { files: vec![("awg.json".into(), b"secret".to_vec())] },
+                endpoint: SidecarEndpoint { port, username: None, password: None, udp: false },
+                binary_paths: vec![],
+                locks: vec![],
+                readiness: Readiness::TcpConnect,
+                timeout: Duration::from_millis(500),
+            };
+            let folder = RunFolder::create(&run, "sidecar").unwrap();
+            RunningSidecar::launch(spec, folder, BTreeMap::new(), &job, &AtomicBool::new(cancel))
+        };
+        let count = || std::fs::read_dir(&run).unwrap().count();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let wait = "30";
+
+        let (first, second) = (start(wait, open, false).unwrap(), start(wait, open, false).unwrap());
+        assert_eq!(count(), 2);
+        drop(first);
+        assert_eq!(count(), 1, "only the dropped sidecar's folder goes");
+        second.stop();
+        assert_eq!(count(), 0);
+        let closed = free_port().unwrap();
+        assert!(start("1", closed, false).is_err());
+        assert_eq!(count(), 0, "exited early");
+        assert!(start(wait, closed, false).is_err());
+        assert_eq!(count(), 0, "never ready");
+        assert!(start(wait, closed, true).is_err());
+        assert_eq!(count(), 0, "cancelled");
+        let _ = std::fs::remove_dir_all(&run);
     }
 
     #[test]
