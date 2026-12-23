@@ -76,6 +76,7 @@ describe("tabbed settings", () => {
   it("requires VPN Gate consent before refresh and adds a relay without connecting", async () => {
     const run = vi.spyOn(ipc, "vpnGateRun");
     const connect = vi.spyOn(ipc, "connect");
+    const realRun = ipc.vpnGateRun.bind(ipc);
     const initialProfiles = [...mockBackend.profiles];
     try {
       await openSettings();
@@ -88,8 +89,19 @@ describe("tabbed settings", () => {
       const refresh = await screen.findByRole("button", { name: "Refresh relays" });
       expect(run).toHaveBeenCalledExactlyOnceWith({ type: "accept_consent" });
       fireEvent.click(refresh);
-      fireEvent.click(await screen.findByRole("button", { name: "Add to Servers" }));
-      expect(await screen.findByRole("button", { name: "Added" })).toBeDisabled();
+      const add = await screen.findByRole("button", { name: "Add to Servers" });
+      expect(panel()).toHaveTextContent("1.2 MB/s");
+      expect(panel()).toHaveTextContent("01:00:00");
+      let finish = () => {};
+      const gate = new Promise<void>((resolve) => (finish = resolve));
+      run.mockImplementationOnce(async (action) => {
+        await gate;
+        await realRun(action);
+      });
+      fireEvent.click(add);
+      fireEvent.click(screen.getByTestId("nav-servers"));
+      finish();
+      expect(await screen.findByRole("button", { name: "Remove: VPN Gate d73554f47924" })).toBeInTheDocument();
       expect(run).toHaveBeenNthCalledWith(2, { type: "refresh" });
       expect(run).toHaveBeenNthCalledWith(3, { type: "add_relay", key: "192.0.2.1-443-tcp" });
       expect(connect).not.toHaveBeenCalled();

@@ -110,7 +110,7 @@ mod tests {
             error: None,
             state: ProviderState::Vpngate(vpngate::State::default()),
         };
-        let wire = json!({ "busy": true, "provider": "vpngate", "state": { "consented": false, "relays": [] } });
+        let wire = json!({ "busy": true, "provider": "vpngate", "state": { "consented": false, "truncated": false, "relays": [] } });
         assert_eq!(serde_json::to_value(&status).unwrap(), wire);
         assert_eq!(serde_json::from_value::<ProviderStatus>(wire).unwrap(), status);
         let unknown = json!({ "provider": "warp", "action": { "type": "nonsense" } });

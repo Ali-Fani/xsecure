@@ -1192,6 +1192,10 @@
               "key": {
                 "type": "string"
               },
+              "name": {
+                "default": "",
+                "type": "string"
+              },
               "ping": {
                 "format": "uint32",
                 "minimum": 0,
@@ -1257,6 +1261,10 @@
                   "$ref": "#/$defs/VpngateRelay"
                 },
                 "type": "array"
+              },
+              "truncated": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [

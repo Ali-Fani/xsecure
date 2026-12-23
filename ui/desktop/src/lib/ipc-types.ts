@@ -85,6 +85,7 @@ export type VpnGateAction = { type: "accept_consent" | "refresh" } | { type: "ad
 
 export interface VpnGateRelay {
   key: string;
+  name?: string;
   country: string;
   score: number;
   ping: number | null;
@@ -100,7 +101,7 @@ export interface VpnGateStatus {
   provider: "vpngate";
   busy: boolean;
   error?: string;
-  state: { consented: boolean; relays: VpnGateRelay[] };
+  state: { consented: boolean; truncated?: boolean; relays: VpnGateRelay[] };
 }
 
 export interface ProfileSummary {

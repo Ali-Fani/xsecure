@@ -1008,7 +1008,7 @@ export class MockIpcBackend {
     if (action.type === "refresh") {
       if (state.relays.length === 0) {
         state.relays.push({
-          key: "192.0.2.1-443-tcp", country: "JP", port: 443, tcp: true, score: 100,
+          key: "192.0.2.1-443-tcp", name: "VPN Gate d73554f47924", country: "JP", port: 443, tcp: true, score: 100,
           ping: 38, speed: 10_000_000, sessions: 12, uptime: 3_600_000, saved: false,
         });
       }
@@ -1018,7 +1018,7 @@ export class MockIpcBackend {
       const id = `vpngate-${relay.key}`;
       if (this.profiles.some((profile) => profile.id === id)) return;
       this.profiles.push({
-        id, name: "VPN Gate", server: relay.key.split("-")[0], port: relay.port,
+        id, name: relay.name ?? "VPN Gate", server: relay.key.split("-")[0], port: relay.port,
         protocol: "OpenVpn", engine: "sing-box", source: "vpngate",
       });
     }

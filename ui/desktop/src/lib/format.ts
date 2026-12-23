@@ -17,7 +17,7 @@ export function formatRate(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`;
 }
 
-export function formatDuration(totalSeconds: number): string {
+export function formatDuration(totalSeconds: number, dayUnit = "d"): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return "00:00";
   const secs = Math.floor(totalSeconds);
   const days = Math.floor(secs / 86400);
@@ -25,7 +25,7 @@ export function formatDuration(totalSeconds: number): string {
   const minutes = Math.floor((secs % 3600) / 60);
   const seconds = secs % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
-  if (days > 0) return `${days}d ${pad(hours)}:${pad(minutes)}`;
+  if (days > 0) return `${days}${dayUnit} ${pad(hours)}:${pad(minutes)}`;
   if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
   return `${pad(minutes)}:${pad(seconds)}`;
 }

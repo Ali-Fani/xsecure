@@ -19,6 +19,8 @@ pub enum Action {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     pub consented: bool,
+    #[serde(default)]
+    pub truncated: bool,
     pub relays: Vec<Relay>,
 }
 
@@ -26,6 +28,8 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Relay {
     pub key: String,
+    #[serde(default)]
+    pub name: String,
     pub country: String,
     pub score: u64,
     pub ping: Option<u32>,

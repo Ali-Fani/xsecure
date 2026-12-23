@@ -147,7 +147,7 @@ fn providers_are_listed_and_their_servers_cannot_be_read_back() {
         .to_vec();
     assert_eq!(c.call("providers.list", json!({})).unwrap(), Value::Array(want));
     let vpngate = c.call("providers.get", json!({ "provider": "vpngate" })).unwrap();
-    assert_eq!(vpngate["state"], json!({ "consented": false, "relays": [] }));
+    assert_eq!(vpngate["state"], json!({ "consented": false, "truncated": false, "relays": [] }));
     for provider in ["warp", "aether"] {
         let params = json!({ "provider": provider });
         assert!(c.call("providers.get", params.clone()).unwrap_err().contains("not available"));
@@ -2707,4 +2707,72 @@ fn engine_output_and_import_errors_do_not_leak_input() {
         assert!(!text.contains("CANARY"), "{what}: {text}");
     }
     rig.finish();
+}
+
+#[test]
+fn vpngate_import_uses_host_ownership_limits_and_entry_removal() {
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("vpngate-import");
+    let config = include_str!("fixtures/vpngate-test.ovpn");
+    let keys = ["45.67.89.123-1194-udp", "45.67.89.124-1194-udp"];
+    {
+        let mut store = Store::open(state.clone()).unwrap();
+        let profile = xsecure_core::parse_openvpn_conf(config, "Previously saved relay").unwrap();
+        for n in 1..50 {
+            store.put_provider_server("vpngate", &format!("old-{n}"), profile.clone()).unwrap();
+        }
+        let relays: Vec<_> = keys.iter().zip(["45.67.89.123", "45.67.89.124"]).map(|(key, ip)| json!({
+            "relay": {
+                "key": key, "country": "JP", "score": 1, "ping": null, "speed": 0, "sessions": 0,
+                "uptime": 0, "port": 1194, "tcp": false, "saved": false
+            },
+            "config": config.replace("45.67.89.123", ip),
+        })).collect();
+        store.set_provider_data("vpngate", json!({ "consented": true, "relays": relays })).unwrap();
+    }
+    let server = start_in(&pipe, state.clone(), engine_dir()).unwrap();
+    let handle = server.handle();
+    let worker = std::thread::spawn(move || server.run().unwrap());
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let add = |c: &mut Conn, key: &str| {
+        c.call("providers.run", json!({ "provider": "vpngate", "action": { "type": "add_relay", "key": key } })).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let result = c.call("providers.get", json!({ "provider": "vpngate" })).unwrap();
+            if result["busy"] == false {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let added = add(&mut c, keys[0]);
+    assert!(added["error"].is_null());
+    assert_eq!(added["state"]["relays"][0]["saved"], true);
+    let list = c.call("profiles.list", json!({})).unwrap();
+    let profile = list.as_array().unwrap().iter().find(|p| p["name"] == added["state"]["relays"][0]["name"]).unwrap();
+    let id = profile["id"].as_str().unwrap();
+    assert_eq!(profile["source"], "vpngate");
+    assert_eq!(profile["protocol"], "openvpn");
+    assert!(c.call("profiles.get", json!({ "id": id })).is_err());
+    let over_limit = add(&mut c, keys[1]);
+    assert_eq!(over_limit["error"], "this provider has too many servers");
+    assert_eq!(over_limit["state"]["relays"][1]["saved"], false);
+
+    c.call("chain.set_entry", json!({ "id": id })).unwrap();
+    c.call("profiles.remove", json!({ "id": id })).unwrap();
+    let status = c.call("status", json!({})).unwrap();
+    assert_eq!(status["state"], "failed");
+    assert_eq!(status["detail"], "The configured entry server is unavailable");
+    let replacement = add(&mut c, keys[1]);
+    assert!(replacement["error"].is_null());
+    assert_eq!(replacement["state"]["relays"][1]["saved"], true);
+
+    drop(c);
+    handle.stop();
+    worker.join().unwrap();
+    drop(handle);
+    std::fs::remove_dir_all(state).unwrap();
 }

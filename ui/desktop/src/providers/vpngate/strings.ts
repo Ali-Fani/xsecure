@@ -9,6 +9,7 @@ export const vpnGateStrings = {
     vpngate_busy: "VPN Gate is working…",
     vpngate_cancel: "Cancel",
     vpngate_empty: "No relays to show.",
+    vpngate_truncated: "Only the highest-ranked relays that fit are shown, with priority given to covering more countries. Country filters search this list.",
     vpngate_help: "Add a relay here, then select it on the Servers page to connect.",
     vpngate_error: "VPN Gate could not complete the request.",
     vpngate_retry: "Check status again",
@@ -24,6 +25,7 @@ export const vpnGateStrings = {
     vpngate_speed: "Reported speed",
     vpngate_sessions: "Sessions",
     vpngate_uptime: "Uptime",
+    vpngate_day_unit: "d",
   },
   fa: {
     vpngate_title: "وی‌پی‌ان گیت",
@@ -33,6 +35,7 @@ export const vpnGateStrings = {
     vpngate_busy: "وی‌پی‌ان گیت در حال انجام درخواست است…",
     vpngate_cancel: "لغو",
     vpngate_empty: "رله‌ای برای نمایش وجود ندارد.",
+    vpngate_truncated: "فقط رله‌های برتر تا سقف ظرفیت نمایش داده می‌شوند و پوشش کشورهای بیشتر اولویت دارد. فیلتر کشور فقط همین فهرست را جست‌وجو می‌کند.",
     vpngate_help: "رله‌ای را اینجا اضافه کنید و برای اتصال آن را در صفحهٔ سرورها انتخاب کنید.",
     vpngate_error: "وی‌پی‌ان گیت نتوانست درخواست را انجام دهد.",
     vpngate_retry: "بررسی دوبارهٔ وضعیت",
@@ -48,5 +51,6 @@ export const vpnGateStrings = {
     vpngate_speed: "سرعت گزارش‌شده",
     vpngate_sessions: "نشست‌ها",
     vpngate_uptime: "مدت فعال بودن",
+    vpngate_day_unit: " روز",
   },
 } as const;

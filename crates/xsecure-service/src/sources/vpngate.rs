@@ -30,6 +30,8 @@ pub(crate) struct VpnGate;
 #[serde(deny_unknown_fields)]
 struct Data {
     consented: bool,
+    #[serde(default)]
+    truncated: bool,
     relays: Vec<CachedRelay>,
 }
 
@@ -50,10 +52,12 @@ impl Source for VpnGate {
         let data: Data = cx.load()?;
         Ok(ipc::State {
             consented: data.consented,
+            truncated: data.truncated,
             relays: data
                 .relays
                 .into_iter()
                 .map(|mut item| {
+                    item.relay.name = item.name();
                     item.relay.saved = cx.server_id(&item.relay.key).is_some();
                     item.relay
                 })
@@ -110,18 +114,27 @@ fn refresh(cx: &SourceCx<'_>, root_sha256: &str) -> Result<(), SourceError> {
     if response.status != 200 {
         return Err(SourceError::Refused("VPN Gate did not return a relay list"));
     }
-    let relays = parse_list(&response.body, root_sha256)?;
+    let (relays, truncated) = parse_list(&response.body, root_sha256)?;
     cx.check_cancelled()?;
-    cx.update(|data: &mut Data| data.relays = relays)
+    cx.update(|data: &mut Data| {
+        data.relays = relays;
+        data.truncated = truncated;
+    })
 }
 
 impl CachedRelay {
+    fn name(&self) -> String {
+        // Profile names appear in usage records. Derive a stable label without a raw relay address.
+        let digest = format!("{:x}", Sha256::digest(self.relay.key.as_bytes()));
+        format!("VPN Gate {}", &digest[..12])
+    }
+
     fn profile(&self) -> Option<Profile> {
-        parse_openvpn_conf(&self.config, "VPN Gate").ok()
+        parse_openvpn_conf(&self.config, &self.name()).ok()
     }
 }
 
-fn parse_list(body: &[u8], root_sha256: &str) -> Result<Vec<CachedRelay>, SourceError> {
+fn parse_list(body: &[u8], root_sha256: &str) -> Result<(Vec<CachedRelay>, bool), SourceError> {
     if body.len() > MAX_INPUT {
         return Err(BAD_LIST);
     }
@@ -144,24 +157,28 @@ fn parse_list(body: &[u8], root_sha256: &str) -> Result<Vec<CachedRelay>, Source
     }
     relays.sort_by(|a, b| b.relay.score.cmp(&a.relay.score).then_with(|| a.relay.key.cmp(&b.relay.key)));
     let mut keys = HashSet::new();
-    // Reserve room for the enclosing object and each comma. Keep the highest ranked entries
-    // whose canonical configs fit into the provider's actual serialized storage budget.
+    relays.retain(|relay| keys.insert(relay.relay.key.clone()));
+    let count = relays.len();
+    let mut countries = HashSet::new();
+    let (first, extra): (Vec<_>, Vec<_>) =
+        relays.into_iter().partition(|relay| countries.insert(relay.relay.country.clone()));
+    // Reserve room for the enclosing object and each comma. Offer the best relay from each
+    // country first, then fill the remaining budget in score order.
     let mut bytes = 64;
     let mut bounded = Vec::new();
-    for relay in relays {
-        if !keys.insert(relay.relay.key.clone()) {
+    for relay in first.into_iter().chain(extra) {
+        let size = serde_json::to_vec(&relay).map_err(|_| BAD_LIST)?.len() + 1;
+        if bytes + size > MAX_DATA {
             continue;
         }
-        bytes += serde_json::to_vec(&relay).map_err(|_| BAD_LIST)?.len() + 1;
-        if bytes > MAX_DATA {
-            break;
-        }
+        bytes += size;
         bounded.push(relay);
         if bounded.len() == MAX_PROVIDER_SERVERS {
             break;
         }
     }
-    Ok(bounded)
+    let truncated = bounded.len() < count;
+    Ok((bounded, truncated))
 }
 
 fn parse_row(line: &str, root_sha256: &str) -> Option<CachedRelay> {
@@ -201,7 +218,19 @@ fn parse_row(line: &str, root_sha256: &str) -> Option<CachedRelay> {
     let (port, tcp, config) = canonical_config(text, ip, root_sha256)?;
     let key = format!("{ip}-{port}-{}", if tcp { "tcp" } else { "udp" });
     Some(CachedRelay {
-        relay: ipc::Relay { key, country, score, ping, speed, sessions, uptime, port, tcp, saved: false },
+        relay: ipc::Relay {
+            key,
+            name: String::new(),
+            country,
+            score,
+            ping,
+            speed,
+            sessions,
+            uptime,
+            port,
+            tcp,
+            saved: false,
+        },
         config,
     })
 }
@@ -490,6 +519,16 @@ mod tests {
         assert!(VpnGate::state(&view).unwrap().relays[0].saved);
         let servers = host.servers.borrow();
         let profile = servers.get(&key).unwrap();
+        assert!(profile.name.starts_with("VPN Gate "));
+        let other_ip = "45.67.89.124";
+        host.status.set(200);
+        *host.response.borrow_mut() = list(&[row(other_ip, "", &config(other_ip))]);
+        refresh(&cx, &root()).unwrap();
+        assert_eq!(host.puts.get(), 1, "refresh must leave saved profiles, including active and entry profiles, alone");
+        assert_ne!(
+            parse_row(&row(other_ip, "", &config(other_ip)), &root()).unwrap().profile().unwrap().name,
+            profile.name
+        );
         xsecure_core::links::validate_edit(profile).unwrap();
         let endpoint = openvpn_endpoint(profile, "proxy").unwrap();
         assert_eq!(endpoint["servers"], json!([{ "server": IP, "server_port": 443, "network": "tcp" }]));
@@ -519,6 +558,10 @@ mod tests {
     #[test]
     fn canonical_relay_passes_sing_box_check() {
         let Some(bin) = std::env::var_os("XSECURE_SINGBOX") else {
+            let required = std::env::var("XSECURE_REQUIRE_E2E").as_deref() == Ok("1")
+                || (std::env::var("CI").as_deref() == Ok("true") && std::env::var("XSECURE_E2E").as_deref() == Ok("1"));
+            assert!(!required, "required prerequisite missing in CI: XSECURE_SINGBOX not set");
+            println!("SKIP: XSECURE_SINGBOX not set (VPN Gate sing-box check skipped)");
             return;
         };
         let fixture = include_str!("../../tests/fixtures/vpngate-test.ovpn");
@@ -578,19 +621,25 @@ mod tests {
         assert!(parse_row(&format!("{ordinary}{}", "x".repeat(MAX_ROW)), &root).is_none());
         assert!(parse_list(&vec![0; MAX_INPUT + 1], &root).is_err());
         assert!(parse_list(&list(&vec![ordinary.clone(); MAX_ROWS + 1]), &root).is_err());
-        assert_eq!(parse_list(&list(&[ordinary.clone(), ordinary]), &root).unwrap().len(), 1);
+        let (relays, truncated) = parse_list(&list(&[ordinary.clone(), ordinary]), &root).unwrap();
+        assert_eq!(relays.len(), 1);
+        assert!(!truncated);
     }
 
     #[test]
     fn caps_cached_relays_by_count_and_serialized_bytes() {
-        let rows: Vec<_> = (1..=70)
+        let mut rows: Vec<_> = (1..=70)
             .map(|i| {
                 let ip = format!("45.67.89.{i}");
                 row(&ip, "", &config(&ip))
             })
             .collect();
         let pin = root();
-        assert_eq!(parse_list(&list(&rows), &pin).unwrap().len(), MAX_PROVIDER_SERVERS);
+        rows[69] = rows[69].replace(",100,", ",1,").replace(",Japan,JP,", ",United States,US,");
+        let (relays, truncated) = parse_list(&list(&rows), &pin).unwrap();
+        assert_eq!(relays.len(), MAX_PROVIDER_SERVERS);
+        assert!(truncated);
+        assert!(relays.iter().any(|relay| relay.relay.country == "US"));
 
         // A syntactically valid PEM envelope with a long body for the client cert and key.
         let mut der = vec![0x30, 0x82, 0x0b, 0x54];
@@ -610,9 +659,10 @@ mod tests {
                 row(&ip, "", &format!("{ca}</ca>{}", client.replace(DER_B64, &pem_body)))
             })
             .collect();
-        let relays = parse_list(&list(&rows), &pin).unwrap();
+        let (relays, truncated) = parse_list(&list(&rows), &pin).unwrap();
         assert!(!relays.is_empty());
         assert!(relays.len() < MAX_PROVIDER_SERVERS);
-        assert!(serde_json::to_vec(&Data { consented: true, relays }).unwrap().len() <= MAX_DATA);
+        assert!(truncated);
+        assert!(serde_json::to_vec(&Data { consented: true, truncated, relays }).unwrap().len() <= MAX_DATA);
     }
 }
