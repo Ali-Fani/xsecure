@@ -2562,7 +2562,7 @@ fn engine_output_and_import_errors_do_not_leak_input() {
         assert!(!r.to_string().to_lowercase().contains("canary"), "{r}");
     }
     let mut settings = rig.c.call("settings.get", json!({})).unwrap();
-    settings["remote_dns"] = json!("https://user:CANARYpw@dns.example/x y");
+    settings["remote_dns"] = json!("ftp://user:CANARYpw@dns.example");
     let err = rig.c.call("settings.set", settings).unwrap_err();
     assert!(!err.contains("CANARY"), "{err}");
 

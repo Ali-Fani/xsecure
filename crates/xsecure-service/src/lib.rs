@@ -10,6 +10,8 @@ pub mod log;
 pub mod platform;
 pub mod usage;
 #[cfg(windows)]
+mod engine_text;
+#[cfg(windows)]
 pub mod ipc_server;
 #[cfg(windows)]
 pub mod quality;

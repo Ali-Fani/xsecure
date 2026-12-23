@@ -28,6 +28,7 @@ use xsecure_core::singbox::{
 use xsecure_core::{EngineKind, Profile, SidecarKind, SplitMode, SplitTunnel};
 
 use crate::chain_path::PathProbe;
+use crate::engine_text::{Redactor, failure_reason};
 use crate::kernel_tunnel::{IkeV2Session, KernelTunnelState};
 use crate::netif;
 use crate::sidecar::{RunningSidecar, open_verified_exe_with};
@@ -278,14 +279,14 @@ impl TempEngine {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
-                let detail = engine_output(&lines, &tmp_dir);
+                let detail = engine_failure(&lines, &tmp_dir);
                 return Err(format!("sing-box exited early ({status}): {detail}"));
             }
             if health_ok(clash_port, &secret) {
                 break;
             }
             if Instant::now() >= deadline {
-                let detail = engine_output(&lines, &tmp_dir);
+                let detail = engine_failure(&lines, &tmp_dir);
                 return Err(format!("sing-box {prefix} health check timed out: {detail}"));
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -570,8 +571,10 @@ fn spawn_engine(exe: &Path, run_dir: &Path, job: &Job, lines: &Shared<VecDeque<S
     let mut cmd = Command::new(exe);
     cmd.args(["run", "-c"]).arg(run_dir.join("config.json")).arg("-D").arg(run_dir);
     let mut child = spawn_in_job(&mut cmd, job, "sing-box")?;
-    pump(child.stdout.take().unwrap(), lines.clone());
-    pump(child.stderr.take().unwrap(), lines.clone());
+    let config = std::fs::read(run_dir.join("config.json")).unwrap_or_default();
+    let redactor = Arc::new(Redactor::new([config.as_slice()]));
+    pump(child.stdout.take().unwrap(), lines.clone(), redactor.clone());
+    pump(child.stderr.take().unwrap(), lines.clone(), redactor);
     Ok(child)
 }
 
@@ -677,9 +680,9 @@ fn log_tail(run_dir: &Path) -> String {
     strip_ansi(&lines[lines.len().saturating_sub(20)..].join("\n"))
 }
 
-/// Everything the engine said: captured stdout/stderr plus the tail of its log file.
-fn engine_output(lines: &Shared<VecDeque<String>>, run_dir: &Path) -> String {
-    format!("{}\n--- sing-box.log (tail) ---\n{}", strip_ansi(&lines_text(lines)), log_tail(run_dir))
+/// Why the engine failed, as a fixed text: its raw output may quote the server's settings.
+fn engine_failure(lines: &Shared<VecDeque<String>>, run_dir: &Path) -> &'static str {
+    failure_reason(&format!("{}\n{}", strip_ansi(&lines_text(lines)), log_tail(run_dir)))
 }
 
 const TUN_NAME_ALT: &str = "xsecure-tun2";
@@ -702,12 +705,12 @@ fn free_tun_name(cancel: &AtomicBool) -> Result<&'static str, String> {
     Ok(TUN_NAME)
 }
 
-fn pump(src: impl Read + Send + 'static, lines: Shared<VecDeque<String>>) {
+fn pump(src: impl Read + Send + 'static, lines: Shared<VecDeque<String>>, redactor: Arc<Redactor>) {
     std::thread::spawn(move || {
         for line in BufReader::new(src).lines().map_while(Result::ok) {
             let clean = strip_ansi(&line);
             if !clean.trim().is_empty() {
-                crate::log::write_source(crate::log::Level::Info, "engine", format_args!("{clean}"));
+                crate::log::write_source(crate::log::Level::Info, "engine", format_args!("{}", redactor.line(&clean)));
             }
             let mut l = lock_or_recover(&lines);
             if l.len() >= 20 {
@@ -1220,8 +1223,8 @@ impl Supervisor {
             }
             if Instant::now() > deadline {
                 let msg = format!(
-                    "sing-box did not become healthy in {secs}s (adapter {tun_name} up: {adapter_seen}):\n{}",
-                    engine_output(&lines, run_dir)
+                    "sing-box did not become healthy in {secs}s (adapter {tun_name} up: {adapter_seen}): {}",
+                    engine_failure(&lines, run_dir)
                 );
                 sup.stop();
                 return Err(msg);
@@ -1383,8 +1386,8 @@ impl Watcher {
             if let Ok(Some(code)) = exited {
                 std::thread::sleep(Duration::from_millis(100)); // let pumps drain
                 return Some(ExitKind::SingBox(format!(
-                    "sing-box exited ({code}):\n{}",
-                    engine_output(&self.lines, &self.run_dir)
+                    "sing-box exited ({code}): {}",
+                    engine_failure(&self.lines, &self.run_dir)
                 )));
             }
             // A shared Xray serves only some group members, so it is restarted by itself.
@@ -1417,7 +1420,7 @@ impl Watcher {
                 let mut child = lock_or_recover(&self.child);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Some(ExitKind::Sidecar(format!("sidecar exited ({code}):\n{}", sc.output())));
+                return Some(ExitKind::Sidecar(format!("sidecar exited ({code}): {}", sc.failure())));
             }
         }
     }
@@ -1504,9 +1507,9 @@ impl Watcher {
                 healthy_since = Instant::now();
             } else {
                 self.set(EngineState::Failed(format!(
-                    "sing-box restart did not become healthy in {}s:\n{}",
+                    "sing-box restart did not become healthy in {}s: {}",
                     self.start_timeout.as_secs(),
-                    engine_output(&self.lines, &self.run_dir)
+                    engine_failure(&self.lines, &self.run_dir)
                 )));
                 let _ = lock_or_recover(&self.child).kill();
                 return;

@@ -44,19 +44,39 @@ impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "empty link"),
-            Self::UnknownScheme(s) => write!(f, "unknown link scheme: {s:?}"),
+            // Pasted text and parser messages can contain credentials, so neither is repeated.
+            Self::UnknownScheme(_) => write!(f, "unknown link scheme"),
             Self::BadUrl(e) => write!(f, "malformed link: {e}"),
             Self::BadPort => write!(f, "port must be 1-65535"),
             Self::Missing(what) => write!(f, "missing {what}"),
             Self::BadBase64 => write!(f, "invalid base64"),
-            Self::BadJson(e) => write!(f, "invalid JSON: {e}"),
+            Self::BadJson(_) => write!(f, "invalid JSON"),
             Self::BadValue(what) => write!(f, "invalid {what}"),
-            Self::DisallowedDirective(name) => write!(f, "openvpn directive not allowed: {name:?}"),
+            Self::DisallowedDirective(name) => fmt_disallowed_directive(name, f),
         }
     }
 }
 
 impl std::error::Error for LinkError {}
+
+/// Real OpenVPN options that xsecure refuses. Any other "directive" may be a stray line of the
+/// file, such as a password, so its name is not shown.
+const REFUSED_DIRECTIVES: &[&str] = &[
+    "askpass", "auth-user-pass", "auth-user-pass-verify", "ca", "cd", "cert", "chroot", "client-connect",
+    "client-disconnect", "config", "connection", "crl-verify", "daemon", "dev-node", "dh", "down", "down-pre", "engine",
+    "extra-certs", "http-proxy", "http-proxy-user-pass", "ipchange", "iproute", "key", "learn-address", "log",
+    "log-append", "management", "pkcs12", "plugin", "providers", "route-pre-down", "route-up", "script-security",
+    "secret", "server", "setenv", "socks-proxy", "status", "tls-auth", "tls-crypt", "tls-crypt-v2", "tls-verify", "up",
+    "up-delay", "up-restart", "writepid",
+];
+
+pub(crate) fn fmt_disallowed_directive(name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if REFUSED_DIRECTIVES.contains(&name) {
+        write!(f, "openvpn directive not allowed: {name:?}")
+    } else {
+        write!(f, "the openvpn file has a line that is not a supported directive")
+    }
+}
 
 type Res<T> = Result<T, LinkError>;
 

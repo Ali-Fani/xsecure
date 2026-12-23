@@ -157,18 +157,19 @@ impl fmt::Display for BuildError {
             Self::MissingSidecar => write!(f, "sidecar profile needs a sidecar endpoint"),
             Self::Unsupported(w) => write!(f, "unsupported: {w}"),
             Self::Empty(w) => write!(f, "empty {w}"),
-            Self::BadIp(s) => write!(f, "invalid IP or CIDR: {s:?}"),
-            Self::BadGeoName(s) => write!(f, "invalid geo name: {s:?}"),
-            Self::DisallowedDirective(s) => write!(f, "openvpn directive not allowed: {s:?}"),
-            Self::LeadingDotExact(s) => write!(f, "exact domain must not start with '.' (use a suffix rule): {s:?}"),
-            Self::BadRegex(s) => write!(f, "invalid domain regex (max 1024 chars, no look-around or backreferences): {s:?}"),
+            // The rejected value may hold credentials (a DNS URL) or be private, so it is not repeated.
+            Self::BadIp(_) => write!(f, "invalid IP or CIDR"),
+            Self::BadGeoName(_) => write!(f, "invalid geo name"),
+            Self::DisallowedDirective(s) => crate::links::fmt_disallowed_directive(s, f),
+            Self::LeadingDotExact(_) => write!(f, "exact domain must not start with '.' (use a suffix rule)"),
+            Self::BadRegex(_) => write!(f, "invalid domain regex (max 1024 chars, no look-around or backreferences)"),
             Self::TooManyRanges(n) => write!(
                 f,
                 "overlapping split-tunnel IP ranges expand to more than {n} extra routes; use fewer exceptions or narrower ranges"
             ),
-            Self::BadDnsUrl(s) => write!(f, "invalid DNS server: {s:?}"),
-            Self::BadRuleSetUrl(s) => {
-                write!(f, "invalid rule-set URL template (must be https:// and contain {{name}}): {s:?}")
+            Self::BadDnsUrl(_) => write!(f, "invalid DNS server"),
+            Self::BadRuleSetUrl(_) => {
+                write!(f, "invalid rule-set URL template (must be https:// and contain {{name}})")
             }
         }
     }

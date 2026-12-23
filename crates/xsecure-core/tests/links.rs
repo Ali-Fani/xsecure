@@ -812,3 +812,33 @@ fn every_imported_profile_survives_validate_edit_and_bad_edits_do_not() {
     }
     assert!(validate_edit(&bad).is_err());
 }
+
+#[test]
+fn error_texts_do_not_repeat_the_input() {
+    use xsecure_core::BuildError;
+    let ovpn = |line: &str| format!("client\ndev tun\nremote vpn.example 1194\n{line}\n");
+    let texts = [
+        "canary-no-scheme".to_string(),
+        "canary://secret".to_string(),
+        format!("vmess://{}", URL_SAFE_NO_PAD.encode("{\"v\": canary}")),
+        format!("vpn://{}", URL_SAFE_NO_PAD.encode("canary")),
+        ovpn("canary hunter2"),
+        ovpn("<canary>"),
+    ];
+    for text in &texts {
+        let (_, errors) = parse_many(text);
+        assert!(!errors.is_empty(), "{text}");
+        for e in errors {
+            assert!(!e.to_string().to_lowercase().contains("canary"), "{e}");
+        }
+    }
+    // A real option is still named, so the user knows what to remove.
+    assert!(parse_many(&ovpn("plugin canary.dll")).1[0].to_string().ends_with("\"plugin\""));
+    let s = || "canary".to_string();
+    for e in [
+        BuildError::BadIp(s()), BuildError::BadGeoName(s()), BuildError::BadDnsUrl(s()), BuildError::BadRuleSetUrl(s()),
+        BuildError::DisallowedDirective(s()), BuildError::LeadingDotExact(s()), BuildError::BadRegex(s()),
+    ] {
+        assert!(!e.to_string().contains("canary"), "{e}");
+    }
+}

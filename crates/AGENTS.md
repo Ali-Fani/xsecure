@@ -21,6 +21,7 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 ### `crates/xsecure-service` (privileged Windows service)
 - `src/main.rs` & `src/service_ctl.rs`: SCM service entrypoint (`run_service`, `early_stop`), `--console` / `--cleanup-killswitch` / `--killswitch-status`, and `--install` / `--start` / `--stop` / `--uninstall` / `--status`.
 - `src/sidecar.rs`: `Sidecar` trait & `RunningSidecar` supervision (`XraySidecar`, `TorSidecar`, `PsiphonSidecar`, `AmneziaWgSidecar`) with SHA-256 `FILE_SHARE_READ` locks & Job-Object capture.
+- `src/engine_text.rs`: engine output is never shown raw: errors carry a fixed reason, log lines are masked. Every engine or sidecar start owns a `RunFolder` (`supervisor.rs`), removed when it stops.
 - `src/log.rs`: 500-entry ring buffer, file logger (`service-YYYYMMDD.log`), stderr mirror in `--console`, live listener hook (drop ring lock before invoking callback).
 - `src/store.rs`: Atomic encrypted `%ProgramData%\xsecure\state.bin` (`protect`/`unprotect`), `dpapi::secure_dir` (logs Windows Event Log warning if wiping an untrusted-owner dir), `import_links` deduplication, `add_from_links` (used by `tests/store.rs`), routing/subscription/settings storage.
 - `src/bypass.rs`: server tests that go around our TUN (pinned TCP connect, `default_interface` for temporary engines). Never time an ordinary socket while the TUN is up.

@@ -22,6 +22,7 @@ use xsecure_core::{
 
 use xsecure_core::sidecar::xray::build_xray_chain_hub_config;
 
+use crate::engine_text::{Redactor, failure_reason};
 use crate::supervisor::{EnginePins, Job, RunFolder, free_port, hex, spawn_in_job, strip_ansi};
 
 const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -294,7 +295,9 @@ pub struct RunningSidecar {
     _permit: Option<crate::killswitch::ProbePermit>,
     endpoint: SidecarEndpoint,
     binary_paths: Vec<PathBuf>,
+    /// Raw output, only for the readiness check and [`RunningSidecar::failure`].
     lines: Arc<Mutex<VecDeque<String>>>,
+    redactor: Arc<Redactor>,
     command: (PathBuf, Vec<OsString>, PathBuf),
     /// Per-profile SOCKS endpoints of a shared Xray process; empty for a single-profile sidecar.
     members: BTreeMap<String, SidecarEndpoint>,
@@ -309,15 +312,16 @@ fn launch_process(
     job: &Job,
     label: &str,
     lines: &Arc<Mutex<VecDeque<String>>>,
+    redactor: &Arc<Redactor>,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args).current_dir(dir);
     let mut child = spawn_in_job(&mut cmd, job, label)?;
     if let Some(out) = child.stdout.take() {
-        pump_sidecar(out, lines.clone());
+        pump_sidecar(out, lines.clone(), redactor.clone());
     }
     if let Some(err) = child.stderr.take() {
-        pump_sidecar(err, lines.clone());
+        pump_sidecar(err, lines.clone(), redactor.clone());
     }
     Ok(child)
 }
@@ -328,7 +332,7 @@ fn xray_accepts(exe: &Path, files: &SidecarFiles, dir: &Path, job: &Job) -> bool
     let accepted = write_sidecar_files(dir, files).is_ok() && {
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let args = ["run", "-test", "-c", "xray.json"].map(OsString::from);
-        launch_process(exe, &args, dir, job, "xray", &lines).ok().is_some_and(|mut child| {
+        launch_process(exe, &args, dir, job, "xray", &lines, &redactor(files)).ok().is_some_and(|mut child| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 match child.try_wait() {
@@ -347,12 +351,16 @@ fn xray_accepts(exe: &Path, files: &SidecarFiles, dir: &Path, job: &Job) -> bool
     accepted
 }
 
-fn pump_sidecar(src: impl Read + Send + 'static, lines: Arc<Mutex<VecDeque<String>>>) {
+fn redactor(files: &SidecarFiles) -> Arc<Redactor> {
+    Arc::new(Redactor::new(files.files.iter().map(|(_, bytes)| bytes.as_slice())))
+}
+
+fn pump_sidecar(src: impl Read + Send + 'static, lines: Arc<Mutex<VecDeque<String>>>, redactor: Arc<Redactor>) {
     std::thread::spawn(move || {
         for line in BufReader::new(src).lines().map_while(Result::ok) {
             let clean = strip_ansi(&line);
             if !clean.trim().is_empty() {
-                crate::log::write_source(crate::log::Level::Info, "sidecar", format_args!("{clean}"));
+                crate::log::write_source(crate::log::Level::Info, "sidecar", format_args!("{}", redactor.line(&clean)));
             }
             let mut l = lines.lock().unwrap();
             if l.len() >= MAX_SIDECAR_LINES {
@@ -402,38 +410,6 @@ fn write_sidecar_files(sidecar_dir: &Path, files: &SidecarFiles) -> Result<(), S
         std::fs::write(sidecar_dir.join(name), bytes).map_err(|e| format!("write {name}: {e}"))?;
     }
     Ok(())
-}
-
-fn summarize_failure(raw: &str) -> String {
-    let lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && !(l.starts_with("Xray ") && l.contains("Xray, Penetrates Everything"))
-                && !l.eq_ignore_ascii_case("A unified platform for anti-censorship.")
-                && !l.contains("[Info] infra/conf/serial: Reading config:")
-        })
-        .collect();
-    let errs: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("failed to start")
-                || low.contains("error")
-                || low.contains("fatal")
-                || low.contains("panic")
-        })
-        .collect();
-    let chosen: Vec<&str> = if !errs.is_empty() {
-        errs
-    } else if lines.len() > 4 {
-        lines[lines.len() - 4..].to_vec()
-    } else {
-        lines
-    };
-    if chosen.is_empty() { raw.trim().to_string() } else { chosen.join("\n") }
 }
 
 impl RunningSidecar {
@@ -550,7 +526,8 @@ impl RunningSidecar {
         let sidecar_dir = folder.path().to_path_buf();
         write_sidecar_files(&sidecar_dir, &spec.files)?;
         let lines = Arc::new(Mutex::new(VecDeque::new()));
-        let child = launch_process(&spec.exe_path, &spec.args, &sidecar_dir, job, spec.label, &lines)?;
+        let redactor = redactor(&spec.files);
+        let child = launch_process(&spec.exe_path, &spec.args, &sidecar_dir, job, spec.label, &lines, &redactor)?;
 
         let running = Self {
             child: Mutex::new(child),
@@ -559,6 +536,7 @@ impl RunningSidecar {
             endpoint: spec.endpoint,
             binary_paths: spec.binary_paths,
             lines,
+            redactor,
             command: (spec.exe_path, spec.args, sidecar_dir),
             members,
             folder: Mutex::new(Some(folder)),
@@ -572,17 +550,17 @@ impl RunningSidecar {
             }
             if let Ok(Some(status)) = running.try_wait() {
                 std::thread::sleep(Duration::from_millis(50));
-                let detail = summarize_failure(&running.output());
-                return Err(format!("{} exited early ({status}):\n{detail}", spec.label));
+                let detail = running.failure();
+                return Err(format!("{} exited early ({status}): {detail}", spec.label));
             }
             if is_ready(spec.readiness, running.endpoint.port, &running.lines) {
                 return Ok(running);
             }
             if Instant::now() > deadline {
-                let detail = summarize_failure(&running.output());
+                let detail = running.failure();
                 running.stop();
                 return Err(format!(
-                    "{} did not become ready within {}s:\n{detail}",
+                    "{} did not become ready within {}s: {detail}",
                     spec.label,
                     spec.timeout.as_secs()
                 ));
@@ -601,7 +579,7 @@ impl RunningSidecar {
         // Checked under the lock `stop()` takes, so a stop cannot interleave.
         if !stopped.load(Ordering::SeqCst) {
             let (exe, args, dir) = &self.command;
-            *child = launch_process(exe, args, dir, job, "xray", &self.lines)?;
+            *child = launch_process(exe, args, dir, job, "xray", &self.lines, &self.redactor)?;
         }
         Ok(())
     }
@@ -618,8 +596,9 @@ impl RunningSidecar {
         self.child.lock().unwrap().try_wait()
     }
 
-    pub fn output(&self) -> String {
-        self.lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")
+    /// Why it failed, as a fixed text: the raw output may quote the server's settings.
+    pub fn failure(&self) -> &'static str {
+        failure_reason(&self.lines.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n"))
     }
 
     pub fn stop(&self) {
@@ -727,18 +706,5 @@ mod tests {
         assert!(!psiphon_notice_ready(r#"{"noticeType":"Tunnels","data":{"count":0}}"#));
         assert!(psiphon_notice_ready(r#"{"noticeType":"Tunnels","data":{"count":1}}"#));
         assert!(psiphon_notice_ready("Tunnel established"));
-    }
-
-    #[test]
-    fn summarize_failure_drops_xray_boilerplate() {
-        let raw = "\
-Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 windows/amd64)
-A unified platform for anti-censorship.
-2026/12/18 21:37:22 [Info] infra/conf/serial: Reading config: &{Name:C:\\ProgramData\\xsecure\\run\\sidecar\\xray.json Format:json}
-Failed to start: main: failed to load config files: [C:\\ProgramData\\xsecure\\run\\sidecar\\xray.json] > infra/conf: failed to build outbound config with tag proxy > infra/conf: vless without TLS or other encryption is prohibited unless the server address is a private IP or domain";
-        let sum = summarize_failure(raw);
-        assert!(!sum.contains("Penetrates Everything"));
-        assert!(!sum.contains("Reading config"));
-        assert!(sum.contains("vless without TLS or other encryption is prohibited"));
     }
 }
