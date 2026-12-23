@@ -301,7 +301,8 @@ fn canonical_config(text: &str, ip: Ipv4Addr, root_sha256: &str) -> Option<(u16,
                 _ => return None,
             };
             let closing = format!("</{tag}>");
-            let body = lines.by_ref().take_while(|line| *line != closing).collect::<Vec<_>>();
+            // Real relay configs end a block with a blank line.
+            let body = lines.by_ref().take_while(|line| *line != closing).filter(|line| !line.is_empty()).collect::<Vec<_>>();
             let (block, der) = parse_pem(&body, labels)?;
             if tag == "ca" && format!("{:x}", Sha256::digest(der)) != root_sha256 {
                 return None;
@@ -409,9 +410,9 @@ mod tests {
     fn config(ip: &str) -> String {
         format!(
             "client\r\ndev tun\r\nproto tcp\r\nremote {ip} 443\r\ncipher AES-128-CBC\r\nauth SHA1\r\n\
-            <ca>\r\n-----BEGIN CERTIFICATE-----\r\n{DER_B64}\r\n-----END CERTIFICATE-----\r\n</ca>\r\n\
-            <cert>\r\n-----BEGIN CERTIFICATE-----\r\n{DER_B64}\r\n-----END CERTIFICATE-----\r\n</cert>\r\n\
-            <key>\r\n-----BEGIN PRIVATE KEY-----\r\n{DER_B64}\r\n-----END PRIVATE KEY-----\r\n</key>\r\n"
+            <ca>\r\n-----BEGIN CERTIFICATE-----\r\n{DER_B64}\r\n-----END CERTIFICATE-----\r\n\r\n</ca>\r\n\
+            <cert>\r\n-----BEGIN CERTIFICATE-----\r\n{DER_B64}\r\n-----END CERTIFICATE-----\r\n\r\n</cert>\r\n\
+            <key>\r\n-----BEGIN PRIVATE KEY-----\r\n{DER_B64}\r\n-----END PRIVATE KEY-----\r\n\r\n</key>\r\n"
         )
     }
 
