@@ -6,6 +6,7 @@ import { WarpTab } from "./WarpTab";
 
 const warp: ProviderUi = {
   id: "warp",
+  addDescKey: "warp_add_desc",
   settingsTab: { id: "warp", group: "protocols", labelKey: "warp_tab", icon: Cloud, component: WarpTab },
 };
 

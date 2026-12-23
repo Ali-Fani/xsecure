@@ -2,6 +2,7 @@
 
 export const vpnGateStrings = {
   en: {
+    vpngate_add_desc: "Free volunteer relays that keep logs",
     vpngate_title: "VPN Gate",
     vpngate_notice: "VPN Gate logs your IP address when you fetch the relay list. If you connect, VPN Gate logs your IP address and destinations, and the volunteer relay operator logs connection addresses and packet headers.",
     vpngate_consent: "I accept this logging",
@@ -28,6 +29,7 @@ export const vpnGateStrings = {
     vpngate_day_unit: "d",
   },
   fa: {
+    vpngate_add_desc: "رله‌های رایگان داوطلبانه که گزارش ثبت می‌کنند",
     vpngate_title: "وی‌پی‌ان گیت",
     vpngate_notice: "وی‌پی‌ان گیت هنگام دریافت فهرست رله‌ها نشانی آی‌پی شما را ثبت می‌کند. در صورت اتصال، وی‌پی‌ان گیت نشانی آی‌پی شما و مقصدهایتان را ثبت می‌کند و گردانندهٔ داوطلب رله نیز نشانی‌های اتصال و سرآیند بسته‌ها را ثبت می‌کند.",
     vpngate_consent: "با این ثبت اطلاعات موافقم",

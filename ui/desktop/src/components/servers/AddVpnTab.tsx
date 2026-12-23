@@ -10,9 +10,14 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/i18n";
 import { ipc } from "@/lib/ipc";
-import { ADD_FORMS, type Draft, type ProviderId, type RegisteredAddForm } from "@/providers";
+import { ADD_FORMS, PROVIDERS, type Draft, type ProviderId, type RegisteredAddForm } from "@/providers";
 
 type Kind = "wireguard" | ProviderId | "links";
+
+/** Providers that fetch or register their own servers: their settings screen is also offered here. */
+const SOURCES = PROVIDERS.flatMap((p) =>
+  p.settingsTab?.group === "protocols" && p.addDescKey ? [{ id: p.id, tab: p.settingsTab, descKey: p.addDescKey }] : []
+);
 
 const HAS_CONTROL = /[\u0000-\u001f\u007f"\\]/;
 
@@ -53,11 +58,13 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
       desc: t(form.descKey),
       icon: form.icon,
     })),
+    ...SOURCES.map(({ id, tab, descKey }) => ({ id, label: t(tab.labelKey), desc: t(descKey), icon: tab.icon })),
     { id: "links", label: t("addvpn_links"), desc: t("addvpn_links_desc"), icon: Plus },
   ];
 
   const activeForm = ADD_FORMS.find((form) => form.id === kind);
   const ActiveFields = activeForm?.Fields;
+  const SourcePanel = SOURCES.find((source) => source.id === kind)?.tab.component;
 
   const importText = async () => {
     setBusy(true);
@@ -163,7 +170,7 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
           e.target.value = "";
         }}
       />
-      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         {tiles.map((tile) => {
           const Icon = tile.icon;
           const active = kind === tile.id;
@@ -186,7 +193,13 @@ export function AddVpnTab({ onImportText, onCustomAdded, onPasteClipboard }: Pro
         })}
       </div>
 
-      <Card>
+      {SourcePanel && (
+        <div className="space-y-4">
+          <SourcePanel />
+        </div>
+      )}
+
+      <Card className={SourcePanel ? "hidden" : undefined}>
         <CardContent className="p-5 space-y-4">
           {kind === "wireguard" && (
             <div

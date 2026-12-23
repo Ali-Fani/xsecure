@@ -110,10 +110,12 @@ describe("Add VPN tab", () => {
       "addvpn-tile-tor",
       "addvpn-tile-openconnect",
       "addvpn-tile-ikev2",
+      "addvpn-tile-warp",
+      "addvpn-tile-vpngate",
       "addvpn-tile-links",
     ]);
     expect(screen.getByTestId("addvpn-tile-wireguard")).toHaveAttribute("aria-pressed", "true");
-    for (const hidden of ["psiphon", "warp", "vpngate", "aether", "dnstt"]) {
+    for (const hidden of ["psiphon", "aether", "dnstt"]) {
       expect(screen.queryByTestId(`addvpn-tile-${hidden}`)).not.toBeInTheDocument();
     }
   });

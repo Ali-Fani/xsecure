@@ -6,6 +6,7 @@ import { VpnGateTab } from "./VpnGateTab";
 
 const vpngate: ProviderUi = {
   id: "vpngate",
+  addDescKey: "vpngate_add_desc",
   settingsTab: {
     id: "vpngate",
     group: "protocols",

@@ -50,6 +50,21 @@ describe("WARP settings", () => {
     expect(await screen.findByTestId("warp-outer")).toBeInTheDocument();
   });
 
+  it("remembers that the terms were accepted and shows the data allowance", async () => {
+    let card = await openWarp();
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(within(card).getByRole("button", { name: "Register with Cloudflare" }));
+    expect(await within(card).findByTestId("warp-main-data")).toBeInTheDocument();
+
+    // Removing the identity must not ask again, even after the page is rebuilt.
+    fireEvent.click(within(card).getByRole("button", { name: "Remove" }));
+    cleanup();
+    card = await openWarp();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.getByText("You accepted Cloudflare's terms.")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Register with Cloudflare" })).toBeEnabled();
+  });
+
   it("imports the user's identity and clears the pasted key", async () => {
     const card = await openWarp();
     const box = within(card).getByRole("textbox");

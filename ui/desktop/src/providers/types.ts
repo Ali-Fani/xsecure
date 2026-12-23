@@ -31,5 +31,7 @@ export interface ProviderUi {
   id: ProviderId;
   addServer?: AddForm;
   settingsTab?: SettingsTab;
+  /** Also offers the settings screen as a card on Add VPN, with this description. */
+  addDescKey?: TranslationKey;
   profileFields?: Record<string, Field[]>;
 }

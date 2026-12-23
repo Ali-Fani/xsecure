@@ -3,6 +3,13 @@
 export const warpStrings = {
   en: {
     warp_tab: "WARP",
+    warp_add_desc: "Register with Cloudflare or use your own config",
+    warp_terms_accepted: "You accepted Cloudflare's terms.",
+    warp_data_left: "WARP+ data left",
+    warp_data_unlimited: "WARP+ data: unlimited",
+    warp_data_none: "Cloudflare reports no WARP+ data allowance for this identity.",
+    warp_import_hint:
+      "Optional. If you already have a WARP config (made by another app or tool, or on another network because Cloudflare is blocked here), paste it to use those keys instead of registering. It replaces the identity above. Its plan and licence cannot be managed here.",
     warp_title: "Cloudflare WARP",
     warp_desc:
       "Adds Cloudflare WARP as a WireGuard server. Cloudflare is contacted only when you ask. Cloudflare has not endorsed this app.",
@@ -55,6 +62,13 @@ export const warpStrings = {
   },
   fa: {
     warp_tab: "WARP",
+    warp_add_desc: "ثبت‌نام در Cloudflare یا استفاده از پیکربندی خودتان",
+    warp_terms_accepted: "شرایط Cloudflare را پذیرفته‌اید.",
+    warp_data_left: "حجم باقی‌مانده WARP+‎",
+    warp_data_unlimited: "حجم WARP+‎: نامحدود",
+    warp_data_none: "Cloudflare برای این هویت حجمی برای WARP+‎ گزارش نمی‌کند.",
+    warp_import_hint:
+      "اختیاری. اگر از قبل پیکربندی WARP دارید (ساخته‌شده با برنامه یا ابزار دیگر، یا روی شبکه‌ای دیگر چون Cloudflare اینجا مسدود است)، آن را بچسبانید تا به‌جای ثبت‌نام از همان کلیدها استفاده شود. جایگزین هویت بالا می‌شود. طرح و مجوز آن از اینجا مدیریت نمی‌شود.",
     warp_title: "Cloudflare WARP",
     warp_desc:
       "Cloudflare WARP را به‌عنوان یک سرور WireGuard اضافه می‌کند. فقط وقتی شما بخواهید با Cloudflare تماس گرفته می‌شود. Cloudflare این برنامه را تأیید نکرده است.",

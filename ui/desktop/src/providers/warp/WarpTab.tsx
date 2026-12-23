@@ -9,12 +9,22 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/i18n";
+import { formatBytes } from "@/lib/format";
 import { ipc } from "@/lib/ipc";
 import type { ProviderStatus, WarpAction, WarpIdentity, WarpOptions, WarpState } from "@/lib/ipc-types";
 import { useApp } from "@/state/app-state";
 
 const TERMS_URL = "https://www.cloudflare.com/application/terms/";
 const POLL_MS = 500;
+const TERMS_KEY = "xsecure.warp.terms";
+
+function recallTerms(): boolean {
+  try {
+    return window.localStorage.getItem(TERMS_KEY) === "accepted";
+  } catch {
+    return false;
+  }
+}
 
 type Run = (action: WarpAction) => Promise<void>;
 
@@ -24,7 +34,8 @@ export function WarpTab() {
   const { refreshProfiles } = useApp();
   const [status, setStatus] = useState<ProviderStatus<WarpState> | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [accepted, setAccepted] = useState(false);
+  const [ticked, setTicked] = useState(false);
+  const [remembered, setRemembered] = useState(recallTerms);
   const timer = useRef<number | undefined>(undefined);
   const mounted = useRef(true);
 
@@ -52,6 +63,14 @@ export function WarpTab() {
 
   const run: Run = async (action) => {
     setFailure(null);
+    if (action.type === "register") {
+      setRemembered(true);
+      try {
+        window.localStorage.setItem(TERMS_KEY, "accepted");
+      } catch {
+        // The box is then shown again next time.
+      }
+    }
     try {
       await ipc.warpRun(action);
       await poll();
@@ -63,6 +82,9 @@ export function WarpTab() {
   const busy = status?.busy ?? true;
   const state = status?.state;
   const error = failure ?? status?.error;
+  // A registered identity proves the terms were accepted, also when local storage was cleared.
+  const agreed = remembered || state?.main?.origin === "registered" || state?.outer?.origin === "registered";
+  const accepted = agreed || ticked;
 
   return (
     <>
@@ -76,8 +98,14 @@ export function WarpTab() {
             {t("warp_shared_note")}
           </p>
           <div className="flex items-center gap-2">
-            <Checkbox id="warp-terms" checked={accepted} onCheckedChange={(v) => setAccepted(v === true)} />
-            <Label htmlFor="warp-terms">{t("warp_terms")}</Label>
+            {agreed ? (
+              <span>{t("warp_terms_accepted")}</span>
+            ) : (
+              <>
+                <Checkbox id="warp-terms" checked={ticked} onCheckedChange={(v) => setTicked(v === true)} />
+                <Label htmlFor="warp-terms">{t("warp_terms")}</Label>
+              </>
+            )}
             <Button variant="link" size="sm" onClick={() => window.open(TERMS_URL, "_blank", "noopener,noreferrer")}>
               {t("warp_terms_link")}
             </Button>
@@ -156,6 +184,17 @@ function IdentityCard({
                 {t("warp_plan")}: <span dir="ltr">{identity.warp_plus ? "WARP+" : identity.account_type}</span>
               </p>
             )}
+            {identity.origin === "registered" && identity.account_type && (
+              <p className="text-muted-foreground" data-testid={`${id}-data`}>
+                {identity.premium_data ? (
+                  <>
+                    {t("warp_data_left")}: <bdi dir="ltr">{formatBytes(identity.premium_data)}</bdi>
+                  </>
+                ) : (
+                  t(identity.account_type === "unlimited" ? "warp_data_unlimited" : "warp_data_none")
+                )}
+              </p>
+            )}
             <p className="text-muted-foreground" dir="ltr">
               {identity.endpoint}
             </p>
@@ -184,6 +223,7 @@ function IdentityCard({
 
         <div className="space-y-1.5">
           <Label htmlFor={`${id}-import`}>{t("warp_import_label")}</Label>
+          <p className="text-xs text-muted-foreground">{t("warp_import_hint")}</p>
           <Textarea
             id={`${id}-import`}
             value={text}
