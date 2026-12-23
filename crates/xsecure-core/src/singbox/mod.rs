@@ -13,12 +13,12 @@ use serde_json::{Map, Value, json};
 use url::{Host, Url};
 
 use crate::carve::{Carved, carve};
-use crate::profile::{Profile, Protocol, Transport};
-use crate::protocol::{EngineKind, ProtocolKind, SidecarKind};
+use crate::profile::Profile;
+use crate::protocol::ProtocolKind;
+use crate::protocols::{Dial, ExitContext, Hop, Native, driver};
 use crate::split_tunnel::{AppMatch, DomainMatch, RouteTarget, RuleGroup, SplitMode, SplitTunnel, active_groups};
 
 pub(crate) mod outbound;
-use outbound::Proxy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectMode {
@@ -490,7 +490,7 @@ fn rule_reject_udp(mut fields: Value) -> Value {
 
 fn build_with_proxies(
     server_hosts: &[&str],
-    proxies: Vec<Proxy>,
+    proxies: Vec<Native>,
     split: &SplitTunnel,
     opts: &BuildOptions,
     udp_proxy: bool,
@@ -500,7 +500,7 @@ fn build_with_proxies(
 
 fn build_with_chain_dns(
     server_hosts: &[&str],
-    proxies: Vec<Proxy>,
+    proxies: Vec<Native>,
     split: &SplitTunnel,
     opts: &BuildOptions,
     udp_proxy: bool,
@@ -778,8 +778,8 @@ fn build_with_chain_dns(
     let mut endpoints = Vec::new();
     for proxy in proxies {
         match proxy {
-            Proxy::Outbound(o) => outbounds.push(o),
-            Proxy::Endpoint(e) => endpoints.push(e),
+            Native::Outbound(o) => outbounds.push(o),
+            Native::Endpoint(e) => endpoints.push(e),
         }
     }
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
@@ -835,12 +835,12 @@ fn group_member(
     profile: &Profile,
     tag: &str,
     sidecars: &BTreeMap<String, SidecarEndpoint>,
-) -> Result<Proxy, BuildError> {
+) -> Result<Native, BuildError> {
     match profile.kind() {
-        ProtocolKind::SingBox => outbound::build_tagged(profile, tag),
+        ProtocolKind::SingBox => driver(&profile.protocol).native(profile, tag),
         ProtocolKind::Sidecar => {
             let s = sidecars.get(id).ok_or(BuildError::NotSingBox)?;
-            Ok(Proxy::Outbound(sidecar_outbound(s, tag, s.udp && profile.supports_udp())))
+            Ok(Native::Outbound(sidecar_outbound(s, tag, s.udp && profile.supports_udp())))
         }
         ProtocolKind::KernelTunnel => Err(BuildError::NotSingBox),
     }
@@ -849,32 +849,23 @@ fn group_member(
 /// Whether clients can send UDP through this pair. SOCKS5 and non-multiplexed
 /// Shadowsocks need UDP on their outer dialer to relay UDP traffic.
 pub fn chain_supports_udp(exit: &Profile, first: &Profile) -> bool {
-    exit.supports_udp()
-        && (first.supports_udp()
-            || !matches!(exit.protocol, Protocol::Socks { .. } | Protocol::Shadowsocks { mux: false, .. }))
+    let facts = driver(&exit.protocol).facts(exit);
+    facts.udp && (first.supports_udp() || !facts.udp_needs_udp_path)
 }
 
 /// Check one hop independently, without including profile data in errors.
 pub fn validate_chain_hop(profile: &Profile, entry: bool) -> Result<(), BuildError> {
-    let unsupported = |reason| Err(BuildError::Unsupported(reason));
-    match profile.engine() {
-        EngineKind::KernelTunnel => unsupported(if entry {
-            "Chaining through a Windows IKEv2 connection is unavailable"
-        } else {
-            "Windows dials IKEv2 itself; it cannot be a chained exit"
-        }),
-        EngineKind::Sidecar(SidecarKind::Tor) => unsupported("Tor cannot be used in a two-hop connection"),
-        EngineKind::Sidecar(SidecarKind::Psiphon) => unsupported("Psiphon cannot be used in a two-hop connection"),
-        EngineKind::Sidecar(SidecarKind::AmneziaWg) => unsupported("AmneziaWG cannot be used in a two-hop connection"),
-        EngineKind::Sidecar(SidecarKind::Xray) => {
+    let codec = driver(&profile.protocol);
+    let facts = codec.facts(profile);
+    match if entry { facts.entry } else { facts.exit } {
+        Hop::Disabled(reason) => Err(BuildError::Unsupported(reason)),
+        Hop::XrayBridge => {
             crate::sidecar::build_xray_config(profile, 1, "user", "password")
                 .map(|_| ())
                 .map_err(|_| BuildError::Unsupported("This Xray server has unsupported settings"))
         }
-        EngineKind::SingBox if matches!(profile.protocol, Protocol::ShadowTls { .. }) => {
-            unsupported("ShadowTLS cannot be used in a two-hop connection")
-        }
-        EngineKind::SingBox => outbound::build_tagged(profile, "hop")
+        Hop::Native => codec
+            .native(profile, "hop")
             .map(|_| ())
             .map_err(|_| BuildError::Unsupported("This server has unsupported protocol settings")),
     }
@@ -884,14 +875,13 @@ pub fn validate_chain_hop(profile: &Profile, entry: bool) -> Result<(), BuildErr
 pub fn validate_chain(exit: &Profile, first: &Profile) -> Result<(), BuildError> {
     validate_chain_hop(first, true)?;
     validate_chain_hop(exit, false)?;
-    let needs_udp = matches!(
-        exit.protocol,
-        Protocol::Hysteria { .. } | Protocol::Hysteria2 { .. } | Protocol::Tuic { .. } | Protocol::WireGuard { .. }
-    ) || match exit.engine() {
-        EngineKind::Sidecar(SidecarKind::Xray) => xray_transport_needs_udp(exit),
-        _ => {
-            let proxy = outbound::build_tagged(exit, "exit")?;
-            proxy.value()["transport"]["type"] == "quic" || proxy.value()["servers"]
+    let codec = driver(&exit.protocol);
+    let needs_udp = match codec.facts(exit).dial {
+        Dial::Stream => false,
+        Dial::NeedsUdp => true,
+        Dial::InspectNative => {
+            let native = codec.native(exit, "exit")?;
+            native.value()["transport"]["type"] == "quic" || native.value()["servers"]
                 .as_array().is_some_and(|servers| servers.iter().any(|s| s["network"] == "udp"))
         }
     };
@@ -901,40 +891,11 @@ pub fn validate_chain(exit: &Profile, first: &Profile) -> Result<(), BuildError>
     Ok(())
 }
 
-pub(crate) fn xray_transport_needs_udp(profile: &Profile) -> bool {
-    let (transport, security) = match &profile.protocol {
-        Protocol::Vless { transport, security, .. }
-        | Protocol::Vmess { transport, security, .. }
-        | Protocol::Trojan { transport, security, .. } => (transport, security),
-        _ => return false,
-    };
-    match transport {
-        Transport::Quic => true,
-        Transport::Xhttp { extra, .. } => {
-            matches!(security, crate::profile::Security::Tls { alpn, .. } if alpn.as_slice() == ["h3"])
-                || extra.as_ref().is_some_and(|v| v["downloadSettings"]["tlsSettings"]["alpn"] == json!(["h3"]))
-        }
-        _ => false,
-    }
-}
-
-fn native_hosts<'a>(profile: &'a Profile, proxy: &'a Proxy) -> Vec<&'a str> {
-    if matches!(profile.protocol, Protocol::OpenVpn { .. }) {
-        return proxy.value()["servers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["server"].as_str())
-            .collect();
-    }
-    vec![profile.server.as_str()]
-}
-
 fn configure_chain_exit(
     exit: &Profile,
     first: &Profile,
-    exit_proxy: &mut Proxy,
-    first_proxy: &Proxy,
+    exit_proxy: &mut Native,
+    first_proxy: &Native,
     first_tag: &str,
     remote_dns: &str,
     dns: &mut Vec<Value>,
@@ -944,20 +905,14 @@ fn configure_chain_exit(
     if exit.kind() == ProtocolKind::SingBox {
         let config = exit_proxy.value_mut();
         config["detour"] = json!(first_tag);
-        if matches!(exit.protocol, Protocol::OpenConnect { .. }) {
-            config["no_udp"] = json!(true);
-        }
-        if !chain_supports_udp(exit, first)
-            && matches!(exit.protocol, Protocol::Socks { .. } | Protocol::Shadowsocks { .. })
-        {
-            config["network"] = json!("tcp");
-        }
+        let context = ExitContext { effective_udp: chain_supports_udp(exit, first) };
+        driver(&exit.protocol).behind_entry(config, context);
     }
     // IP tunnel endpoints resolve hostnames themselves. Use an explicit resolver
     // reached through the first hop so they never need to resolve the exit locally.
     if exit.kind() == ProtocolKind::SingBox
-        && (matches!(exit_proxy, Proxy::Endpoint(_)) || matches!(first_proxy, Proxy::Endpoint(_)))
-        && native_hosts(exit, exit_proxy).iter().any(|h| h.parse::<IpAddr>().is_err())
+        && (matches!(exit_proxy, Native::Endpoint(_)) || matches!(first_proxy, Native::Endpoint(_)))
+        && driver(&exit.protocol).upstream_hosts(exit, Some(exit_proxy)).iter().any(|h| h.parse::<IpAddr>().is_err())
     {
         let dns_tag = format!("dns-{first_tag}");
         if !dns.iter().any(|s| s["tag"] == dns_tag) {
@@ -968,17 +923,13 @@ fn configure_chain_exit(
     Ok(())
 }
 
-fn direct_hosts(profile: &Profile, proxy: &Proxy) -> Vec<String> {
-    let hosts = if profile.kind() == ProtocolKind::Sidecar {
-        sidecar_direct_hosts(profile)
-    } else {
-        native_hosts(profile, proxy)
-    };
-    hosts.into_iter().map(str::to_string).collect()
+fn direct_hosts(profile: &Profile, proxy: &Native) -> Vec<String> {
+    let native = (profile.kind() == ProtocolKind::SingBox).then_some(proxy);
+    driver(&profile.protocol).upstream_hosts(profile, native).into_iter().map(str::to_string).collect()
 }
 
 struct GroupProxies {
-    proxies: Vec<Proxy>,
+    proxies: Vec<Native>,
     member_tags: Vec<String>,
     direct_hosts: Vec<String>,
     dns: Vec<Value>,
@@ -1016,7 +967,7 @@ fn build_group_members(
             chain_supports_udp(p, &hop.profile)
         } else {
             if p.kind() == ProtocolKind::Sidecar {
-                group.direct_hosts.extend(sidecar_direct_hosts(p).into_iter().map(str::to_string));
+                group.direct_hosts.extend(driver(&p.protocol).upstream_hosts(p, None).into_iter().map(str::to_string));
             } else {
                 group.direct_hosts.push(p.server.clone());
             }
@@ -1034,33 +985,6 @@ fn build_group_members(
     Ok(group)
 }
 
-/// Direct hosts that a sidecar connects to upstream (keeps Windows DNS Client lookups & sockets loop-free).
-pub(crate) fn sidecar_direct_hosts(profile: &Profile) -> Vec<&str> {
-    if matches!(&profile.protocol, Protocol::Tor { .. } | Protocol::Psiphon { .. }) {
-        return Vec::new();
-    }
-    let mut hosts = Vec::new();
-    if !profile.server.is_empty() {
-        hosts.push(profile.server.as_str());
-    }
-    let tr = match &profile.protocol {
-        Protocol::Vless { transport, .. } | Protocol::Vmess { transport, .. } | Protocol::Trojan { transport, .. } => {
-            Some(transport)
-        }
-        _ => None,
-    };
-    if let Some(Transport::Xhttp { extra: Some(extra), .. }) = tr
-        && let Some(addr) = extra
-            .get("downloadSettings")
-            .and_then(|d| d.get("address"))
-            .and_then(|a| a.as_str())
-        && !addr.is_empty()
-    {
-        hosts.push(addr);
-    }
-    hosts
-}
-
 pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions) -> Result<Value, BuildError> {
     let sidecar = profile.kind() == ProtocolKind::Sidecar;
     let mut udp_proxy = profile.supports_udp();
@@ -1069,11 +993,11 @@ pub fn build_config(profile: &Profile, split: &SplitTunnel, opts: &BuildOptions)
         ProtocolKind::Sidecar => {
             let s = opts.sidecar.as_ref().ok_or(BuildError::MissingSidecar)?;
             udp_proxy = udp_proxy && s.udp;
-            Proxy::Outbound(sidecar_outbound(s, "proxy", udp_proxy))
+            Native::Outbound(sidecar_outbound(s, "proxy", udp_proxy))
         }
-        ProtocolKind::SingBox => outbound::build(profile)?,
+        ProtocolKind::SingBox => driver(&profile.protocol).native(profile, "proxy")?,
     };
-    let servers = if sidecar { sidecar_direct_hosts(profile) } else { vec![profile.server.as_str()] };
+    let servers = if sidecar { driver(&profile.protocol).upstream_hosts(profile, None) } else { vec![profile.server.as_str()] };
     build_with_proxies(&servers, vec![proxy], split, opts, udp_proxy)
 }
 
@@ -1085,8 +1009,8 @@ pub fn build_config_via(
     opts: &BuildOptions,
 ) -> Result<Value, BuildError> {
     let mut dns = Vec::new();
-    let mut exit_proxy = outbound::build_tagged(exit, "proxy")?;
-    let first_proxy = outbound::build_tagged(first, "via")?;
+    let mut exit_proxy = driver(&exit.protocol).native(exit, "proxy")?;
+    let first_proxy = driver(&first.protocol).native(first, "via")?;
     configure_chain_exit(exit, first, &mut exit_proxy, &first_proxy, "via", &opts.remote_dns, &mut dns)?;
     let direct = direct_hosts(first, &first_proxy);
     let hosts: Vec<&str> = direct.iter().map(String::as_str).collect();
@@ -1106,7 +1030,7 @@ pub fn build_link_config(
     opts: &BuildOptions,
 ) -> Result<Value, BuildError> {
     non_empty(interface, "link interface")?;
-    let proxy = Proxy::Outbound(json!({"type": "direct", "tag": "proxy", "bind_interface": interface}));
+    let proxy = Native::Outbound(json!({"type": "direct", "tag": "proxy", "bind_interface": interface}));
     let mut cfg = build_with_proxies(&[server], vec![proxy], split, opts, true)?;
     let excluded: Vec<String> = server_ips
         .iter()
@@ -1140,13 +1064,13 @@ pub fn build_group_config(profiles: &[&Profile], split: &SplitTunnel, opts: &Bui
             return Err(BuildError::NotSingBox);
         }
         let tag = format!("node-{i}");
-        proxies.push(outbound::build_tagged(p, &tag)?);
+        proxies.push(driver(&p.protocol).native(p, &tag)?);
         member_tags.push(tag);
         servers.push(p.server.as_str());
     }
     proxies.insert(
         0,
-        Proxy::Outbound(json!({
+        Native::Outbound(json!({
             "type": "urltest",
             "tag": "proxy",
             "outbounds": member_tags,
@@ -1190,7 +1114,7 @@ pub fn build_selector_config_with(
     let mut group = build_group_members(profiles, sidecars, entry, &opts.remote_dns)?;
     group.proxies.insert(
         0,
-        Proxy::Outbound(json!({
+        Native::Outbound(json!({
             "type": "selector",
             "tag": "proxy",
             "outbounds": group.member_tags,
@@ -1246,8 +1170,8 @@ pub fn build_urltest_config_with_via(
     dns.extend(group.dns);
     for proxy in group.proxies {
         match proxy {
-            Proxy::Outbound(o) => outbounds.push(o),
-            Proxy::Endpoint(e) => endpoints.push(e),
+            Native::Outbound(o) => outbounds.push(o),
+            Native::Endpoint(e) => endpoints.push(e),
         }
     }
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
@@ -1338,7 +1262,7 @@ pub fn build_probe_config(
         servers.push(dns_server(remote_dns, &dns, Some(&out))?);
         dns_rules.push(json!({"inbound": [inbound], "action": "route", "server": dns}));
         // A WireGuard endpoint carries IP packets, so names are resolved here, through its own tunnel.
-        if matches!(outbound::build_tagged(t.profile, &out)?, Proxy::Endpoint(_)) {
+        if matches!(driver(&t.profile.protocol).native(t.profile, &out)?, Native::Endpoint(_)) {
             rules.push(json!({"inbound": [inbound], "action": "resolve", "server": dns}));
         }
         rules.push(json!({"inbound": [inbound], "action": "route", "outbound": out}));

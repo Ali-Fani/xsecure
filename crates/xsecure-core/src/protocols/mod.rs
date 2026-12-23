@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Pure protocol contracts. The registry stays private until the parallel ports agree.
+//! One driver per protocol, and the private registry that picks it.
 
-use crate::links::validate_edit;
-use crate::singbox::{outbound, sidecar_direct_hosts, xray_transport_needs_udp};
-use crate::{
-    BuildError, EngineKind, LinkError, Profile, Protocol, SidecarKind, parse_link, to_link,
-};
+use crate::{BuildError, EngineKind, LinkError, Profile, Protocol};
 use serde_json::{Map, Value, json};
 
 mod ikev2;
@@ -64,6 +60,20 @@ pub(crate) enum Native {
     Endpoint(Value),
 }
 
+impl Native {
+    pub(crate) fn value(&self) -> &Value {
+        match self {
+            Self::Outbound(v) | Self::Endpoint(v) => v,
+        }
+    }
+
+    pub(crate) fn value_mut(&mut self) -> &mut Value {
+        match self {
+            Self::Outbound(v) | Self::Endpoint(v) => v,
+        }
+    }
+}
+
 pub(crate) struct ExitContext {
     pub effective_udp: bool,
 }
@@ -82,6 +92,7 @@ pub(crate) trait Driver: Sync {
 
 // Names only until the tolerant reader ships and the real payloads are specified.
 // No serde tags, accepted schemes, engine selection or fallback driver.
+#[allow(dead_code)]
 pub(crate) enum Reserved {
     Aether,
     Dnstt,
@@ -265,125 +276,4 @@ fn server_hosts<'a>(profile: &'a Profile, native: Option<&Native>) -> Vec<&'a st
 #[cold]
 fn mismatch(name: &'static str) -> ! {
     unreachable!("{name} driver received another protocol")
-}
-
-struct Legacy {
-    name: &'static str,
-    schemes: &'static [&'static str],
-}
-
-impl Driver for Legacy {
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn schemes(&self) -> &'static [&'static str] {
-        self.schemes
-    }
-
-    fn parse(&self, input: LinkInput<'_>) -> Result<Profile, LinkError> {
-        parse_link(input.full)
-    }
-
-    fn export(&self, profile: &Profile) -> String {
-        to_link(profile)
-    }
-
-    fn check_edit(&self, profile: &Profile) -> Result<Profile, LinkError> {
-        validate_edit(profile)
-    }
-
-    fn facts(&self, profile: &Profile) -> Facts {
-        let engine = profile.engine();
-        let entry = match engine {
-            EngineKind::KernelTunnel => {
-                Hop::Disabled("Chaining through a Windows IKEv2 connection is unavailable")
-            }
-            EngineKind::Sidecar(SidecarKind::Tor) => {
-                Hop::Disabled("Tor cannot be used in a two-hop connection")
-            }
-            EngineKind::Sidecar(SidecarKind::Psiphon) => {
-                Hop::Disabled("Psiphon cannot be used in a two-hop connection")
-            }
-            EngineKind::Sidecar(SidecarKind::AmneziaWg) => {
-                Hop::Disabled("AmneziaWG cannot be used in a two-hop connection")
-            }
-            EngineKind::Sidecar(SidecarKind::Xray) => Hop::XrayBridge,
-            EngineKind::SingBox if matches!(profile.protocol, Protocol::ShadowTls { .. }) => {
-                Hop::Disabled("ShadowTLS cannot be used in a two-hop connection")
-            }
-            EngineKind::SingBox => Hop::Native,
-        };
-        let exit = if engine == EngineKind::KernelTunnel {
-            Hop::Disabled("Windows dials IKEv2 itself; it cannot be a chained exit")
-        } else {
-            entry
-        };
-        let dial = match exit {
-            Hop::Disabled(_) => Dial::Stream,
-            Hop::XrayBridge if xray_transport_needs_udp(profile) => Dial::NeedsUdp,
-            Hop::XrayBridge => Dial::Stream,
-            Hop::Native
-                if matches!(
-                    profile.protocol,
-                    Protocol::Hysteria { .. }
-                        | Protocol::Hysteria2 { .. }
-                        | Protocol::Tuic { .. }
-                        | Protocol::WireGuard { .. }
-                ) =>
-            {
-                Dial::NeedsUdp
-            }
-            Hop::Native => Dial::InspectNative,
-        };
-        Facts {
-            engine,
-            udp: profile.supports_udp(),
-            udp_needs_udp_path: matches!(
-                profile.protocol,
-                Protocol::Socks { .. } | Protocol::Shadowsocks { mux: false, .. }
-            ),
-            dial,
-            ip_tunnel: matches!(
-                profile.protocol,
-                Protocol::WireGuard { .. }
-                    | Protocol::OpenVpn { .. }
-                    | Protocol::OpenConnect { .. }
-            ),
-            logs_in_on_start: profile.logs_in_on_start(),
-            entry,
-            exit,
-        }
-    }
-
-    fn native(&self, profile: &Profile, tag: &str) -> Result<Native, BuildError> {
-        Ok(match outbound::build_tagged(profile, tag)? {
-            outbound::Proxy::Outbound(value) => Native::Outbound(value),
-            outbound::Proxy::Endpoint(value) => Native::Endpoint(value),
-        })
-    }
-
-    fn upstream_hosts<'a>(&self, profile: &'a Profile, native: Option<&'a Native>) -> Vec<&'a str> {
-        let value = match native {
-            Some(Native::Outbound(value) | Native::Endpoint(value)) => value,
-            None => return sidecar_direct_hosts(profile),
-        };
-        if !matches!(profile.protocol, Protocol::OpenVpn { .. }) {
-            return vec![profile.server.as_str()];
-        }
-        value["servers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|remote| remote["server"].as_str())
-            .collect()
-    }
-
-    fn behind_entry(&self, config: &mut Value, context: ExitContext) {
-        match self.name {
-            "openconnect" => config["no_udp"] = json!(true),
-            "socks" | "shadowsocks" if !context.effective_udp => config["network"] = json!("tcp"),
-            _ => {}
-        }
-    }
 }

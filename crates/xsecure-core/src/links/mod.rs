@@ -13,7 +13,8 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use crate::profile::{IkeV2AuthMethod, OpenVpnProto, Profile, Protocol, Security, TlsFragment, Transport};
+use crate::profile::{Profile, Protocol, Security, TlsFragment, Transport};
+use crate::protocols::{LinkInput, by_scheme, driver};
 
 pub(crate) mod amnezia;
 pub(crate) mod export;
@@ -142,63 +143,15 @@ pub fn parse_link(s: &str) -> Result<Profile, LinkError> {
         return tor::parse_raw_bridge_line(s);
     }
     let (scheme, rest) = s.split_once("://").ok_or_else(|| LinkError::UnknownScheme(s.chars().take(16).collect()))?;
-    match scheme.to_ascii_lowercase().as_str() {
-        "vless" => vless(s),
-        "vmess" => vmess::parse(rest),
-        "trojan" => trojan(s),
-        "ss" => shadowsocks(rest),
-        "hysteria2" | "hy2" => hysteria2(s),
-        "hysteria" => hysteria(s),
-        "tuic" => tuic(s),
-        "wireguard" | "wg" => wireguard_link(s),
-        "ssh" => ssh(s),
-        "anytls" => anytls(s),
-        "shadowtls" => shadowtls(s),
-        "naive+https" => naive(s, false),
-        "naive+quic" => naive(s, true),
-        "socks" | "socks5" => socks(s),
-        "http" => http_proxy(s, false),
-        "https" => http_proxy(s, true),
-        "tor" => tor::parse_tor_url(s),
-        "psiphon" => psiphon(s),
-        "awg" => amnezia::parse_awg_link(s),
-        "vpn" => amnezia::parse_vpn_link(rest),
-        "openconnect" => amnezia::parse_openconnect_link(s),
-        "openvpn" => match rest.strip_prefix('/') {
-            Some(payload) => openvpn::parse_exported_profile(payload),
-            None => openvpn_link(s),
-        },
-        "ikev2" => ikev2_link(s),
-        other => Err(LinkError::UnknownScheme(other.chars().take(16).collect())),
-    }
+    let scheme = scheme.to_ascii_lowercase();
+    let codec = by_scheme(&scheme).ok_or_else(|| LinkError::UnknownScheme(scheme.chars().take(16).collect()))?;
+    codec.parse(LinkInput { scheme: &scheme, full: s, rest })
 }
 
 /// Checks a hand-edited profile as strictly as an imported one, so editing cannot smuggle in
 /// anything an import would reject.
 pub fn validate_edit(profile: &Profile) -> Result<Profile, LinkError> {
-    let name = profile.name.trim();
-    if name.is_empty() || name.chars().any(char::is_control) {
-        return Err(LinkError::BadValue("name"));
-    }
-    if profile.server.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(LinkError::BadValue("server"));
-    }
-    if let Protocol::OpenVpn { ovpn_config, username, password, .. } = &profile.protocol {
-        // Derive the address and transport from the edited config so they cannot drift apart.
-        let mut saved = parse_openvpn_conf(ovpn_config, name)?;
-        if let Protocol::OpenVpn { username: u, password: p, .. } = &mut saved.protocol {
-            *u = u.take().or_else(|| username.clone());
-            *p = p.take().or_else(|| password.clone());
-        }
-        openvpn_endpoint(&saved, "proxy").map_err(|_| LinkError::BadValue("openvpn config"))?;
-        return Ok(saved);
-    }
-    // Every other protocol survives a trip through its share link; what the parser refuses or
-    // changes is not a value an import could have produced.
-    if parse_link(&to_link(profile))? != *profile {
-        return Err(LinkError::BadValue("server settings"));
-    }
-    Ok(profile.clone())
+    driver(&profile.protocol).check_edit(profile)
 }
 
 /// Parse newline-separated links, a base64 subscription body of them, a WireGuard `.conf`,
@@ -386,221 +339,6 @@ pub(crate) fn parse_fragment(raw: Option<&str>) -> Res<Option<TlsFragment>> {
     }))
 }
 
-pub(crate) fn vless(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let uuid = require(p.user.clone(), "uuid")?;
-    let encryption = match p.qs("encryption") {
-        Some(raw) => {
-            if raw.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0')) {
-                return Err(LinkError::BadValue("encryption"));
-            }
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        None => None,
-    };
-    let (flow, security, transport, mux, fragment) = (
-        p.qs("flow"),
-        query_security(&p, "none")?,
-        query_transport(&p)?,
-        truthy(p.q("mux")),
-        parse_fragment(p.q("fragment"))?,
-    );
-    Ok(p.profile(Protocol::Vless { uuid, flow, encryption, security, transport, mux, fragment }))
-}
-
-pub(crate) fn trojan(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let password = require(p.user.clone(), "password")?;
-    let (security, transport, mux, fragment) = (
-        query_security(&p, "tls")?,
-        query_transport(&p)?,
-        truthy(p.q("mux")),
-        parse_fragment(p.q("fragment"))?,
-    );
-    Ok(p.profile(Protocol::Trojan { password, security, transport, mux, fragment }))
-}
-
-pub(crate) fn hysteria2(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    // hy2://user:pass@ is also seen; the server expects "user:pass" as the password.
-    let password = match &p.pass {
-        Some(pw) => format!("{}:{pw}", p.user),
-        None => p.user.clone(),
-    };
-    let password = require(password, "password")?;
-    let obfs_password = match p.q("obfs") {
-        None => None,
-        Some("salamander") => Some(p.qs("obfs-password").ok_or(LinkError::Missing("obfs-password"))?),
-        Some(_) => return Err(LinkError::BadValue("obfs type")),
-    };
-    let (sni, insecure) = (p.qs("sni"), truthy(p.q("insecure")));
-    Ok(p.profile(Protocol::Hysteria2 { password, sni, insecure, obfs_password }))
-}
-
-pub(crate) fn hysteria(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let parse_mbps = |k: &str, default: u32| -> Res<u32> {
-        match p.q(k) {
-            None => Ok(default),
-            Some(v) => v
-                .parse::<u32>()
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or(LinkError::BadValue("bandwidth")),
-        }
-    };
-    let auth = p.qs("auth").or_else(|| non_empty(Some(p.user.clone())));
-    let up_mbps = parse_mbps("upmbps", 50)?;
-    let down_mbps = parse_mbps("downmbps", 100)?;
-    let obfs = p.qs("obfsParam").or_else(|| p.qs("obfs"));
-    let sni = p.qs("sni").or_else(|| p.qs("peer"));
-    let alpn = list(p.q("alpn"));
-    let insecure = truthy(p.q("insecure").or(p.q("allowInsecure")));
-    Ok(p.profile(Protocol::Hysteria { auth, up_mbps, down_mbps, obfs, sni, alpn, insecure }))
-}
-
-pub(crate) fn tuic(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let uuid = require(p.user.clone(), "uuid")?;
-    let password = require(p.pass.clone().unwrap_or_default(), "password")?;
-    let alpn = list(p.q("alpn"));
-    let (congestion_control, sni) = (p.qs("congestion_control"), p.qs("sni"));
-    let insecure = truthy(p.q("allow_insecure").or(p.q("insecure")));
-    Ok(p.profile(Protocol::Tuic { uuid, password, congestion_control, alpn, sni, insecure }))
-}
-
-pub(crate) fn wireguard_link(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let private_key = require(p.user.clone(), "private key")?;
-    // '+' in base64 keys arrives as a space after query decoding.
-    let key = |k: &str| p.q(k).map(|v| v.replace(' ', "+"));
-    let peer_public_key = key("publickey").ok_or(LinkError::Missing("peer public key"))?;
-    let reserved = match p.q("reserved") {
-        None => None,
-        Some(r) => {
-            let b: Vec<u8> = r
-                .split(',')
-                .map(|x| x.trim().parse())
-                .collect::<Result<_, _>>()
-                .map_err(|_| LinkError::BadValue("reserved"))?;
-            Some(<[u8; 3]>::try_from(b).map_err(|_| LinkError::BadValue("reserved"))?)
-        }
-    };
-    let mtu = p.q("mtu").map(|m| m.parse::<u16>().map_err(|_| LinkError::BadValue("mtu"))).transpose()?;
-    let (pre_shared_key, local_addresses) = (key("presharedkey"), list(p.q("address")));
-    Ok(p.profile(Protocol::WireGuard { private_key, peer_public_key, pre_shared_key, local_addresses, mtu, reserved }))
-}
-
-pub(crate) fn ssh(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, Some(22))?;
-    let user = require(p.user.clone(), "user")?;
-    let (password, private_key) = (non_empty(p.pass.clone()), p.qs("privateKey"));
-    Ok(p.profile(Protocol::Ssh { user, password, private_key }))
-}
-
-pub(crate) fn anytls(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let password = require(p.user.clone(), "password")?;
-    let security = query_security(&p, "tls")?;
-    Ok(p.profile(Protocol::AnyTls { password, security }))
-}
-
-pub(crate) fn shadowtls(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let version = match p.q("version") {
-        None => 3,
-        Some(v) => match v.parse::<u8>() {
-            Ok(n @ 1..=3) => n,
-            _ => return Err(LinkError::BadValue("shadowtls version")),
-        },
-    };
-    let password = non_empty(Some(p.user.clone()));
-    if version >= 2 && password.is_none() {
-        return Err(LinkError::Missing("password"));
-    }
-    let security = query_security(&p, "tls")?;
-    Ok(p.profile(Protocol::ShadowTls { version, password, security }))
-}
-
-pub(crate) fn naive(s: &str, quic: bool) -> Res<Profile> {
-    let p = Parts::parse(s, Some(443))?;
-    let username = non_empty(Some(p.user.clone()));
-    let password = non_empty(p.pass.clone());
-    let sni = p.qs("sni");
-    let insecure = truthy(p.q("insecure").or(p.q("allowInsecure")));
-    Ok(p.profile(Protocol::Naive { username, password, quic, sni, insecure }))
-}
-
-pub(crate) fn socks(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, None)?;
-    let (username, password) = if p.pass.is_none() && !p.user.is_empty() {
-        if let Ok(decoded) = b64_decode(&p.user)
-            && let Some((u, pw)) = decoded.split_once(':')
-        {
-            (non_empty(Some(u.to_string())), non_empty(Some(pw.to_string())))
-        } else {
-            (non_empty(Some(p.user.clone())), None)
-        }
-    } else {
-        (non_empty(Some(p.user.clone())), non_empty(p.pass.clone()))
-    };
-    Ok(p.profile(Protocol::Socks { username, password }))
-}
-
-pub(crate) fn http_proxy(s: &str, https: bool) -> Res<Profile> {
-    let p = Parts::parse(s, Some(if https { 443 } else { 80 }))?;
-    let username = non_empty(Some(p.user.clone()));
-    let password = non_empty(p.pass.clone());
-    let tls = query_security(&p, if https { "tls" } else { "none" })?;
-    Ok(p.profile(Protocol::Http { username, password, tls }))
-}
-
-pub(crate) fn openvpn_link(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, Some(1194))?;
-    let username = non_empty(Some(p.user.clone()));
-    let password = non_empty(p.pass.clone());
-    let proto = match p.q("proto").unwrap_or("udp").to_ascii_lowercase().as_str() {
-        "tcp" | "tcp4" | "tcp6" => OpenVpnProto::Tcp,
-        _ => OpenVpnProto::Udp,
-    };
-    let prefer_dco = !matches!(p.q("dco"), Some("0" | "false"));
-    let minimal_config = format!(
-        "client\ndev tun\nproto {}\nremote {} {}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\n",
-        proto.as_str(),
-        p.host,
-        p.port,
-    );
-    Ok(p.profile(Protocol::OpenVpn {
-        proto,
-        ovpn_config: minimal_config,
-        username,
-        password,
-        prefer_dco,
-    }))
-}
-
-pub(crate) fn ikev2_link(s: &str) -> Res<Profile> {
-    let p = Parts::parse(s, Some(500))?;
-    let username = non_empty(Some(p.user.clone()));
-    let password = non_empty(p.pass.clone());
-    let remote_id = p.qs("remote_id").or_else(|| p.qs("remoteid")).or_else(|| p.qs("id"));
-    let ca_cert_pem = p.qs("ca_cert_pem").or_else(|| p.qs("ca_cert")).or_else(|| p.qs("ca"));
-    let auth_str = p.q("auth").unwrap_or("eap-mschapv2");
-    let auth_method = auth_str.parse::<IkeV2AuthMethod>().map_err(|_| LinkError::BadValue("auth method"))?;
-    Ok(p.profile(Protocol::IkeV2 {
-        username,
-        password,
-        remote_id,
-        ca_cert_pem,
-        auth_method,
-    }))
-}
-
 pub(crate) fn validate_clean_field(s: &str, what: &'static str) -> Res<String> {
     if s.chars().any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\'')) {
         return Err(LinkError::BadValue(what));
@@ -612,58 +350,6 @@ pub(crate) fn validate_clean_field(s: &str, what: &'static str) -> Res<String> {
     Ok(trimmed.to_string())
 }
 
-fn parse_psiphon_region(raw: &str) -> Res<Option<String>> {
-    let r = raw.trim();
-    if r.is_empty() || r.eq_ignore_ascii_case("auto") {
-        return Ok(None);
-    }
-    if r.len() == 2 && r.bytes().all(|b| b.is_ascii_uppercase()) {
-        Ok(Some(r.to_string()))
-    } else {
-        Err(LinkError::BadValue("psiphon region"))
-    }
-}
-
-pub(crate) fn psiphon(s: &str) -> Res<Profile> {
-    let url = Url::parse(s).map_err(|e| LinkError::BadUrl(e.to_string()))?;
-    let q: HashMap<String, String> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-
-    let host_region = match url.host_str() {
-        None | Some("") | Some("auto") | Some("psiphon.local") => None,
-        Some(h) => parse_psiphon_region(h)?,
-    };
-    let region = match q.get("region").map(String::as_str) {
-        Some(r) => parse_psiphon_region(r)?,
-        None => host_region,
-    };
-
-    let sponsor_id = match q.get("sponsor").or_else(|| q.get("sponsor_id")).map(String::as_str).filter(|v| !v.is_empty()) {
-        Some(v) => Some(validate_clean_field(v, "psiphon sponsor")?),
-        None => None,
-    };
-    let propagation_channel_id = match q
-        .get("propagation")
-        .or_else(|| q.get("propagation_channel_id"))
-        .map(String::as_str)
-        .filter(|v| !v.is_empty())
-    {
-        Some(v) => Some(validate_clean_field(v, "psiphon propagation")?),
-        None => None,
-    };
-
-    let name = non_empty(url.fragment().map(pct)).unwrap_or_else(|| match &region {
-        Some(r) => format!("Psiphon ({r})"),
-        None => "Psiphon".to_string(),
-    });
-
-    Ok(Profile {
-        name,
-        server: "psiphon.local".to_string(),
-        port: 1080,
-        protocol: Protocol::Psiphon { region, sponsor_id, propagation_channel_id },
-    })
-}
-
 /// `[v6]:port` or `host:port`.
 pub(crate) fn host_port(hp: &str) -> Res<(String, u16)> {
     let (host, port) = if let Some(r) = hp.strip_prefix('[') {
@@ -673,42 +359,6 @@ pub(crate) fn host_port(hp: &str) -> Res<(String, u16)> {
         hp.rsplit_once(':').ok_or(LinkError::Missing("port"))?
     };
     Ok((require(pct(host), "host")?, parse_port(port)?))
-}
-
-/// SIP002 (`base64(method:pass)@host:port` or plain userinfo) and the legacy
-/// `base64(method:pass@host:port)` form. `rest` is everything after `ss://`.
-pub(crate) fn shadowsocks(rest: &str) -> Res<Profile> {
-    let (rest, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
-    let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let main = main.trim_end_matches('/');
-    let (cred, hp) = match main.rsplit_once('@') {
-        Some((user, hp)) => {
-            let user = pct(user);
-            (if user.contains(':') { user } else { b64_decode(&user)? }, hp.to_string())
-        }
-        None => {
-            let d = b64_decode(&pct(main))?;
-            let (c, h) = d.rsplit_once('@').ok_or(LinkError::Missing("host"))?;
-            (c.to_string(), h.to_string())
-        }
-    };
-    let (method, password) = cred.split_once(':').ok_or(LinkError::Missing("password"))?;
-    let (method, password) = (require(method.into(), "method")?, require(password.into(), "password")?);
-    let (server, port) = host_port(&hp)?;
-    let pairs: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let plugin_val = pairs.get("plugin").map(String::as_str);
-    let (plugin, plugin_opts) = match plugin_val.filter(|v| !v.is_empty()) {
-        None => (None, None),
-        Some(v) => match v.split_once(';') {
-            Some((n, o)) => (non_empty(Some(n.into())), non_empty(Some(o.into()))),
-            None => (Some(v.to_string()), None),
-        },
-    };
-    let mux = truthy(pairs.get("mux").map(String::as_str));
-    let name = non_empty(frag.map(pct)).unwrap_or_else(|| default_name(&server, port));
-    Ok(Profile { name, server, port, protocol: Protocol::Shadowsocks { method, password, plugin, plugin_opts, mux } })
 }
 
 #[cfg(test)]

@@ -25,10 +25,10 @@ One upstream packet that skips the entry is a leak of the user's address. If you
 | What | Where |
 |---|---|
 | Eligibility and reasons | `validate_chain_hop(profile, entry)` and `validate_chain(exit, entry)` in `crates/xsecure-core/src/singbox/mod.rs` |
-| UDP rules | `Profile::supports_udp` (`profile.rs`), `chain_supports_udp`, the `needs_udp` check, `xray_transport_needs_udp` |
+| UDP rules | `Facts::udp`, `udp_needs_udp_path` and `dial` (each driver in `crates/xsecure-core/src/protocols/`), `chain_supports_udp`, the `needs_udp` check |
 | sing-box native exit | `configure_chain_exit` (`detour`, resolver for endpoints, per-protocol quirks) |
 | Selector/Auto/URL-test members | `group_member`, `build_group_members` |
-| Hosts that bypass the tunnel | `direct_hosts`, `sidecar_direct_hosts`, `native_hosts`: these must be the ENTRY's hosts |
+| Hosts that bypass the tunnel | `direct_hosts`, `Driver::upstream_hosts`: these must be the ENTRY's hosts |
 | Sidecar processes and entry bridge | `xray_members`, `add_entry_bridge`, `require_xray_entry` in `crates/xsecure-service/src/supervisor.rs` |
 | Sidecar config | `crates/xsecure-core/src/sidecar/` |
 | IPC (`chain.get`, `chain.set_entry`, `chain.path`) | `crates/xsecure-service/src/ipc_server.rs` (`entry_reason`, `validate_entry_change`, `chain_path`) |

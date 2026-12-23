@@ -354,27 +354,13 @@ pub enum Transport {
 }
 
 impl Profile {
+    fn facts(&self) -> crate::protocols::Facts {
+        crate::protocols::driver(&self.protocol).facts(self)
+    }
+
     /// Concrete engine that runs this profile (ADR 0002 / 0006).
     pub fn engine(&self) -> EngineKind {
-        match &self.protocol {
-            Protocol::Vless { transport, fragment, encryption, .. }
-                if matches!(transport, Transport::Xhttp { .. })
-                    || fragment.is_some()
-                    || encryption.as_deref().is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("none")) =>
-            {
-                EngineKind::Sidecar(SidecarKind::Xray)
-            }
-            Protocol::Vmess { transport, fragment, .. } | Protocol::Trojan { transport, fragment, .. }
-                if matches!(transport, Transport::Xhttp { .. }) || fragment.is_some() =>
-            {
-                EngineKind::Sidecar(SidecarKind::Xray)
-            }
-            Protocol::Tor { .. } => EngineKind::Sidecar(SidecarKind::Tor),
-            Protocol::Psiphon { .. } => EngineKind::Sidecar(SidecarKind::Psiphon),
-            Protocol::AmneziaWg { .. } => EngineKind::Sidecar(SidecarKind::AmneziaWg),
-            Protocol::IkeV2 { .. } => EngineKind::KernelTunnel,
-            _ => EngineKind::SingBox,
-        }
+        self.facts().engine
     }
 
     /// Which engine kind runs this profile (ADR 0002 / 0006).
@@ -384,17 +370,18 @@ impl Profile {
 
     /// Whether this profile's underlying transport/sidecar supports UDP forwarding.
     pub fn supports_udp(&self) -> bool {
-        !matches!(
-            &self.protocol,
-            Protocol::Tor { .. } | Protocol::Psiphon { .. } | Protocol::Http { .. }
-                | Protocol::Ssh { .. } | Protocol::ShadowTls { .. }
-        )
+        self.facts().udp
     }
 
     /// Whether starting an engine with this profile logs in to the server straight away. Such
     /// profiles must stay out of server groups, or every one of them would connect at once.
     pub fn logs_in_on_start(&self) -> bool {
-        matches!(self.protocol, Protocol::OpenVpn { .. } | Protocol::OpenConnect { .. })
+        self.facts().logs_in_on_start
+    }
+
+    /// Whether this profile's engine is an IP tunnel (it carries packets, not connections).
+    pub fn is_ip_tunnel(&self) -> bool {
+        self.facts().ip_tunnel
     }
 
     /// Lowercase engine identifier used by logs and supervisor.
@@ -411,28 +398,7 @@ impl Profile {
 
     /// Lowercase protocol identifier used in IPC summaries and UI display.
     pub fn protocol_name(&self) -> &'static str {
-        match &self.protocol {
-            Protocol::Vless { .. } => "vless",
-            Protocol::Vmess { .. } => "vmess",
-            Protocol::Trojan { .. } => "trojan",
-            Protocol::Shadowsocks { .. } => "shadowsocks",
-            Protocol::Hysteria2 { .. } => "hysteria2",
-            Protocol::Hysteria { .. } => "hysteria",
-            Protocol::Tuic { .. } => "tuic",
-            Protocol::WireGuard { .. } => "wireguard",
-            Protocol::Ssh { .. } => "ssh",
-            Protocol::AnyTls { .. } => "anytls",
-            Protocol::ShadowTls { .. } => "shadowtls",
-            Protocol::Naive { .. } => "naive",
-            Protocol::Socks { .. } => "socks",
-            Protocol::Http { .. } => "http",
-            Protocol::Tor { .. } => "tor",
-            Protocol::Psiphon { .. } => "psiphon",
-            Protocol::AmneziaWg { .. } => "amneziawg",
-            Protocol::OpenConnect { .. } => "openconnect",
-            Protocol::OpenVpn { .. } => "openvpn",
-            Protocol::IkeV2 { .. } => "ikev2",
-        }
+        crate::protocols::driver(&self.protocol).name()
     }
 }
 
