@@ -28,6 +28,7 @@ import { useI18n } from "@/i18n";
 import { useTheme } from "@/lib/theme";
 import { formatTemplate } from "@/lib/format";
 import { AUTO_PROFILE_ID } from "@/lib/ipc-types";
+import { useChain, type ChainState } from "@/state/useChain";
 
 export type ServersTab = "servers" | "subscriptions" | "add";
 
@@ -39,7 +40,7 @@ export type PageId =
   | "logs"
   | "settings";
 
-interface AppContextValue {
+interface AppContextValue extends ChainState {
   page: PageId;
   setPage: (p: PageId) => void;
   serversTab: ServersTab;
@@ -613,6 +614,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [t]
   );
 
+  const chainState = useChain(status, profiles, selectedProfileId, async (error) => {
+    if (error !== null) {
+      setLastError(error);
+      toast.error(error);
+    }
+    // A changed entry reconnects in place: show what the service says now.
+    const truth = await ipc.status().catch(() => null);
+    if (truth && mountedRef.current) setStatus(truth);
+  });
+
   const upgradeToService = useCallback(async () => {
     toast.loading(t("hybrid_upgrading"), { id: "hybrid-upgrade" });
     try {
@@ -628,6 +639,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   return (
     <AppContext.Provider
       value={{
+        ...chainState,
         page,
         setPage,
         serversTab,

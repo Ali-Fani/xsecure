@@ -89,7 +89,6 @@ export interface SplitFlowCanvasProps {
   mode: SplitMode;
   systemTarget: RouteTarget;
   running: boolean;
-  serverName?: string;
   engine?: string | null;
   delayMs?: number | null;
   connections: ConnectionInfo[];
@@ -272,7 +271,6 @@ function Inner(p: SplitFlowCanvasProps) {
         type: "sink",
         data: {
           kind: "proxy",
-          serverName: p.serverName,
           engine: p.engine,
           running: p.running,
           delayMs: p.delayMs,
@@ -310,7 +308,7 @@ function Inner(p: SplitFlowCanvasProps) {
         ...d.extra,
       }));
     });
-  }, [p.profileId, p.split, p.mode, p.appRoutes, p.serverName, p.engine, p.running, p.delayMs, isRtl, appKeys, iconByKey, sinkRates, t]);
+  }, [p.profileId, p.split, p.mode, p.appRoutes, p.engine, p.running, p.delayMs, isRtl, appKeys, iconByKey, sinkRates, t]);
 
   const onNodesChange = useCallback((changes: NodeChange[]) => {
     setNodes((prev) => applyNodeChanges(changes, prev));

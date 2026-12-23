@@ -18,9 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/i18n";
-import { ipc, type ProfileData, type ProfileDetail, type ProfileSummary } from "@/lib/ipc";
-import { chainOptions } from "@/lib/chain";
-import { formatTemplate } from "@/lib/format";
+import { ipc, type ProfileData, type ProfileDetail } from "@/lib/ipc";
 import {
   PROTOCOL_FIELDS,
   VARIANTS,
@@ -37,17 +35,12 @@ import {
 interface Props {
   /** The server to show; null keeps the dialog closed. */
   profileId: string | null;
-  /** All servers, to offer first hops from. */
-  profiles: ProfileSummary[];
   onClose: () => void;
   onSaved: (id: string) => void | Promise<void>;
 }
 
 /** Shows one server's settings, read-only until "Edit". Settings include secrets: never log them. */
-/** Select value for "no first hop"; Radix does not allow an empty one. */
-const DIRECT = "__direct__";
-
-export function ServerDetailModal({ profileId, profiles, onClose, onSaved }: Props) {
+export function ServerDetailModal({ profileId, onClose, onSaved }: Props) {
   const { t } = useI18n();
   const [detail, setDetail] = useState<ProfileDetail | null>(null);
   const [draft, setDraft] = useState<ProfileData | null>(null);
@@ -86,62 +79,6 @@ export function ServerDetailModal({ profileId, profiles, onClose, onSaved }: Pro
   const setSettings = (next: Record<string, unknown>) => setDraft({ ...draft, protocol: { [kind]: next } });
   // OpenVPN's address lives in the config text; the service reads it back on save.
   const addressInConfig = kind === "OpenVpn";
-
-  // Saved on its own, not with the form: it leaves the server's settings (and subscription) alone.
-  const setVia = async (value: string) => {
-    setBusy(true);
-    try {
-      await ipc.setProfileVia(profileId, value === DIRECT ? null : value);
-      await onSaved(profileId);
-      toast.success(t("server_saved"));
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const viaRow = () => {
-    const target = profiles.find((p) => p.id === profileId);
-    if (!target) return null;
-    const { candidates, blocked } = chainOptions(target, profiles);
-    const current = profiles.find((p) => p.id === target.via);
-    // A server that already has a first hop keeps the select, so it can always be removed.
-    if (blocked && !current) {
-      return (
-        <div className="space-y-1.5">
-          <p className="text-sm font-medium">{t("via_label")}</p>
-          <p className="text-xs text-muted-foreground">{t(`via_blocked_${blocked}`)}</p>
-        </div>
-      );
-    }
-    const options = current && !candidates.includes(current) ? [current, ...candidates] : candidates;
-    // Isolate names so Latin ones do not reorder the Persian sentence.
-    const isolate = (name: string) => `\u2068${name}\u2069`;
-    return (
-      <div className="space-y-1.5">
-        <Label htmlFor="server-via">{t("via_label")}</Label>
-        <Select value={current?.id ?? DIRECT} disabled={busy} onValueChange={(v) => void setVia(v)}>
-          <SelectTrigger id="server-via" aria-describedby="server-via-path">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={DIRECT}>{t("via_direct")}</SelectItem>
-            {options.map((p) => (
-              <SelectItem key={p.id} value={p.id}>
-                {p.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <p id="server-via-path" className="text-xs text-muted-foreground">
-          {current
-            ? formatTemplate(t("via_path_chained"), isolate(current.name), isolate(target.name))
-            : formatTemplate(t("via_path_direct"), isolate(target.name))}
-        </p>
-      </div>
-    );
-  };
 
   const save = async () => {
     setBusy(true);
@@ -282,7 +219,6 @@ export function ServerDetailModal({ profileId, profiles, onClose, onSaved }: Pro
               ? variantRows(field, field.type)
               : row(field, readPath(settings, field.key), (v) => setSettings(writePath(settings, field.key, v)), field.key)
           )}
-          {viaRow()}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               {editing ? t("server_cancel") : t("server_close")}

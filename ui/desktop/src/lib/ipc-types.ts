@@ -90,8 +90,38 @@ export interface ProfileSummary {
   group?: string | null;
   engine?: string | null;
   tcp_only?: boolean;
-  /** Id of the first-hop server this one is reached through. */
-  via?: string;
+}
+
+/** Whether one server can be the entry, or the exit behind the current entry. The service decides. */
+export interface ChainItem {
+  id: string;
+  as_entry: boolean;
+  as_exit: boolean;
+  entry_reason: string | null;
+  exit_reason: string | null;
+}
+
+export interface ChainInfo {
+  /** The global entry server: this PC → entry → exit → internet. */
+  entry: string | null;
+  items: ChainItem[];
+}
+
+export interface ChainHop {
+  id: string;
+  name: string;
+  protocol: string;
+  server: string;
+}
+
+export interface ChainPath {
+  entry: ChainHop | null;
+  exit: ChainHop | null;
+  /** The address the ISP sees. */
+  in_ip: string | null;
+  /** The address websites see; can arrive after the connection. */
+  out_ip: string | null;
+  out_country: string | null;
 }
 
 /** A server's full settings as the service stores them; `protocol` is `{ "<Kind>": {…} }`. */

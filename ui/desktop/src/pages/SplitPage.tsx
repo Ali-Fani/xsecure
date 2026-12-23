@@ -113,7 +113,6 @@ export function SplitPage() {
   const { t } = useI18n();
   const {
     routing,
-    profiles,
     status,
     selectedMode,
     setSelectedMode,
@@ -431,11 +430,6 @@ export function SplitPage() {
     setInspectorSection(s);
     setInspectorOpen(true);
   };
-
-  const serverName = useMemo(
-    () => profiles.find((pr) => pr.id === status.active_profile_id)?.name,
-    [profiles, status.active_profile_id]
-  );
 
   // Explicit saves write the latest rules plus one editor; other editors keep their unsaved text.
   const saveNow = (fn: (s: RoutingProfile["split"]) => RoutingProfile["split"]) => {
@@ -904,7 +898,6 @@ export function SplitPage() {
             mode={draft.split.mode}
             systemTarget={systemTarget}
             running={isRunning}
-            serverName={serverName}
             engine={status.engine}
             delayMs={status.delay_ms}
             connections={connections}

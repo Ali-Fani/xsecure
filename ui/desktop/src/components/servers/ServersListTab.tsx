@@ -95,6 +95,8 @@ export function ServersListTab({
     switchServer,
     pings,
     setPings,
+    chain,
+    chainItems,
   } = useApp();
 
   const [query, setQuery] = useState("");
@@ -362,7 +364,8 @@ export function ServersListTab({
             const engineLabel = engineDisplayName(p.engine, t);
             const failed = ping && (ping.error || ping.ms == null);
             const report = qualityOf(p.id);
-            const viaName = profiles.find((x) => x.id === p.via)?.name;
+            const isEntry = chain?.entry === p.id;
+            const exitBlocked = !isEntry && !!chain?.entry && chainItems[p.id]?.as_exit === false;
             const uncheckedReason = byId.get(p.id)?.error;
 
             return (
@@ -439,11 +442,9 @@ export function ServersListTab({
                           {engineLabel}
                         </Badge>
                       )}
-                      {viaName && (
-                        <Badge variant="outline" className="max-w-[220px] text-[10px]">
-                          <span className="truncate">
-                            {t("via_badge")} <bdi>{viaName}</bdi>
-                          </span>
+                      {isEntry && (
+                        <Badge variant="outline" className="border-primary/50 text-[10px]">
+                          {t("path_current_entry")}
                         </Badge>
                       )}
                       {p.tcp_only && (
@@ -461,6 +462,11 @@ export function ServersListTab({
                         </span>
                       )}
                     </div>
+                    {exitBlocked && (
+                      <p className="text-xs text-warning" data-testid={`exit-reason-${p.id}`}>
+                        {t("path_exit_blocked")} <bdi>{chainItems[p.id].exit_reason}</bdi>
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -513,7 +519,6 @@ export function ServersListTab({
       />
       <ServerDetailModal
         profileId={editId}
-        profiles={profiles}
         onClose={() => setEditId(null)}
         onSaved={async () => {
           await refreshProfiles();

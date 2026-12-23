@@ -44,8 +44,9 @@ export function computeAutoLayout(appKeys: string[], isRtl: boolean, groupIds: s
   });
   const midY = Math.max(0, ((sources.length - 1) * ROW_H) / 2);
   const sinkX = columnX(isRtl).sink;
-  out[SINK_PROXY] = { x: sinkX, y: midY - 70 };
-  out[SINK_DIRECT] = { x: sinkX, y: midY + 70 };
+  // The VPN output also shows its path and addresses, so it needs the taller half.
+  out[SINK_PROXY] = { x: sinkX, y: midY - 130 };
+  out[SINK_DIRECT] = { x: sinkX, y: midY + 90 };
   return out;
 }
 

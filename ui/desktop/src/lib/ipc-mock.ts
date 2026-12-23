@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-import { supportsChaining } from "./chain";
 import { AUTO_PROFILE_ID } from "./ipc-types";
 import type {
   AppUsage,
+  ChainHop,
+  ChainInfo,
+  ChainPath,
   ApplyResult,
   BugReportResult,
   ConnectionInfo,
@@ -200,7 +202,16 @@ const MOCK_QUALITY: Record<string, ServerQuality> = {
   "tor-obfs4": { delay_ms: 640, jitter_ms: 120, loss_pct: 30 },
 };
 
+/** Stand-in for the service's eligibility rules: only sing-box's own outbounds can be chained. */
+function chainable(p: ProfileSummary): boolean {
+  return (
+    (!p.engine || ["sing-box", "openvpn", "openconnect"].includes(p.engine)) &&
+    !["ikev2", "tor", "psiphon", "amneziawg", "awg", "shadowtls"].includes(p.protocol)
+  );
+}
+
 export class MockIpcBackend {
+  chainEntry: string | null = null;
   hello: HelloResult = {
     protocol_version: 1,
     service_version: "0.2.2",
@@ -776,27 +787,60 @@ export class MockIpcBackend {
   }
 
   async removeProfile(id: string): Promise<void> {
-    this.profiles = this.profiles
-      .filter((p) => p.id !== id)
-      .map((p) => (p.via === id ? { ...p, via: undefined } : p));
+    this.profiles = this.profiles.filter((p) => p.id !== id);
+    if (this.chainEntry === id) this.chainEntry = null;
   }
 
-  async setProfileVia(id: string, via: string | null): Promise<{ id: string }> {
-    const target = this.profiles.find((p) => p.id === id);
-    if (!target) throw new Error("unknown profile");
-    if (via !== null) {
-      const hop = this.profiles.find((p) => p.id === via);
+  async getChain(exit: string | null): Promise<ChainInfo> {
+    const entry = this.chainEntry;
+    return {
+      entry,
+      items: this.profiles.map((p) => {
+        const entry_reason = !chainable(p)
+          ? "This kind of server cannot be an entry server."
+          : p.id === exit
+            ? "This server is the selected exit."
+            : null;
+        const exit_reason = !entry
+          ? null
+          : p.id === entry
+            ? "This server is the entry server."
+            : !chainable(p)
+              ? "This kind of server cannot be used behind an entry server."
+              : null;
+        return { id: p.id, as_entry: !entry_reason, as_exit: !exit_reason, entry_reason, exit_reason };
+      }),
+    };
+  }
+
+  async setChainEntry(id: string | null): Promise<{ entry: string | null }> {
+    if (id !== null) {
+      const hop = this.profiles.find((p) => p.id === id);
       if (!hop) throw new Error("unknown profile");
-      if (hop.id === id) throw new Error("A server cannot connect through itself.");
-      if (hop.via || this.profiles.some((p) => p.via === id)) {
-        throw new Error("Only two hops are supported.");
-      }
-      if (!supportsChaining(target) || !supportsChaining(hop)) {
-        throw new Error("This kind of server cannot be chained.");
-      }
+      if (!chainable(hop)) throw new Error("This kind of server cannot be an entry server.");
     }
-    this.profiles = this.profiles.map((p) => (p.id === id ? { ...p, via: via ?? undefined } : p));
-    return { id };
+    this.chainEntry = id;
+    if (this.status.state === "running") this.emitStatus();
+    return { entry: id };
+  }
+
+  async getChainPath(): Promise<ChainPath> {
+    const hop = (id: string | null | undefined): ChainHop | null => {
+      const p = this.profiles.find((x) => x.id === id);
+      return p ? { id: p.id, name: p.name, protocol: p.protocol, server: p.server } : null;
+    };
+    const running = this.status.state === "running";
+    const active =
+      this.status.active_profile_id === AUTO_PROFILE_ID
+        ? this.status.resolved_profile_id
+        : this.status.active_profile_id;
+    return {
+      entry: hop(this.chainEntry),
+      exit: running ? hop(active) : null,
+      in_ip: running ? "203.0.113.24" : null,
+      out_ip: running ? "198.51.100.7" : null,
+      out_country: running ? "DE" : null,
+    };
   }
 
   async exportProfile(id: string): Promise<string> {

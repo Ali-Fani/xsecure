@@ -3,11 +3,11 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { Shield, Wifi } from "lucide-react";
 import { formatRate } from "@/lib/format";
+import { PathSummary } from "@/components/PathSummary";
 import { useSplitCtx } from "../context";
 
 export interface SinkData extends Record<string, unknown> {
   kind: "proxy" | "direct";
-  serverName?: string;
   engine?: string | null;
   running?: boolean;
   delayMs?: number | null;
@@ -41,13 +41,10 @@ export function TargetSinkNode({ data }: NodeProps) {
           <p className={`text-sm font-semibold ${proxy ? "text-vpn" : "text-direct"}`}>
             {proxy ? c.t("split_vpn_tunnel") : c.t("split_direct_net")}
           </p>
-          <p className="truncate text-xs text-muted-foreground">
-            {proxy
-              ? d.serverName || c.t("split_vpn_tunnel_desc")
-              : c.t("split_direct_net_desc")}
-          </p>
+          {!proxy && <p className="truncate text-xs text-muted-foreground">{c.t("split_direct_net_desc")}</p>}
         </div>
       </div>
+      {proxy && <PathSummary className="mt-2" />}
       <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
         {proxy && d.engine && (
           <span className="rounded bg-muted px-1.5 py-0.5 font-mono">{d.engine}</span>

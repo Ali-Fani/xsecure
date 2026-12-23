@@ -381,12 +381,24 @@ async fn ipc_profiles_update(
 }
 
 #[tauri::command]
-async fn ipc_profiles_set_via(
+async fn ipc_chain_get(
     bridge: State<'_, Arc<IpcBridge>>,
-    id: String,
-    via: Option<String>,
+    exit: Option<String>,
 ) -> Result<Value, String> {
-    call_bridge(&bridge, "profiles.set_via", json!({ "id": id, "via": via })).await
+    call_bridge(&bridge, "chain.get", json!({ "exit": exit })).await
+}
+
+#[tauri::command]
+async fn ipc_chain_set_entry(
+    bridge: State<'_, Arc<IpcBridge>>,
+    id: Option<String>,
+) -> Result<Value, String> {
+    call_bridge(&bridge, "chain.set_entry", json!({ "id": id })).await
+}
+
+#[tauri::command]
+async fn ipc_chain_path(bridge: State<'_, Arc<IpcBridge>>) -> Result<Value, String> {
+    call_bridge(&bridge, "chain.path", json!({})).await
 }
 
 #[tauri::command]
@@ -866,7 +878,9 @@ fn main() {
             ipc_profiles_export,
             ipc_profiles_get,
             ipc_profiles_update,
-            ipc_profiles_set_via,
+            ipc_chain_get,
+            ipc_chain_set_entry,
+            ipc_chain_path,
             ipc_profiles_ping,
             ipc_profiles_urltest,
             ipc_quality_start,

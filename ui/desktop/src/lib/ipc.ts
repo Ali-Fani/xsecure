@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 import type {
+  ChainInfo,
+  ChainPath,
   ApplyResult,
   BugReportResult,
   ConnectionInfo,
@@ -151,13 +153,21 @@ export const ipc = {
     return mockBackend.updateProfile(id, profile, asCopy);
   },
 
-  /** Sets (or with null, clears) the first hop a server is reached through. */
-  async setProfileVia(id: string, via: string | null): Promise<void> {
-    if (isTauriRuntime()) {
-      await tauriInvoke("ipc_profiles_set_via", { id, via });
-      return;
-    }
-    await mockBackend.setProfileVia(id, via);
+  /** Entry/exit eligibility of every server; `exit` is the selected server, if any. */
+  async getChain(exit: string | null): Promise<ChainInfo> {
+    if (isTauriRuntime()) return tauriInvoke<ChainInfo>("ipc_chain_get", { exit });
+    return mockBackend.getChain(exit);
+  },
+
+  /** Sets (or with null, clears) the global entry server, reconnecting in place. */
+  async setChainEntry(id: string | null): Promise<{ entry: string | null }> {
+    if (isTauriRuntime()) return tauriInvoke<{ entry: string | null }>("ipc_chain_set_entry", { id });
+    return mockBackend.setChainEntry(id);
+  },
+
+  async getChainPath(): Promise<ChainPath> {
+    if (isTauriRuntime()) return tauriInvoke<ChainPath>("ipc_chain_path");
+    return mockBackend.getChainPath();
   },
 
   async pingProfiles(ids: string[]): Promise<PingEntry[]> {

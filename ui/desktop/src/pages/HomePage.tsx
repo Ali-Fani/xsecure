@@ -19,6 +19,7 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { PathBar } from "@/components/PathBar";
 import { ServerPicker } from "@/components/ServerPicker";
 import { SignalBars } from "@/components/SignalBars";
 import { useApp } from "@/state/app-state";
@@ -304,18 +305,9 @@ export function HomePage() {
             </div>
           </div>
 
-          {/* Server Selector + Mode Selector */}
-          <div className="mt-6 grid gap-4 border-t pt-5 lg:grid-cols-2">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs font-medium text-muted-foreground">
-                <span>{t("home_server")}</span>
-                {isSwitching && (
-                  <span className="inline-flex items-center gap-1 text-warning">
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                    {t("status_switching")}
-                  </span>
-                )}
-              </div>
+          {/* Path (entry and exit) + Mode Selector */}
+          <div className="mt-6 space-y-4 border-t pt-5">
+            <PathBar>
               {profiles.length > 0 ? (
                 <ServerPicker disabled={isSwitching} />
               ) : (
@@ -327,7 +319,7 @@ export function HomePage() {
                   {t("home_no_servers")}
                 </Button>
               )}
-            </div>
+            </PathBar>
 
             <div className="space-y-1.5">
               <span className="block text-xs font-medium text-muted-foreground">

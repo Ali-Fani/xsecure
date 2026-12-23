@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
 /** Home server dropdown: Auto entries pinned on top, then servers with their known delay. */
 export function ServerPicker({ disabled }: { disabled?: boolean }) {
   const { t } = useI18n();
-  const { profiles, status, selectedProfileId, autoGroup, pings, selectServer } = useApp();
+  const { profiles, status, selectedProfileId, autoGroup, pings, selectServer, chain, chainItems } = useApp();
 
   const connected = status.state === "running";
   const id = connected
@@ -77,6 +77,15 @@ export function ServerPicker({ disabled }: { disabled?: boolean }) {
             <SelectItem
               key={p.id}
               value={p.id}
+              description={
+                p.id === chain?.entry ? (
+                  <span className="text-primary">{t("path_current_entry")}</span>
+                ) : chain?.entry && chainItems[p.id]?.as_exit === false ? (
+                  <span className="block text-warning" dir="auto">
+                    {chainItems[p.id].exit_reason}
+                  </span>
+                ) : undefined
+              }
               trailing={
                 ms != null ? (
                   <span className={cn("text-xs tabular-nums", latencyClass(ms))} dir="ltr">

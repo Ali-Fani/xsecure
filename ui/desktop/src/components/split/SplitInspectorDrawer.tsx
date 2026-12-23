@@ -16,6 +16,7 @@ import { findGroup, groupsOf, MAX_GROUPS, rulesAt, type RuleLoc } from "@/lib/gr
 import type { RuleValue } from "@/lib/rule-parser";
 import { GroupPanel, type GroupPanelProps } from "./GroupPanel";
 import { RuleAddField, RuleList, domainRow, ipRow, moveTargets } from "./RuleEditor";
+import { PathSummary } from "@/components/PathSummary";
 import type { InspectorSection } from "./context";
 
 export interface SplitInspectorDrawerProps {
@@ -116,6 +117,7 @@ export function SplitInspectorDrawer(p: SplitInspectorDrawerProps) {
           <X className="h-4 w-4" />
         </Button>
       </div>
+      <PathSummary className="mb-3 rounded-lg border p-2.5" testId="inspector-path" />
       <div className="mb-3 flex items-center gap-2">
         {groups.length > 0 && (
           <Select value={group?.id ?? ""} onValueChange={(id) => p.onSectionChange(`group:${id}`)}>
