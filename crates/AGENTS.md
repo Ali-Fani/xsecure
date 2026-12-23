@@ -7,6 +7,7 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 ### `crates/xsecure-core` (pure model, zero OS calls)
 - `src/lib.rs`: Public re-exports.
 - `src/profile.rs`: `Profile`, `Protocol` (`Vless`, `Vmess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `Hysteria`, `Tuic`, `WireGuard`, `Ssh`, `AnyTls`, `ShadowTls`, `Naive`, `Socks`, `Http`, `XhttpVless`, `Tor`, `Psiphon`, `AmneziaWg`, `OpenConnect`, `OpenVpn`, `IkeV2`), `Security`, `Transport` (`Tcp`, `Ws`, `Grpc`, `Http2`, `HttpUpgrade`, `Quic`), `mux: bool`.
+- `src/protocols/`: one driver per `Protocol` variant (link parse/export, edit checks, facts, sing-box outbound, upstream hosts). `Profile`, `links` and `singbox` dispatch through it; add a protocol here.
 - `src/protocol.rs`: Maps `Protocol` -> `SidecarKind` / `EngineKind` / `ProtocolKind` (`SingBox` / `Sidecar` / `KernelTunnel`).
 - `src/links/{mod,vmess,wireguard,tor,amnezia,export}.rs`: Share-link parsers (`parse_link`, `parse_many`), WG/AWG `.conf` parser (`parse_wireguard_conf`), canonical exporter (`to_link`).
 - `src/sidecar/{mod,xray,tor,psiphon,awg}.rs`: Pure sidecar config builders (`SidecarFiles`).
@@ -20,6 +21,7 @@ Read [../AGENTS.md](../AGENTS.md) first for license and security boundaries. All
 
 ### `crates/xsecure-service` (privileged Windows service)
 - `src/main.rs` & `src/service_ctl.rs`: SCM service entrypoint (`run_service`, `early_stop`), `--console` / `--cleanup-killswitch` / `--killswitch-status`, and `--install` / `--start` / `--stop` / `--uninstall` / `--status`.
+- `src/engines/`: one `SidecarEngine` per sidecar program (hash check, kill-switch permit, loop prevention, readiness). `src/sources/`: provider sources (server and identity origins) behind the `providers.*` IPC; provider-owned servers are never readable over IPC.
 - `src/sidecar.rs`: `Sidecar` trait & `RunningSidecar` supervision (`XraySidecar`, `TorSidecar`, `PsiphonSidecar`, `AmneziaWgSidecar`) with SHA-256 `FILE_SHARE_READ` locks & Job-Object capture.
 - `src/engine_text.rs`: engine output is never shown raw: errors carry a fixed reason, log lines are masked. Every engine or sidecar start owns a `RunFolder` (`supervisor.rs`), removed when it stops.
 - `src/log.rs`: 500-entry ring buffer, file logger (`service-YYYYMMDD.log`), stderr mirror in `--console`, live listener hook (drop ring lock before invoking callback).
