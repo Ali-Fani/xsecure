@@ -25,7 +25,7 @@ mod wireguard;
 
 pub use export::to_link;
 pub use openvpn::{openvpn_endpoint, parse_openvpn_conf};
-pub use wireguard::parse_wireguard_conf;
+pub use wireguard::{decode_wireguard_bytes, encode_wireguard_bytes, parse_wireguard_conf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {

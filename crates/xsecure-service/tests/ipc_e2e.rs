@@ -142,17 +142,15 @@ fn providers_are_listed_and_their_servers_cannot_be_read_back() {
     let mut c = Conn::open(&pipe);
     c.hello();
 
-    let want: Vec<Value> = ["warp", "vpngate", "aether"]
-        .map(|id| json!({ "id": id, "available": id == "vpngate", "busy": false }))
+    let want: Vec<Value> = [("warp", true), ("vpngate", true), ("aether", false)]
+        .map(|(id, available)| json!({ "id": id, "available": available, "busy": false }))
         .to_vec();
     assert_eq!(c.call("providers.list", json!({})).unwrap(), Value::Array(want));
     let vpngate = c.call("providers.get", json!({ "provider": "vpngate" })).unwrap();
     assert_eq!(vpngate["state"], json!({ "consented": false, "truncated": false, "relays": [] }));
-    for provider in ["warp", "aether"] {
-        let params = json!({ "provider": provider });
-        assert!(c.call("providers.get", params.clone()).unwrap_err().contains("not available"));
-        assert_eq!(c.call("providers.cancel", params).unwrap(), Value::Null);
-    }
+    let params = json!({ "provider": "aether" });
+    assert!(c.call("providers.get", params.clone()).unwrap_err().contains("not available"));
+    assert_eq!(c.call("providers.cancel", params).unwrap(), Value::Null);
     assert_eq!(c.call("providers.get", json!({ "provider": "nope" })).unwrap_err(), "invalid params");
     let run = json!({ "provider": "warp", "action": { "type": "nonsense" } });
     assert_eq!(c.call("providers.run", run).unwrap_err(), "invalid params");
@@ -2775,4 +2773,288 @@ fn vpngate_import_uses_host_ownership_limits_and_entry_removal() {
     worker.join().unwrap();
     drop(handle);
     std::fs::remove_dir_all(state).unwrap();
+}
+
+/// A sing-box WireGuard server on loopback, standing in for a WARP edge. Whatever arrives through the
+/// tunnel is delivered to loopback: to port `to`, else to the port it was addressed to. It also offers a SOCKS port: with `auto_detect_interface`
+/// the engine cannot dial a loopback WireGuard peer itself, so the test goes through it as an entry.
+struct WireGuardServer {
+    child: std::process::Child,
+    port: u16,
+    socks: u16,
+}
+
+// The two key pairs of RFC 7748 section 6.1, and a second client's from `sing-box generate`.
+const WG_CLIENT_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+const WG_CLIENT_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+const WG_SERVER_PRIVATE: &str = "XasIfmJKikt54X+Lg4AO5m87sSkmGLb9HC+LJ/+I4Os=";
+const WG_SERVER_PUBLIC: &str = "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=";
+const WG_OTHER_PRIVATE: &str = "uLdWaQp0KoHBYwPh2LBLO5Z0WwFO0mg3bEeqzqSYQmA=";
+const WG_OTHER_PUBLIC: &str = "9O9x/uWTxPHEzlDKDX6BuyGemzSRXpOcvcmlff0wDlc=";
+
+impl WireGuardServer {
+    fn start(client_public: &str, to: Option<u16>) -> Self {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let socks = free_port();
+        let config = tmp("wg-server").join("server.json");
+        let server_config = json!({
+            "log": {"disabled": true},
+            "inbounds": [{"type": "socks", "tag": "socks", "listen": "127.0.0.1", "listen_port": socks}],
+            "endpoints": [{
+                "type": "wireguard", "tag": "wg", "listen_port": port,
+                "address": ["172.16.0.1/32"], "private_key": WG_SERVER_PRIVATE,
+                "peers": [{"public_key": client_public, "allowed_ips": ["172.16.0.2/32"], "reserved": [1, 2, 3]}],
+            }],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"rules": [{"inbound": ["wg"], "action": "route", "outbound": "direct",
+                                 "override_address": "127.0.0.1"}]},
+        });
+        let mut server_config = server_config;
+        if let Some(to) = to {
+            server_config["route"]["rules"][0]["override_port"] = json!(to);
+        }
+        std::fs::write(&config, serde_json::to_vec(&server_config).unwrap()).unwrap();
+        let child = std::process::Command::new(engine_dir().join("sing-box.exe"))
+            .args(["run", "-c"])
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self { child, port, socks }
+    }
+
+    fn identity(private_key: &str, endpoint: &str) -> String {
+        format!(
+            "[Interface]\nPrivateKey = {private_key}\nAddress = 172.16.0.2/32\n\
+             [Peer]\nPublicKey = {WG_SERVER_PUBLIC}\nEndpoint = {endpoint}\nReserved = 1,2,3\n"
+        )
+    }
+}
+
+impl Drop for WireGuardServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs a WARP action and returns the state once it has finished.
+fn warp(c: &mut Conn, action: Value) -> Value {
+    c.call("providers.run", json!({ "provider": "warp", "action": action })).unwrap();
+    loop {
+        let status = c.call("providers.get", json!({ "provider": "warp" })).unwrap();
+        if status["busy"] == false {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn get_through(port: u16) -> String {
+    use std::io::Read;
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    client
+        .write_all(b"GET http://198.51.100.1/check HTTP/1.1\r\nHost: 198.51.100.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn run_config(state: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(state.join("run/config.json")).unwrap()).unwrap()
+}
+
+/// [`counting_204`] by its port, for a tunnel server to deliver to.
+fn local_204() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let (url, hits) = counting_204();
+    let port = url.rsplit_once(':').unwrap().1.split('/').next().unwrap().parse().unwrap();
+    (port, hits)
+}
+
+fn import_warp(c: &mut Conn, private_key: &str, endpoint: &str, outer: bool) -> String {
+    let text = WireGuardServer::identity(private_key, endpoint);
+    let status = warp(c, json!({"type": "import", "outer": outer, "text": text}));
+    assert!(status.get("error").is_none(), "{status}");
+    let slot = if outer { "outer" } else { "main" };
+    status["state"][slot]["server_id"].as_str().unwrap().to_string()
+}
+
+/// The engine config, or nothing when no engine has one.
+fn run_config_text(state: &std::path::Path) -> String {
+    std::fs::read_to_string(state.join("run/config.json")).unwrap_or_default()
+}
+
+fn mixed_port(state: &std::path::Path) -> u16 {
+    run_config(state)["inbounds"][0]["listen_port"].as_u64().unwrap() as u16
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Imported identities with real traffic (one hop and WARP-in-WARP), secrecy over the pipe and the
+/// endpoint scan. Nothing here reaches Cloudflare.
+#[test]
+fn warp_identities_carry_traffic_and_their_secrets_stay_inside() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(150);
+    let (sink, hits) = local_204();
+    let count = || hits.load(std::sync::atomic::Ordering::SeqCst);
+    let inner_edge = WireGuardServer::start(WG_CLIENT_PUBLIC, Some(sink));
+    // The outer edge passes the inner tunnel's packets on to the inner edge.
+    let outer_edge = WireGuardServer::start(WG_OTHER_PUBLIC, None);
+    // Upper case: sing-box swaps a lower-case `http://` test URL for its own public HTTPS one.
+    let mut rig = AutoRig::with_config(tmp("state"), |c| {
+        c.with_probe_url("HTTP://198.51.100.1/probe").with_loopback_test_servers()
+    });
+    let endpoint = format!("127.0.0.1:{}", inner_edge.port);
+
+    let id = import_warp(&mut rig.c, WG_CLIENT_PRIVATE, &endpoint, false);
+    let status = rig.c.call("providers.get", json!({"provider": "warp"})).unwrap();
+    let list = rig.c.call("profiles.list", json!({})).unwrap();
+    assert_eq!((list[0]["source"].as_str(), list[0]["protocol"].as_str()), (Some("warp"), Some("wireguard")));
+    for method in ["profiles.get", "profiles.export"] {
+        assert!(rig.c.call(method, json!({"id": id})).unwrap_err().contains("managed by its provider"));
+    }
+    let logs = rig.c.call("logs.tail", json!({"limit": 500})).unwrap();
+    for reply in [status, list, logs] {
+        assert!(!reply.to_string().contains(WG_CLIENT_PRIVATE), "{reply}");
+    }
+
+    // The scan starts an engine for every candidate: the identity's port and Cloudflare's four.
+    let status = warp(&mut rig.c, json!({"type": "scan"}));
+    assert!(status.get("error").is_none(), "{status}");
+    let scan = &status["state"]["scan"];
+    assert_eq!((scan["tested"].as_u64(), scan["endpoint"].as_str()), (Some(5), Some(endpoint.as_str())), "{status}");
+    assert!(scan["working"].as_u64().unwrap() >= 1 && scan["delay_ms"].is_u64(), "{status}");
+
+    // WARP-in-WARP with two identities. Only the outer hop can reach the inner endpoint.
+    let outer = import_warp(&mut rig.c, WG_OTHER_PRIVATE, &format!("127.0.0.1:{}", outer_edge.port), true);
+    let nested = format!("198.51.100.2:{}", inner_edge.port);
+    warp(&mut rig.c, json!({"type": "set_options", "options": {"endpoint": nested, "keepalive": 25}}));
+    rig.c.call("chain.set_entry", json!({"id": outer})).unwrap();
+    let before = count();
+    let tested = rig.c.call("profiles.urltest", json!({"ids": [id]})).unwrap();
+    assert!(tested[0]["ms"].is_u64() && count() > before, "{tested}");
+    rig.c.call("connect", json!({"profile_id": id, "mode": "system_proxy"})).unwrap();
+    let config = run_config(&rig.state);
+    let endpoints = config["endpoints"].as_array().unwrap();
+    let inner_hop = endpoints.iter().find(|e| e["detour"].is_string()).unwrap();
+    let outer_hop = endpoints.iter().find(|e| e.get("detour").is_none()).unwrap();
+    assert_eq!((inner_hop["private_key"].as_str(), inner_hop["mtu"].as_u64()), (Some(WG_CLIENT_PRIVATE), Some(1280)));
+    assert_eq!((outer_hop["private_key"].as_str(), outer_hop["mtu"].as_u64()), (Some(WG_OTHER_PRIVATE), Some(1360)));
+    assert!(endpoints.iter().all(|e| e["peers"][0]["persistent_keepalive_interval"] == 25), "{config}");
+    rig.c.call("disconnect", json!({})).unwrap();
+
+    // One hop through the running engine.
+    warp(&mut rig.c, json!({"type": "set_options", "options": {}}));
+    rig.c.call("chain.set_entry", json!({"id": null})).unwrap();
+    warp(&mut rig.c, json!({"type": "remove", "outer": true}));
+    let socks = format!("socks5://127.0.0.1:{}#entry", inner_edge.socks);
+    let entry = rig.c.call("profiles.import", json!({"text": socks})).unwrap()["added"][0].clone();
+    rig.c.call("chain.set_entry", json!({"id": entry})).unwrap();
+    rig.c.call("connect", json!({"profile_id": id, "mode": "system_proxy"})).unwrap();
+    let before = count();
+    assert!(get_through(mixed_port(&rig.state)).contains("204 No Content"));
+    assert!(count() > before);
+    // A test in a second tunnel with the same key would upset this one.
+    assert_eq!(warp(&mut rig.c, json!({"type": "scan"}))["error"], "disconnect before testing endpoints");
+    rig.c.call("disconnect", json!({})).unwrap();
+    assert_eq!(
+        warp(&mut rig.c, json!({"type": "scan"}))["error"],
+        "turn off the entry server before testing endpoints"
+    );
+    rig.finish();
+}
+
+#[test]
+fn a_replaced_or_removed_warp_identity_leaves_no_running_tunnel_with_its_key() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(90);
+    let edge = WireGuardServer::start(WG_CLIENT_PUBLIC, Some(local_204().0));
+    let mut rig = AutoRig::with_probe_url("http://198.51.100.1/probe");
+    let endpoint = format!("127.0.0.1:{}", edge.port);
+    let id = import_warp(&mut rig.c, WG_CLIENT_PRIVATE, &endpoint, false);
+    let socks = format!("socks5://127.0.0.1:{}#other", edge.socks);
+    let other = rig.c.call("profiles.import", json!({"text": socks})).unwrap()["added"][0].clone();
+    let running = |c: &mut Conn| c.call("status", json!({})).unwrap()["state"] == "running";
+
+    // Replaced while connected to it: the engine is rebuilt with the new key.
+    rig.c.call("connect", json!({"profile_id": id, "mode": "system_proxy"})).unwrap();
+    assert!(run_config_text(&rig.state).contains(WG_CLIENT_PRIVATE));
+    import_warp(&mut rig.c, WG_OTHER_PRIVATE, &endpoint, false);
+    wait_until("the engine restarts with the new key", || {
+        let config = run_config_text(&rig.state);
+        config.contains(WG_OTHER_PRIVATE) && !config.contains(WG_CLIENT_PRIVATE) && running(&mut rig.c)
+    });
+
+    // Removed while it is mounted but not selected: rebuilt without it.
+    rig.c.call("server.switch", json!({"profile_id": other, "flush_connections": true})).unwrap();
+    assert!(run_config_text(&rig.state).contains(WG_OTHER_PRIVATE));
+    warp(&mut rig.c, json!({"type": "remove"}));
+    wait_until("the engine restarts without the key", || {
+        let config = run_config_text(&rig.state);
+        !config.is_empty() && !config.contains(WG_OTHER_PRIVATE) && running(&mut rig.c)
+    });
+    rig.c.call("disconnect", json!({})).unwrap();
+
+    // Removed while it is the server in use: nothing is left running when the action ends.
+    let id = import_warp(&mut rig.c, WG_CLIENT_PRIVATE, &endpoint, false);
+    rig.c.call("connect", json!({"profile_id": id, "mode": "system_proxy"})).unwrap();
+    let port = mixed_port(&rig.state);
+    warp(&mut rig.c, json!({"type": "remove"}));
+    assert!(!running(&mut rig.c));
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "the engine still listens");
+    assert!(!run_config_text(&rig.state).contains(WG_CLIENT_PRIVATE));
+    rig.finish();
+}
+
+#[test]
+fn a_url_test_and_an_endpoint_scan_never_share_an_identity() {
+    if !e2e_or_skip() {
+        return;
+    }
+    watchdog(150);
+    // Never answers, so every test lasts until its timeout.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut rig = AutoRig::with_probe_url("http://198.51.100.1/probe");
+    let endpoint = silent.local_addr().unwrap().to_string();
+    let id = import_warp(&mut rig.c, WG_CLIENT_PRIVATE, &endpoint, false);
+    let run = rig.state.join("run");
+    let engines = move || {
+        let dirs = std::fs::read_dir(&run).into_iter().flatten().flatten();
+        dirs.filter(|d| d.file_name().to_string_lossy().starts_with("urltest-")).count()
+    };
+
+    rig.c.call("providers.run", json!({"provider": "warp", "action": {"type": "scan"}})).unwrap();
+    wait_until("the scan starts an engine", || engines() == 1);
+    let pipe = rig.pipe.clone();
+    let test = std::thread::spawn(move || {
+        let mut c = Conn::open(&pipe);
+        c.hello();
+        c.call("profiles.urltest", json!({"ids": [id]})).unwrap()
+    });
+    let mut most = 0;
+    while !test.is_finished() {
+        most = most.max(engines());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(most, 1, "two engines held the identity at once");
+    test.join().unwrap();
+    rig.c.call("providers.cancel", json!({"provider": "warp"})).unwrap();
+    wait_until("the scan ends", || {
+        rig.c.call("providers.get", json!({"provider": "warp"})).unwrap()["busy"] == false
+    });
+    rig.finish();
 }

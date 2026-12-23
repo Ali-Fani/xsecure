@@ -43,6 +43,10 @@ impl Driver for WireGuard {
             .q("mtu")
             .map(|m| m.parse::<u16>().map_err(|_| LinkError::BadValue("mtu")))
             .transpose()?;
+        let keepalive = p
+            .q("keepalive")
+            .map(|k| k.parse::<u16>().map_err(|_| LinkError::BadValue("keepalive")))
+            .transpose()?;
         let (pre_shared_key, local_addresses) = (key("presharedkey"), list(p.q("address")));
         Ok(p.profile(Protocol::WireGuard {
             private_key,
@@ -51,6 +55,7 @@ impl Driver for WireGuard {
             local_addresses,
             mtu,
             reserved,
+            keepalive,
         }))
     }
     fn export(&self, profile: &Profile) -> String {
@@ -61,6 +66,7 @@ impl Driver for WireGuard {
             local_addresses,
             mtu,
             reserved,
+            keepalive,
         } = &profile.protocol
         else {
             mismatch(self.name())
@@ -76,6 +82,9 @@ impl Driver for WireGuard {
         }
         if let Some(r) = reserved {
             q.push(("reserved".into(), format!("{},{},{}", r[0], r[1], r[2])));
+        }
+        if let Some(k) = keepalive {
+            q.push(("keepalive".into(), k.to_string()));
         }
         build_url("wireguard", Some(&enc(private_key)), profile, &q)
     }
@@ -103,6 +112,7 @@ impl Driver for WireGuard {
             local_addresses,
             mtu,
             reserved,
+            keepalive,
         } = &profile.protocol
         else {
             mismatch(self.name())
@@ -114,6 +124,7 @@ impl Driver for WireGuard {
         put(&mut peer, "pre_shared_key", some_str(pre_shared_key));
         peer.insert("allowed_ips".into(), json!(["0.0.0.0/0", "::/0"]));
         put(&mut peer, "reserved", reserved.map(|r| json!(r)));
+        put(&mut peer, "persistent_keepalive_interval", keepalive.map(|k| json!(k)));
         let mut e = Map::new();
         e.insert("type".into(), json!("wireguard"));
         e.insert("tag".into(), json!(tag));
@@ -263,6 +274,7 @@ mod tests {
                 local_addresses: vec!["10.0.0.2/32".into()],
                 mtu: Some(1280),
                 reserved: Some([1, 2, 3]),
+                keepalive: None,
             },
         };
         assert!(profile == expected, "WireGuard fixture");

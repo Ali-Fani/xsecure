@@ -22,6 +22,8 @@ use crate::store::MAX_INPUT;
 
 const MAX_REDIRECTS: usize = 5;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cloudflare's device API refuses some TLS 1.3 clients; the known third-party client uses 1.2.
+const TLS12_ONLY_HOST: &str = "api.cloudflareclient.com";
 
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
@@ -461,6 +463,16 @@ pub(crate) fn send(request: &HttpRequest, proxy: Option<&str>) -> Result<HttpRes
         verify_resolved_host(&target.host, target.port)?;
     }
     let session = open_session(request.user_agent, request.timeout, proxy)?;
+    if request.host == TLS12_ONLY_HOST {
+        let protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        // SAFETY: a live session and a u32 option of its own size.
+        if unsafe {
+            WinHttpSetOption(session.0, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols as *const u32 as *const c_void, 4)
+        } == 0
+        {
+            return Err(last_err());
+        }
+    }
     let verb = match request.verb {
         Verb::Get => "GET",
         Verb::Post => "POST",

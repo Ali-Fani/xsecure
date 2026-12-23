@@ -89,7 +89,7 @@ handle them.
 
 ### Sources
 
-A source such as VPN Gate runs one action
+A source (WARP and VPN Gate; Aether is reserved and reports unavailable) runs one action
 at a time on its own thread. It reaches the service only through `SourceCx`: load and save its own
 data, add or remove its servers, and fetch over HTTPS from a fixed host. It never sees the store
 or a lock. Its data is capped at 256 KiB inside the encrypted state.

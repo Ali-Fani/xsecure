@@ -239,6 +239,8 @@ pub struct Store {
     /// True when `state.bin` on disk is known-good (loaded, or absent). False after recovering
     /// from `.bak`: the bad main file must not be rotated into `.bak` on the next save.
     main_verified: bool,
+    /// Changes are being collected for one save.
+    staging: bool,
 }
 
 /// Random 128-bit id as 32 hex chars.
@@ -355,16 +357,16 @@ impl Store {
         let raw = match fs::read(dir.join(STATE_FILE)) {
             Ok(raw) => raw,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self { dir, scope, state: State::default(), main_verified: true });
+                return Ok(Self { dir, scope, state: State::default(), main_verified: true, staging: false });
             }
             Err(e) => return Err(e),
         };
         if let Ok(state) = decode(&raw) {
-            return Ok(Self { dir, scope, state, main_verified: true });
+            return Ok(Self { dir, scope, state, main_verified: true, staging: false });
         }
         if let Some(state) = fs::read(dir.join(BAK_FILE)).ok().and_then(|b| decode(&b).ok()) {
             crate::log_warn!("state.bin could not be decrypted or parsed; recovered from state.bin.bak");
-            return Ok(Self { dir, scope, state, main_verified: false });
+            return Ok(Self { dir, scope, state, main_verified: false, staging: false });
         }
         match quarantine(&dir) {
             Ok(path) => crate::log_warn!(
@@ -373,10 +375,14 @@ impl Store {
             ),
             Err(e) => crate::log_error!("state.bin is corrupt and could not be quarantined ({e}); starting with empty state"),
         }
-        Ok(Self { dir, scope, state: State::default(), main_verified: true })
+        Ok(Self { dir, scope, state: State::default(), main_verified: true, staging: false })
     }
 
     fn save(&mut self) -> io::Result<()> {
+        // `commit_provider` saves once, at its end.
+        if self.staging {
+            return Ok(());
+        }
         let json = serde_json::to_vec(&self.state).map_err(|e| invalid(e.to_string()))?;
         let blob = secrets::protect(&json, self.scope)?;
         if self.main_verified
@@ -553,6 +559,26 @@ impl Store {
                 record.insert("data".into(), data);
             }
         })
+    }
+
+    /// Saves a provider's data and servers together: all of it is stored, or nothing changes.
+    /// `None` removes that server.
+    pub fn commit_provider(&mut self, provider: &str, data: Value, servers: Vec<(&str, Option<Profile>)>) -> io::Result<()> {
+        let before = self.state.clone();
+        self.staging = true;
+        let staged = (|| {
+            self.set_provider_data(provider, data)?;
+            for (key, profile) in servers {
+                if let Some(profile) = profile {
+                    self.put_provider_server(provider, key, profile)?;
+                } else if let Some(id) = self.provider_server(provider, key).map(|s| s.id.clone()) {
+                    self.remove(&id)?;
+                }
+            }
+            Ok(())
+        })();
+        self.staging = false;
+        staged.and_then(|()| self.save()).inspect_err(|_| self.state = before)
     }
 
     /// The mapped profile, or None if the user removed it.

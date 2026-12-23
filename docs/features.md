@@ -27,12 +27,49 @@ Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.m
 | Mullvad split-tunnel driver ≥ 1.3 (signed, unmodified) | Driver for kind C | **v1** | Fallback: app exclude only |
 | DNS tunnels (DNSTT and similar) | SOCKS sidecar | Planned | |
 
+Planned providers, not available yet: Aether, DNSTT ([ADR 0012](adr/0012-provider-layer.md)).
+
+## VPN Gate
+
 **VPN Gate** is built in under Settings → Protocols. Review and accept the logging notice, refresh the list,
 then add an individual relay to Servers. VPN Gate logs your IP address when you fetch the list and logs
 your IP address and destinations when you connect. Volunteer relay operators log connection addresses and
 packet headers. Academic-use-only entries are filtered from discovery. Added relays use OpenVPN.
 
-Planned providers include Cloudflare WARP, Aether, and DNSTT ([ADR 0012](adr/0012-provider-layer.md)).
+## Cloudflare WARP
+
+WARP servers are ordinary WireGuard profiles owned by the provider, so their keys, token and
+licence cannot be read or exported. **Everyone who uses this PC shares the identity.** Nothing
+contacts Cloudflare until you ask.
+
+- **Identity:** register one (you accept Cloudflare's terms first), or import your own `.conf` file
+  or `wireguard://` link; its keepalive is used unless you set one. Removing it is local only: a
+  registered device stays at Cloudflare. Replacing or removing an identity stops any connection
+  that holds the old key, and rebuilds it if it can.
+- **WARP+:** enter a licence key and refresh the account. A new registration does not reuse it.
+- **WARP-in-WARP:** a second identity to select as the entry server (see chaining).
+- **Options:** endpoint and outer endpoint, endpoint IP family, tunnel IP family, MTU, keepalive,
+  reserved bytes. With a keepalive set, the tunnel may stay up while another server is in use.
+  The IP family choices apply where the identity lists addresses of that family.
+- **Scan:** tries up to 12 of the identity's endpoints with real traffic and keeps the fastest.
+  Disconnect and turn the entry server off first. A scan and a URL test or quality check of a
+  WARP server take turns.
+
+Not offered:
+
+| Option | Why |
+|---|---|
+| Noise/obfuscation, SNI, Client Hello fragmentation, ECH, TLS verification, MASQUE, NAT64, handshake-via | These belong to Aether's own transport (phase 2), not plain WireGuard |
+| Five scan modes | There is one scan, with real traffic |
+| Automatic MTU search | Needs a large-packet test that does not exist |
+| Getting an identity through another tunnel | Registration uses the current connection, otherwise direct; or import |
+| DNS-only and Families modes | Use the DNS settings |
+| Upstream proxy | Use an entry server |
+| Organisation (Zero Trust) enrollment | Not in scope |
+
+Not yet verified against Cloudflare itself: registration, licence and account calls (Cloudflare may
+refuse a client that does not look like its own app), traffic through real endpoints, WARP+, whether
+reserved bytes are required, a successful scan, and WARP-in-WARP traffic.
 
 ## Protocols
 

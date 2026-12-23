@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import { warpStrings } from "./warp/strings";
 import { vpnGateStrings } from "./vpngate/strings";
 
 export type StringMap = Readonly<Record<string, string>>;
@@ -76,4 +77,4 @@ export function mergeStrings<
 }
 
 /** Namespaced EN/FA string bundles contributed by providers. */
-export const providerStrings = [vpnGateStrings] as const satisfies readonly LocalePair[];
+export const providerStrings = [warpStrings, vpnGateStrings] as const satisfies readonly LocalePair[];

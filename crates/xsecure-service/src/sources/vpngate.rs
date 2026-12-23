@@ -126,7 +126,7 @@ impl CachedRelay {
     fn name(&self) -> String {
         // Profile names appear in usage records. Derive a stable label without a raw relay address.
         let digest = format!("{:x}", Sha256::digest(self.relay.key.as_bytes()));
-        format!("VPN Gate {}", &digest[..12])
+        format!("VPN Gate {} {}", self.relay.country, &digest[..6])
     }
 
     fn profile(&self) -> Option<Profile> {

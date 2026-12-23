@@ -62,6 +62,8 @@ impl Quality {
         targets: Vec<(String, Profile)>,
         rejected: Vec<(String, &str)>,
         remote_dns: String,
+        // Held for the whole check when it tests a provider's server.
+        gate: Option<Arc<Mutex<()>>>,
     ) -> Result<(), String> {
         let cancel = CancelToken::new();
         {
@@ -85,7 +87,10 @@ impl Quality {
                 }
             }
             let guard = Finished(this);
-            guard.0.run(&targets, &remote_dns, &cancel);
+            let _probes = gate.as_deref().map(lock_or_recover);
+            if !cancel.is_cancelled() {
+                guard.0.run(&targets, &remote_dns, &cancel);
+            }
         });
         Ok(())
     }
@@ -306,4 +311,31 @@ fn failed(id: String, error: String) -> ipc::QualityEntry {
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_of_a_provider_server_waits_for_the_other_test() {
+        let dir = std::env::temp_dir().join(format!("xsecure-quality-gate-{}", std::process::id()));
+        let quality = Arc::new(Quality::new(dir.clone(), dir.clone(), dir));
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let (mut profiles, _) = xsecure_core::parse_many("socks5://127.0.0.1:1");
+        let targets = vec![("a".to_string(), profiles.remove(0))];
+        Quality::start(&quality, targets, Vec::new(), "1.1.1.1".into(), Some(gate.clone())).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((quality.state().running, quality.state().done), (true, 0));
+
+        quality.cancel();
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while quality.state().running {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(quality.state().done, 0, "cancelled while waiting: nothing is tested");
+    }
 }

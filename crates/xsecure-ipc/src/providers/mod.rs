@@ -76,6 +76,8 @@ impl ProviderAction {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "provider", content = "state", rename_all = "snake_case")]
+// One is built per `providers.get`, so boxing would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum ProviderState {
     Warp(warp::State),
     Vpngate(vpngate::State),

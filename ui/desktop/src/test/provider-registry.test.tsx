@@ -45,7 +45,10 @@ describe("provider registry", () => {
     expect(psiphon.profileFields?.Psiphon).toBeDefined();
 
     expect(byId("vpngate").settingsTab?.group).toBe("protocols");
-    for (const id of ["warp", "aether", "dnstt"] as const) {
+    expect(byId("warp").addServer).toBeUndefined();
+    expect(byId("warp").settingsTab?.group).toBe("protocols");
+
+    for (const id of ["aether", "dnstt"] as const) {
       const reserved = byId(id);
       expect(reserved.addServer).toBeUndefined();
       expect(reserved.settingsTab).toBeUndefined();
@@ -145,8 +148,10 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "warp",
       "vpngate",
     ]);
+    expect(SETTINGS_TABS.filter((tab) => tab.group === "protocols").map((tab) => tab.id)).toEqual(["warp", "vpngate"]);
 
     const Dummy = () => null;
     expect(() =>
@@ -288,6 +293,7 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "warp",
       "vpngate",
       "synthetic-warp",
     ]);
@@ -310,6 +316,7 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "warp",
       "vpngate",
     ]);
     expect("synthetic_warp_label" in en).toBe(false);

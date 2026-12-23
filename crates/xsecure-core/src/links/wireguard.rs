@@ -2,6 +2,9 @@
 
 //! WireGuard `.conf` INI parser (`[Interface]` + `[Peer]`).
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use super::{LinkError, Res, default_name, host_port, list, non_empty, require};
 use crate::profile::{AmneziaWgParams, Profile, Protocol};
 
@@ -20,11 +23,21 @@ fn parse_u32(val: &str, what: &'static str) -> Res<u32> {
     val.parse::<u32>().map_err(|_| LinkError::BadValue(what))
 }
 
+/// The `N` bytes of a base64 WireGuard key or reserved field.
+pub fn decode_wireguard_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
+    STANDARD.decode(text.trim()).ok()?.try_into().ok()
+}
+
+pub fn encode_wireguard_bytes(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
 /// Parse a WireGuard or AmneziaWG `.conf` file into a `Profile`.
 pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
     let (mut private_key, mut mtu, mut local_addresses) = (None::<String>, None::<u16>, Vec::new());
     let (mut peer_public_key, mut pre_shared_key, mut endpoint, mut reserved) =
         (None::<String>, None::<String>, None::<String>, None::<[u8; 3]>);
+    let mut keepalive = None::<u16>;
     let mut awg = AmneziaWgParams::default();
     let mut section = Section::None;
     let mut seen_interface = false;
@@ -84,6 +97,8 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
                 "publickey" => peer_public_key = Some(val.to_string()),
                 "presharedkey" => pre_shared_key = non_empty(Some(val.to_string())),
                 "endpoint" => endpoint = Some(val.to_string()),
+                // `off` and 0 both mean none.
+                "persistentkeepalive" => keepalive = val.parse().ok().filter(|k| *k > 0),
                 "reserved" => {
                     let b: Vec<u8> = val
                         .split(',')
@@ -122,6 +137,7 @@ pub fn parse_wireguard_conf(text: &str, fallback_name: &str) -> Res<Profile> {
             local_addresses,
             mtu,
             reserved,
+            keepalive,
         }
     } else {
         Protocol::AmneziaWg {

@@ -7,7 +7,7 @@ import fa from "@/i18n/fa.json";
 import { ipc } from "@/lib/ipc";
 import { DEFAULT_UI_SETTINGS, mockBackend } from "@/lib/ipc-mock";
 
-const IDS = ["general", "appearance", "connection", "chaining", "system", "vpngate"];
+const IDS = ["general", "appearance", "connection", "chaining", "system", "warp", "vpngate"];
 const initialSettings = { ...mockBackend.settings };
 
 const tab = (id: string) => screen.getByTestId(`settings-tab-${id}`);
@@ -35,7 +35,7 @@ describe("tabbed settings", () => {
     mockBackend.uiSettings = { ...DEFAULT_UI_SETTINGS };
   });
 
-  it("lists app and protocol tabs and shows each app tab's controls", async () => {
+  it("lists the app tabs, then the protocol tabs, and shows each one's controls", async () => {
     await openSettings();
     const list = screen.getByRole("tablist", { name: "Settings" });
     expect(list).toHaveAttribute("aria-orientation", "vertical");
