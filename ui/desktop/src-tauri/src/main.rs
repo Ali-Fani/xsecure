@@ -402,6 +402,36 @@ async fn ipc_chain_path(bridge: State<'_, Arc<IpcBridge>>) -> Result<Value, Stri
 }
 
 #[tauri::command]
+async fn ipc_providers_list(bridge: State<'_, Arc<IpcBridge>>) -> Result<Value, String> {
+    call_bridge(&bridge, "providers.list", json!({})).await
+}
+
+#[tauri::command]
+async fn ipc_providers_get(
+    bridge: State<'_, Arc<IpcBridge>>,
+    provider: String,
+) -> Result<Value, String> {
+    call_bridge(&bridge, "providers.get", json!({ "provider": provider })).await
+}
+
+/// `action` is the whole `ProviderAction`, so it is the params.
+#[tauri::command]
+async fn ipc_providers_run(
+    bridge: State<'_, Arc<IpcBridge>>,
+    action: Value,
+) -> Result<Value, String> {
+    call_bridge(&bridge, "providers.run", action).await
+}
+
+#[tauri::command]
+async fn ipc_providers_cancel(
+    bridge: State<'_, Arc<IpcBridge>>,
+    provider: String,
+) -> Result<Value, String> {
+    call_bridge(&bridge, "providers.cancel", json!({ "provider": provider })).await
+}
+
+#[tauri::command]
 async fn ipc_profiles_ping(
     bridge: State<'_, Arc<IpcBridge>>,
     ids: Vec<String>,
@@ -881,6 +911,10 @@ fn main() {
             ipc_chain_get,
             ipc_chain_set_entry,
             ipc_chain_path,
+            ipc_providers_list,
+            ipc_providers_get,
+            ipc_providers_run,
+            ipc_providers_cancel,
             ipc_profiles_ping,
             ipc_profiles_urltest,
             ipc_quality_start,

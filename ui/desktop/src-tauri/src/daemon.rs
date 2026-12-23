@@ -19,7 +19,7 @@ use xsecure_client::{
     DEFAULT_SERVICE_NAME, IpcClient, ServiceState, query_service_state, service_exe_candidates,
     user_pipe_path,
 };
-use xsecure_ipc::{Capabilities, ImportResult, ProfileDetail, RuntimeMode};
+use xsecure_ipc::{Capabilities, ImportResult, ProfileDetail, ProfileSummary, RuntimeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -307,7 +307,7 @@ pub fn export_profiles_for_migration(
         .map_err(|_| "Could not read the user-mode server list.")?;
     let mut exported = MigrationExports::default();
     for p in profiles {
-        if p.group.is_some() {
+        if stays_managed(&p) {
             exported.managed += 1;
             continue;
         }
@@ -331,6 +331,11 @@ pub fn export_profiles_for_migration(
         }
     }
     Ok(exported)
+}
+
+/// A subscription or a provider owns the server, so it is not copied to another service.
+fn stays_managed(profile: &ProfileSummary) -> bool {
+    profile.group.is_some() || profile.source.is_some()
 }
 
 fn openvpn_migration_link(detail: &ProfileDetail) -> Option<String> {
@@ -578,6 +583,20 @@ mod tests {
         let profile: serde_json::Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
         assert_eq!(profile, detail.profile);
+    }
+
+    #[test]
+    fn migration_counts_a_provider_server_as_managed() {
+        let server = |extra: serde_json::Value| {
+            let mut summary = json!({
+                "id": "a", "name": "n", "server": "s", "port": 1, "protocol": "trojan"
+            });
+            summary.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ProfileSummary>(summary).unwrap()
+        };
+        assert!(stays_managed(&server(json!({ "source": "warp" }))));
+        assert!(stays_managed(&server(json!({ "group": "subscription" }))));
+        assert!(!stays_managed(&server(json!({}))));
     }
 
     #[test]

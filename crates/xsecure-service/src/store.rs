@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use xsecure_core::{Profile, SplitTunnel, parse_many};
 
 /// Cap on pasted/subscription input (docs/architecture.md test gaps).
@@ -21,6 +22,8 @@ const MAX_QUARANTINED: usize = 3;
 const STATE_FILE: &str = "state.bin";
 /// Copy of the previous good `state.bin`, used when the main file cannot be decoded.
 const BAK_FILE: &str = "state.bin.bak";
+/// Cap on the servers one provider may own.
+const MAX_PROVIDER_SERVERS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredProfile {
@@ -133,8 +136,41 @@ pub struct State {
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub settings: Settings,
+    /// One record per source: `{"data": <the source's own>, "servers": {"<key>": "<profile id>"}}`.
+    /// Raw JSON, edited in place, so fields of newer versions survive. Which provider owns a server
+    /// is stored here, not on the profile: older versions would drop a field inside a profile.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    providers: serde_json::Map<String, Value>,
     #[serde(flatten)]
-    extra: serde_json::Map<String, serde_json::Value>,
+    extra: serde_json::Map<String, Value>,
+}
+
+type Record = serde_json::Map<String, Value>;
+
+/// `None` when the record or its `servers` is not an object: such a source must not be written.
+fn well_formed(record: &Value) -> Option<&Record> {
+    record.as_object().filter(|r| r.get("servers").is_none_or(Value::is_object))
+}
+
+fn server_ids(record: &Value) -> impl Iterator<Item = &str> {
+    record.get("servers").and_then(Value::as_object).into_iter().flat_map(|s| s.values()).filter_map(Value::as_str)
+}
+
+impl State {
+    fn record(&self, provider: &str) -> Option<&Record> {
+        self.providers.get(provider).and_then(well_formed)
+    }
+
+    /// The provider's record, created when missing. Callers have checked it is [`well_formed`].
+    fn record_mut(&mut self, provider: &str) -> Option<&mut Record> {
+        self.providers.entry(provider).or_insert_with(|| Value::Object(Record::new())).as_object_mut()
+    }
+
+    fn drop_provider_servers(&mut self, gone: impl Fn(&str) -> bool) {
+        for servers in self.providers.values_mut().filter_map(|r| r.get_mut("servers")?.as_object_mut()) {
+            servers.retain(|_, id| !id.as_str().is_some_and(&gone));
+        }
+    }
 }
 
 /// Keep records from newer versions in their original array positions, outside
@@ -474,6 +510,8 @@ impl Store {
         self.mutate(|s| {
             let n = s.profiles.len();
             s.profiles.readable.retain(|p| p.id != id);
+            // Only the mapping: the provider's data, such as an identity, stays.
+            s.drop_provider_servers(|mapped| mapped == id);
             for sub in &mut s.subscriptions {
                 sub.profile_ids.retain(|p| p != id);
             }
@@ -482,6 +520,77 @@ impl Store {
             }
             s.profiles.len() != n
         })
+    }
+
+    pub fn provider_data(&self, provider: &str) -> Option<&Value> {
+        self.state.record(provider)?.get("data")
+    }
+
+    fn check_record(&self, provider: &str) -> io::Result<()> {
+        match self.state.providers.get(provider) {
+            Some(record) if well_formed(record).is_none() => Err(invalid("this provider's stored record is damaged")),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn set_provider_data(&mut self, provider: &str, data: Value) -> io::Result<()> {
+        self.check_record(provider)?;
+        self.mutate(|s| {
+            if let Some(record) = s.record_mut(provider) {
+                record.insert("data".into(), data);
+            }
+        })
+    }
+
+    /// The mapped profile, or None if the user removed it.
+    pub fn provider_server(&self, provider: &str, key: &str) -> Option<&StoredProfile> {
+        self.get(self.state.record(provider)?.get("servers")?.get(key)?.as_str()?)
+    }
+
+    /// Replaces in place and keeps the id, or adds with a new id and `group: None`.
+    pub fn put_provider_server(&mut self, provider: &str, key: &str, profile: Profile) -> io::Result<String> {
+        let err = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
+        let allowed = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-');
+        if !(1..=64).contains(&key.len()) || !key.bytes().all(allowed) {
+            return Err(err("invalid provider server name"));
+        }
+        self.check_record(provider)?;
+        let existing = self.provider_server(provider, key).map(|p| p.id.clone());
+        if existing.is_none() {
+            let servers = self.state.record(provider).and_then(|r| r.get("servers")?.as_object());
+            let others = servers.map_or(0, |s| {
+                s.iter().filter(|(k, id)| *k != key && id.as_str().is_some_and(|id| self.get(id).is_some())).count()
+            });
+            if others >= MAX_PROVIDER_SERVERS {
+                return Err(err("this provider has too many servers"));
+            }
+            if self.state.profiles.len() >= MAX_PROFILES {
+                return Err(err("too many profiles"));
+            }
+        }
+        self.mutate(|s| {
+            if let Some(id) = existing {
+                if let Some(sp) = s.profiles.readable.iter_mut().find(|p| p.id == id) {
+                    sp.profile = profile;
+                }
+                return id;
+            }
+            let id = new_id();
+            s.profiles.readable.push(StoredProfile { id: id.clone(), profile, group: None });
+            if let Some(servers) = s
+                .record_mut(provider)
+                .and_then(|r| r.entry("servers").or_insert_with(|| Value::Object(Record::new())).as_object_mut())
+            {
+                servers.insert(key.into(), Value::String(id.clone()));
+            }
+            id
+        })
+    }
+
+    /// Which provider owns this profile. Scans the `servers` of every record, readable `data` or not.
+    pub fn provider_of(&self, profile_id: &str) -> Option<&str> {
+        let owner = self.state.providers.iter().find(|(_, record)| server_ids(record).any(|id| id == profile_id));
+        owner.map(|(provider, _)| provider.as_str())
     }
 
     pub fn subscriptions(&self) -> &[Subscription] {

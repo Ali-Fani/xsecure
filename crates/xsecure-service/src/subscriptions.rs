@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinHttp::*;
 use xsecure_core::{LinkError, Profile};
 
+use crate::sources::{HttpRequest, HttpResponse, Verb};
 use crate::store::MAX_INPUT;
 
 const MAX_REDIRECTS: usize = 5;
@@ -320,25 +321,52 @@ enum Hop {
     Redirect(String),
 }
 
-fn fetch_once(session: &Handle, t: &ParsedUrl, opts: &FetchOptions, deadline: Instant) -> Result<Hop, FetchError> {
-    let host = wide(t.host.trim_matches(['[', ']']));
-    let conn = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), t.port, 0) });
+/// A sent request whose status has arrived. The request is closed before its connection.
+struct Opened {
+    req: Handle,
+    _conn: Handle,
+    status: u32,
+}
+
+struct Outgoing<'a> {
+    https: bool,
+    host: &'a str,
+    port: u16,
+    path: &'a str,
+    verb: &'a str,
+    headers: &'a [(&'static str, String)],
+    body: &'a [u8],
+    /// `WINHTTP_DISABLE_*` flags.
+    disable: u32,
+}
+
+fn open_request(session: &Handle, out: &Outgoing<'_>) -> Result<Opened, FetchError> {
+    let host = wide(out.host.trim_matches(['[', ']']));
+    let conn = Handle(unsafe { WinHttpConnect(session.0, host.as_ptr(), out.port, 0) });
     if conn.0.is_null() {
         return Err(last_err());
     }
-    let path = wide(&t.path);
-    let verb = wide("GET");
-    let flags = if t.https { WINHTTP_FLAG_SECURE } else { 0 };
+    let path = wide(out.path);
+    let verb = wide(out.verb);
+    let flags = if out.https { WINHTTP_FLAG_SECURE } else { 0 };
     let req = Handle(unsafe { WinHttpOpenRequest(conn.0, verb.as_ptr(), path.as_ptr(), null(), null(), null(), flags) });
     if req.0.is_null() {
         return Err(last_err());
     }
-    // We follow redirects ourselves so every hop is validated before any request is sent.
-    let off: u32 = WINHTTP_DISABLE_REDIRECTS;
+    let off = out.disable;
     if unsafe { WinHttpSetOption(req.0, WINHTTP_OPTION_DISABLE_FEATURE, &off as *const u32 as *const c_void, 4) } == 0 {
         return Err(last_err());
     }
-    if unsafe { WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) } == 0
+    for (name, value) in out.headers {
+        let header = wide(&format!("{name}: {value}"));
+        // u32::MAX: the text is null-terminated.
+        if unsafe { WinHttpAddRequestHeaders(req.0, header.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD) } == 0 {
+            return Err(last_err());
+        }
+    }
+    let len = u32::try_from(out.body.len()).map_err(|_| FetchError::TooLarge(u32::MAX as usize))?;
+    let body = if out.body.is_empty() { null() } else { out.body.as_ptr() as *const c_void };
+    if unsafe { WinHttpSendRequest(req.0, null(), 0, body, len, len, 0) } == 0
         || unsafe { WinHttpReceiveResponse(req.0, null_mut()) } == 0
     {
         return Err(last_err());
@@ -358,6 +386,46 @@ fn fetch_once(session: &Handle, t: &ParsedUrl, opts: &FetchOptions, deadline: In
     {
         return Err(last_err());
     }
+    Ok(Opened { req, _conn: conn, status })
+}
+
+fn read_body(req: &Handle, max_bytes: usize, deadline: Instant) -> Result<Vec<u8>, FetchError> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if Instant::now() > deadline {
+            return Err(FetchError::Timeout);
+        }
+        let mut n: u32 = 0;
+        if unsafe { WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut n) } == 0 {
+            return Err(last_err());
+        }
+        if n == 0 {
+            return Ok(body);
+        }
+        if body.len() + n as usize > max_bytes {
+            return Err(FetchError::TooLarge(max_bytes));
+        }
+        body.extend_from_slice(&chunk[..n as usize]);
+    }
+}
+
+fn fetch_once(session: &Handle, t: &ParsedUrl, opts: &FetchOptions, deadline: Instant) -> Result<Hop, FetchError> {
+    let opened = open_request(
+        session,
+        &Outgoing {
+            https: t.https,
+            host: &t.host,
+            port: t.port,
+            path: &t.path,
+            verb: "GET",
+            headers: &[],
+            body: &[],
+            // We follow redirects ourselves so every hop is validated before any request is sent.
+            disable: WINHTTP_DISABLE_REDIRECTS,
+        },
+    )?;
+    let (req, status) = (&opened.req, opened.status);
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
         let mut buf = vec![0u16; 4096];
         let mut blen = (buf.len() * 2) as u32;
@@ -373,28 +441,55 @@ fn fetch_once(session: &Handle, t: &ParsedUrl, opts: &FetchOptions, deadline: In
     if !(200..300).contains(&status) {
         return Err(FetchError::Status(status));
     }
-    let mut body = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        if Instant::now() > deadline {
-            return Err(FetchError::Timeout);
-        }
-        let mut n: u32 = 0;
-        if unsafe { WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, chunk.len() as u32, &mut n) } == 0 {
-            return Err(last_err());
-        }
-        if n == 0 {
-            return Ok(Hop::Body(body));
-        }
-        if body.len() + n as usize > opts.max_bytes {
-            return Err(FetchError::TooLarge(opts.max_bytes));
-        }
-        body.extend_from_slice(&chunk[..n as usize]);
+    read_body(req, opts.max_bytes, deadline).map(Hop::Body)
+}
+
+/// One HTTPS request of a provider. Unlike [`fetch`], every status is returned with its body and a
+/// redirect is never followed. No cookies, and no automatic authentication: the service runs as
+/// SYSTEM and must not offer the machine's credentials.
+pub(crate) fn send(request: &HttpRequest, proxy: Option<&str>) -> Result<HttpResponse, FetchError> {
+    let deadline = Instant::now() + request.timeout;
+    let path = request.path.as_str();
+    if !path.starts_with('/') || path.chars().any(|c| matches!(c, '#' | '\\') || c.is_control() || c.is_whitespace()) {
+        return bad("illegal path");
     }
+    let target = validate_url(&format!("https://{}{path}", request.host), false)?;
+    if request.headers.iter().any(|(_, value)| value.chars().any(char::is_control)) {
+        return bad("illegal header");
+    }
+    if proxy.is_none() {
+        verify_resolved_host(&target.host, target.port)?;
+    }
+    let session = open_session(request.user_agent, request.timeout, proxy)?;
+    let verb = match request.verb {
+        Verb::Get => "GET",
+        Verb::Post => "POST",
+        Verb::Put => "PUT",
+        Verb::Patch => "PATCH",
+        Verb::Delete => "DELETE",
+    };
+    let opened = open_request(
+        &session,
+        &Outgoing {
+            https: target.https,
+            host: &target.host,
+            port: target.port,
+            path: &target.path,
+            verb,
+            headers: &request.headers,
+            body: &request.body,
+            disable: WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
+        },
+    )?;
+    let body = read_body(&opened.req, request.max_bytes, deadline)?;
+    Ok(HttpResponse { status: opened.status, body })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
     use super::*;
 
     #[test]
@@ -471,5 +566,103 @@ mod tests {
         assert!(verify_resolved_host("100.64.0.1", 443).is_err());
         assert!(verify_resolved_host("8.8.8.8", 443).is_ok());
         assert!(verify_resolved_host("localhost", 443).is_err());
+    }
+
+    /// Serves one canned reply on loopback and hands back what it received.
+    fn serve(reply: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                got.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&got);
+                let body_len = text
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .unwrap_or(0);
+                if n == 0 || text.split_once("\r\n\r\n").is_some_and(|(_, body)| body.len() >= body_len) {
+                    break;
+                }
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        (port, server)
+    }
+
+    /// `open_request` then `read_body`, as `send` uses them, but over plain HTTP to loopback.
+    fn exchange(reply: &'static str, verb: &str, max: usize) -> (u32, Result<Vec<u8>, FetchError>, String) {
+        let (port, server) = serve(reply);
+        let session = open_session("test-agent/1", Duration::from_secs(5), None).unwrap();
+        let headers = [("X-Test", "one two".to_string()), ("Authorization", "Bearer t".to_string())];
+        let opened = open_request(
+            &session,
+            &Outgoing {
+                https: false,
+                host: "127.0.0.1",
+                port,
+                path: "/a?b=1",
+                verb,
+                headers: &headers,
+                body: b"payload",
+                disable: WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
+            },
+        )
+        .unwrap();
+        let body = read_body(&opened.req, max, Instant::now() + Duration::from_secs(5));
+        (opened.status, body, server.join().unwrap())
+    }
+
+    #[test]
+    fn a_request_arrives_as_built_and_any_status_comes_back() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+        let (status, body, got) = exchange(ok, "PATCH", 2);
+        assert_eq!((status, body.unwrap()), (200, b"hi".to_vec()));
+        assert!(got.starts_with("PATCH /a?b=1 HTTP/1.1\r\n"), "{got}");
+        for want in ["X-Test: one two\r\n", "Authorization: Bearer t\r\n", "User-Agent: test-agent/1\r\n"] {
+            assert!(got.contains(want), "{want} is missing from {got}");
+        }
+        assert!(got.ends_with("\r\n\r\npayload"), "{got}");
+
+        let moved = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved";
+        let (status, body, _) = exchange(moved, "GET", 64);
+        assert_eq!((status, body.unwrap()), (302, b"moved".to_vec()));
+        let denied = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno";
+        let (status, body, got) = exchange(denied, "GET", 64);
+        assert_eq!((status, body.unwrap()), (401, b"no".to_vec()));
+        assert!(!got.contains("NTLM"), "no credentials are offered");
+
+        let (_, body, _) = exchange(ok, "POST", 1);
+        assert!(matches!(body, Err(FetchError::TooLarge(1))));
+    }
+
+    #[test]
+    fn send_refuses_bad_paths_and_headers() {
+        let request = |verb, path: &str, header: &str| HttpRequest {
+            verb,
+            host: "example.invalid",
+            path: path.into(),
+            user_agent: "test",
+            headers: vec![("X-Test", header.into())],
+            body: vec![],
+            timeout: Duration::from_secs(5),
+            max_bytes: 16,
+        };
+        for path in ["", "a", "@evil.example/", "/a#b", "/a\\b", "/a b", "/a\r\nX: y", "/a\tb", "/a\u{0}"] {
+            for verb in [Verb::Get, Verb::Post, Verb::Put, Verb::Patch, Verb::Delete] {
+                let result = send(&request(verb, path, "v"), None);
+                assert!(matches!(result, Err(FetchError::InvalidUrl(_))), "{path:?}");
+            }
+        }
+        for header in ["a\r\nX: y", "a\nb", "a\u{0}"] {
+            // A proxy, so nothing is resolved: the header alone must stop it.
+            let result = send(&request(Verb::Get, "/", header), Some("http://127.0.0.1:1"));
+            assert!(matches!(result, Err(FetchError::InvalidUrl(_))), "{header:?}");
+        }
     }
 }

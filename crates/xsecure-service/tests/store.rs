@@ -64,6 +64,117 @@ fn input_cap() {
     assert!(s.add_from_links(&"a".repeat(MAX_INPUT + 1)).is_err());
 }
 
+fn server(link: &str) -> xsecure_core::Profile {
+    xsecure_core::parse_link(link).unwrap()
+}
+
+const WARP_SERVER: &str = "trojan://provider-pass@example.net:443?sni=example.net#warp";
+
+/// The state file as JSON, to plant records an app of this version would not write.
+#[cfg(windows)]
+fn edit_state(dir: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    use xsecure_service::store::dpapi::{protect, unprotect};
+    let path = dir.join("state.bin");
+    let mut state = serde_json::from_slice(&unprotect(&std::fs::read(&path).unwrap()).unwrap()).unwrap();
+    edit(&mut state);
+    std::fs::write(&path, protect(&serde_json::to_vec(&state).unwrap()).unwrap()).unwrap();
+}
+
+#[cfg(windows)]
+fn read_state(dir: &std::path::Path) -> serde_json::Value {
+    use xsecure_service::store::dpapi::unprotect;
+    serde_json::from_slice(&unprotect(&std::fs::read(dir.join("state.bin")).unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn provider_record_round_trips_and_keeps_data_after_removal() {
+    let dir = tmp("provider");
+    let mut s = Store::open(dir.clone()).unwrap();
+    s.add_from_links(LINKS).unwrap();
+    #[cfg(windows)]
+    assert!(read_state(&dir).get("providers").is_none(), "an empty record set is not written");
+
+    let data = serde_json::json!({ "device": "abc" });
+    s.set_provider_data("warp", data.clone()).unwrap();
+    let id = s.put_provider_server("warp", "main", server(WARP_SERVER)).unwrap();
+    let renamed = server("trojan://provider-pass@example.net:8443?sni=example.net#warp2");
+    assert_eq!(s.put_provider_server("warp", "main", renamed.clone()).unwrap(), id, "put twice keeps the id");
+    assert_eq!(s.list().len(), 3);
+
+    let mut s = Store::open(dir.clone()).unwrap();
+    assert_eq!(s.provider_data("warp"), Some(&data));
+    let stored = s.provider_server("warp", "main").unwrap();
+    assert_eq!((stored.id.as_str(), &stored.profile, &stored.group), (id.as_str(), &renamed, &None));
+    assert_eq!(s.provider_of(&id), Some("warp"));
+    assert!(s.provider_of("nope").is_none() && !s.is_managed(&id));
+
+    assert!(s.remove(&id).unwrap());
+    assert!(s.provider_server("warp", "main").is_none() && s.provider_of(&id).is_none());
+    assert_eq!(s.provider_data("warp"), Some(&data), "removing the server keeps the identity");
+    let again = s.put_provider_server("warp", "main", renamed).unwrap();
+    assert_ne!(again, id);
+}
+
+#[test]
+fn provider_server_limits() {
+    let dir = tmp("provider-limits");
+    let mut s = Store::open(dir).unwrap();
+    let long = "a".repeat(65);
+    for key in ["", "A", "a b", "a/b", long.as_str()] {
+        let err = s.put_provider_server("vpngate", key, server(WARP_SERVER)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{key:?}");
+    }
+    for i in 0..50 {
+        s.put_provider_server("vpngate", &format!("relay_{i}.x-y"), server(WARP_SERVER)).unwrap();
+    }
+    assert!(s.put_provider_server("vpngate", "one-more", server(WARP_SERVER)).is_err());
+    s.put_provider_server("vpngate", "relay_0.x-y", server(WARP_SERVER)).unwrap();
+    s.put_provider_server("warp", &"a".repeat(64), server(WARP_SERVER)).unwrap();
+
+    let many: String = (0..xsecure_service::store::MAX_PROFILES - s.list().len())
+        .map(|i| format!("socks://10.0.{}.{}:1080#s\n", i / 256, i % 256))
+        .collect();
+    s.add_from_links(&many).unwrap();
+    assert_eq!(s.list().len(), xsecure_service::store::MAX_PROFILES);
+    assert!(s.put_provider_server("aether", "main", server(WARP_SERVER)).is_err());
+    s.put_provider_server("vpngate", "relay_1.x-y", server(WARP_SERVER)).expect("replacing needs no room");
+}
+
+#[cfg(windows)]
+#[test]
+fn unknown_record_fields_survive_and_a_malformed_record_blocks_only_its_source() {
+    let dir = tmp("provider-raw");
+    let mut s = Store::open(dir.clone()).unwrap();
+    let id = s.put_provider_server("warp", "main", server(WARP_SERVER)).unwrap();
+    drop(s);
+    edit_state(&dir, |state| {
+        state["providers"]["warp"]["later"] = serde_json::json!({ "kept": true });
+        state["providers"]["vpngate"] = serde_json::json!("not an object");
+        state["providers"]["aether"] = serde_json::json!({ "data": 1, "servers": [] });
+    });
+
+    let mut s = Store::open(dir.clone()).unwrap();
+    assert_eq!(s.list().len(), 1);
+    assert_eq!(s.provider_of(&id), Some("warp"));
+    for broken in ["vpngate", "aether"] {
+        assert!(s.provider_data(broken).is_none() && s.provider_server(broken, "main").is_none());
+        let before = std::fs::read(dir.join("state.bin")).unwrap();
+        let err = s.set_provider_data(broken, serde_json::json!({})).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let err = s.put_provider_server(broken, "main", server(WARP_SERVER)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(dir.join("state.bin")).unwrap(), before);
+    }
+    s.set_provider_data("warp", serde_json::json!({ "n": 2 })).unwrap();
+    s.remove(&id).unwrap();
+
+    let state = read_state(&dir);
+    assert_eq!(state["providers"]["warp"]["later"]["kept"], true);
+    assert_eq!(state["providers"]["warp"]["servers"], serde_json::json!({}));
+    assert_eq!(state["providers"]["vpngate"], "not an object");
+    assert_eq!(state["providers"]["aether"]["servers"], serde_json::json!([]));
+}
+
 #[cfg(windows)]
 #[test]
 fn dpapi_round_trip() {

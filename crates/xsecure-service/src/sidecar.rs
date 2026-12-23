@@ -15,30 +15,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use xsecure_core::{
-    Profile, Protocol, SidecarEndpoint, SidecarFiles, SidecarKind, build_awg_config,
-    build_psiphon_config, build_tor_config, build_xray_config,
-};
+use xsecure_core::{Profile, SidecarEndpoint, SidecarFiles, SidecarKind};
 
 use xsecure_core::sidecar::xray::build_xray_chain_hub_config;
 
 use crate::engine_text::{Redactor, failure_reason};
-use crate::supervisor::{EnginePins, Job, RunFolder, free_port, hex, spawn_in_job, strip_ansi};
+use crate::engines::{self, EngineCx, Readiness, random_socks_creds};
+use crate::supervisor::{EnginePins, Job, RunFolder, hex, spawn_in_job, strip_ansi};
 
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const MAX_SIDECAR_LINES: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Readiness {
-    /// Loopback TCP connect succeeds on the SOCKS port.
-    TcpConnect,
-    /// Tor log reports `"Bootstrapped 100%"` and loopback TCP connect succeeds.
-    TorBootstrap,
-    /// Psiphon ConsoleClient emits an active tunnel notice and loopback TCP connect succeeds.
-    PsiphonTunnel,
-}
-
-pub struct SidecarSpec {
+pub(crate) struct SidecarSpec {
     pub label: &'static str,
     pub exe_path: PathBuf,
     pub args: Vec<OsString>,
@@ -49,16 +37,6 @@ pub struct SidecarSpec {
     pub readiness: Readiness,
     pub timeout: Duration,
 }
-
-pub trait Sidecar {
-    fn build_config(&self, profile: &Profile, engine_dir: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String>;
-    fn ready(&self) -> Readiness;
-}
-
-pub struct XraySidecar;
-pub struct TorSidecar;
-pub struct PsiphonSidecar;
-pub struct AmneziaWgSidecar;
 
 /// Open `exe` with read-only sharing (denying write/delete) and verify its SHA-256 without TOCTOU.
 pub fn open_verified_exe_with(exe: &Path, want: &str, label: &str) -> Result<File, String> {
@@ -82,210 +60,9 @@ pub fn open_verified_exe_with(exe: &Path, want: &str, label: &str) -> Result<Fil
     Ok(f)
 }
 
-/// Psiphon network values, supplied by whoever builds or installs the app; never stored in the repo.
-const PSIPHON_NETWORK_FILE: &str = "psiphon-network.json";
-
-fn is_conjure_bridge(line: &str) -> bool {
-    let mut words = line.split_whitespace();
-    match words.next() {
-        Some("Bridge" | "bridge") => words.next() == Some("conjure"),
-        first => first == Some("conjure"),
-    }
-}
-
-fn tor_needs_lyrebird(profile: &Profile) -> bool {
-    matches!(
-        &profile.protocol,
-        Protocol::Tor { bridges, transport }
-            if bridges.iter().any(|b| !is_conjure_bridge(b))
-                || (bridges.is_empty() && transport.as_deref().is_some_and(|t| !t.trim().is_empty()))
-    )
-}
-
-fn tor_needs_conjure(profile: &Profile) -> bool {
-    matches!(&profile.protocol, Protocol::Tor { bridges, .. } if bridges.iter().any(|b| is_conjure_bridge(b)))
-}
-
 /// Returns the executable path(s) required by `kind` for `profile` (for WFP kill-switch and sing-box loop prevention).
 pub fn sidecar_binary_paths(kind: SidecarKind, profile: &Profile, engine_dir: &Path) -> Vec<PathBuf> {
-    match kind {
-        SidecarKind::Xray => vec![engine_dir.join("xray.exe")],
-        SidecarKind::Tor => {
-            let mut paths = vec![engine_dir.join("tor.exe")];
-            if tor_needs_lyrebird(profile) {
-                paths.push(engine_dir.join("lyrebird.exe"));
-            }
-            if tor_needs_conjure(profile) {
-                paths.push(engine_dir.join("conjure-client.exe"));
-            }
-            paths
-        }
-        SidecarKind::Psiphon => vec![engine_dir.join("psiphon-tunnel-core.exe")],
-        SidecarKind::AmneziaWg => vec![engine_dir.join("xsecure-awg.exe")],
-    }
-}
-
-fn random_socks_creds() -> Result<(String, String), String> {
-    let mut ub = [0u8; 16];
-    let mut pb = [0u8; 16];
-    getrandom::fill(&mut ub).map_err(|e| e.to_string())?;
-    getrandom::fill(&mut pb).map_err(|e| e.to_string())?;
-    Ok((hex(&ub), hex(&pb)))
-}
-
-impl Sidecar for XraySidecar {
-    fn build_config(&self, profile: &Profile, engine_dir: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String> {
-        let pins = EnginePins::embedded();
-        let want = pins.get("xray", "exe_sha256").ok_or("xray exe_sha256 pin missing")?;
-        let exe_path = engine_dir.join("xray.exe");
-        let lock = open_verified_exe_with(&exe_path, want, "xray.exe")?;
-
-        let port = free_port()?;
-        let (username, password) = random_socks_creds()?;
-
-        let files = build_xray_config(profile, port, &username, &password).map_err(|e| e.to_string())?;
-        let cfg_path = sidecar_dir.join("xray.json");
-        Ok(SidecarSpec {
-            label: "xray",
-            exe_path: exe_path.clone(),
-            args: vec![OsString::from("run"), OsString::from("-c"), cfg_path.into_os_string()],
-            files,
-            endpoint: SidecarEndpoint { port, username: Some(username), password: Some(password), udp: true },
-            binary_paths: vec![exe_path],
-            locks: vec![lock],
-            readiness: self.ready(),
-            timeout: Duration::from_secs(15),
-        })
-    }
-
-    fn ready(&self) -> Readiness {
-        Readiness::TcpConnect
-    }
-}
-
-impl Sidecar for TorSidecar {
-    fn build_config(&self, profile: &Profile, engine_dir: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String> {
-        let pins = EnginePins::embedded();
-        let tor_want = pins.get("tor", "exe_sha256").ok_or("tor exe_sha256 pin missing")?;
-        let tor_exe = engine_dir.join("tor.exe");
-        let mut locks = vec![open_verified_exe_with(&tor_exe, tor_want, "tor.exe")?];
-        let mut binary_paths = vec![tor_exe.clone()];
-
-        let lyrebird_path = if tor_needs_lyrebird(profile) {
-            let lb_want = pins.get("tor", "lyrebird_sha256").ok_or("tor lyrebird_sha256 pin missing")?;
-            let lb_exe = engine_dir.join("lyrebird.exe");
-            locks.push(open_verified_exe_with(&lb_exe, lb_want, "lyrebird.exe")?);
-            let s = lb_exe.to_string_lossy().into_owned();
-            binary_paths.push(lb_exe);
-            Some(s)
-        } else {
-            None
-        };
-
-        let conjure_path = if tor_needs_conjure(profile) {
-            let want = pins.get("tor", "conjure-client_sha256").ok_or("tor conjure-client_sha256 pin missing")?;
-            let exe = engine_dir.join("conjure-client.exe");
-            locks.push(open_verified_exe_with(&exe, want, "conjure-client.exe")?);
-            let s = exe.to_string_lossy().into_owned();
-            binary_paths.push(exe);
-            Some(s)
-        } else {
-            None
-        };
-
-        let port = free_port()?;
-        let data_dir = sidecar_dir.join("data");
-        let files = build_tor_config(
-            profile,
-            port,
-            &data_dir.to_string_lossy(),
-            lyrebird_path.as_deref(),
-            conjure_path.as_deref(),
-        )
-            .map_err(|e| e.to_string())?;
-        let torrc_path = sidecar_dir.join("torrc");
-        Ok(SidecarSpec {
-            label: "tor",
-            exe_path: tor_exe,
-            args: vec![OsString::from("-f"), torrc_path.into_os_string()],
-            files,
-            endpoint: SidecarEndpoint { port, username: None, password: None, udp: false },
-            binary_paths,
-            locks,
-            readiness: self.ready(),
-            timeout: Duration::from_secs(60),
-        })
-    }
-
-    fn ready(&self) -> Readiness {
-        Readiness::TorBootstrap
-    }
-}
-
-impl Sidecar for PsiphonSidecar {
-    fn build_config(&self, profile: &Profile, engine_dir: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String> {
-        let pins = EnginePins::embedded();
-        let want = pins
-            .get("psiphon-tunnel-core", "exe_sha256")
-            .ok_or_else(|| "psiphon-tunnel-core binary is not bundled or pinned yet".to_string())?;
-        let exe_path = engine_dir.join("psiphon-tunnel-core.exe");
-        let lock = open_verified_exe_with(&exe_path, want, "psiphon-tunnel-core.exe")?;
-
-        let network = std::fs::read(engine_dir.join(PSIPHON_NETWORK_FILE)).map_err(|_| {
-            format!("Psiphon is not set up: {PSIPHON_NETWORK_FILE} is missing from the engine folder")
-        })?;
-
-        let port = free_port()?;
-        let data_dir = sidecar_dir.join("data");
-        let files = build_psiphon_config(profile, port, &data_dir.to_string_lossy(), &network).map_err(|e| e.to_string())?;
-        let cfg_path = sidecar_dir.join("psiphon.json");
-        Ok(SidecarSpec {
-            label: "psiphon",
-            exe_path: exe_path.clone(),
-            args: vec![OsString::from("-config"), cfg_path.into_os_string()],
-            files,
-            endpoint: SidecarEndpoint { port, username: None, password: None, udp: false },
-            binary_paths: vec![exe_path],
-            locks: vec![lock],
-            readiness: self.ready(),
-            timeout: Duration::from_secs(60),
-        })
-    }
-
-    fn ready(&self) -> Readiness {
-        Readiness::PsiphonTunnel
-    }
-}
-
-impl Sidecar for AmneziaWgSidecar {
-    fn build_config(&self, profile: &Profile, engine_dir: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String> {
-        let pins = EnginePins::embedded();
-        let want = pins
-            .get("xsecure-awg", "exe_sha256")
-            .ok_or_else(|| "xsecure-awg binary is not bundled or pinned yet".to_string())?;
-        let exe_path = engine_dir.join("xsecure-awg.exe");
-        let lock = open_verified_exe_with(&exe_path, want, "xsecure-awg.exe")?;
-
-        let port = free_port()?;
-        let (username, password) = random_socks_creds()?;
-        let files = build_awg_config(profile, port, &username, &password).map_err(|e| e.to_string())?;
-        let cfg_path = sidecar_dir.join("awg.json");
-        Ok(SidecarSpec {
-            label: "xsecure-awg",
-            exe_path: exe_path.clone(),
-            args: vec![OsString::from("-config"), cfg_path.into_os_string()],
-            files,
-            endpoint: SidecarEndpoint { port, username: Some(username), password: Some(password), udp: true },
-            binary_paths: vec![exe_path],
-            locks: vec![lock],
-            readiness: self.ready(),
-            timeout: Duration::from_secs(15),
-        })
-    }
-
-    fn ready(&self) -> Readiness {
-        Readiness::TcpConnect
-    }
+    engines::engine(kind).binaries(profile).iter().map(|b| engine_dir.join(b.file)).collect()
 }
 
 pub struct RunningSidecar {
@@ -376,27 +153,12 @@ fn tcp_connect_ok(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
-fn psiphon_notice_ready(line: &str) -> bool {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-        && v.get("noticeType").and_then(|t| t.as_str()) == Some("Tunnels")
-        && v.get("data").and_then(|d| d.get("count")).and_then(|c| c.as_u64()).is_some_and(|c| c > 0)
-    {
-        return true;
-    }
-    let lower = line.to_ascii_lowercase();
-    lower.contains("tunnel established")
-}
-
 fn is_ready(kind: Readiness, port: u16, lines: &Arc<Mutex<VecDeque<String>>>) -> bool {
     match kind {
-        Readiness::TcpConnect => tcp_connect_ok(port),
-        Readiness::TorBootstrap => {
-            let bootstrapped = lines.lock().unwrap().iter().any(|l| l.contains("Bootstrapped 100%"));
-            bootstrapped && tcp_connect_ok(port)
-        }
-        Readiness::PsiphonTunnel => {
-            let tunneled = lines.lock().unwrap().iter().any(|l| psiphon_notice_ready(l));
-            tunneled && tcp_connect_ok(port)
+        Readiness::Port => tcp_connect_ok(port),
+        Readiness::LogThenPort(matches) => {
+            let seen = lines.lock().unwrap().iter().any(|l| matches(l));
+            seen && tcp_connect_ok(port)
         }
     }
 }
@@ -422,13 +184,31 @@ impl RunningSidecar {
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
         let folder = RunFolder::create(run_dir, "sidecar")?;
-        let impl_box: Box<dyn Sidecar> = match kind {
-            SidecarKind::Xray => Box::new(XraySidecar),
-            SidecarKind::Tor => Box::new(TorSidecar),
-            SidecarKind::Psiphon => Box::new(PsiphonSidecar),
-            SidecarKind::AmneziaWg => Box::new(AmneziaWgSidecar),
+        let engine = engines::engine(kind);
+        let pins = EnginePins::embedded();
+        let mut binary_paths = Vec::new();
+        let mut locks = Vec::new();
+        for binary in engine.binaries(profile) {
+            let file = binary.file;
+            let want = pins
+                .get(binary.pin_table, binary.pin_key)
+                .ok_or_else(|| format!("{file} is not bundled or pinned yet"))?;
+            let path = engine_dir.join(file);
+            locks.push(open_verified_exe_with(&path, want, file)?);
+            binary_paths.push(path);
+        }
+        let launch = engine.prepare(profile, &EngineCx { engine_dir, dir: folder.path() })?;
+        let spec = SidecarSpec {
+            label: engine.label(),
+            exe_path: binary_paths.first().cloned().ok_or("the engine names no program")?,
+            args: launch.args,
+            files: launch.files,
+            endpoint: launch.endpoint,
+            binary_paths,
+            locks,
+            readiness: launch.ready,
+            timeout: launch.timeout,
         };
-        let spec = impl_box.build_config(profile, engine_dir, folder.path())?;
         Self::launch(spec, folder, BTreeMap::new(), job, cancel)
     }
 
@@ -508,7 +288,7 @@ impl RunningSidecar {
             endpoint: endpoint(first_port),
             binary_paths: vec![exe_path],
             locks: vec![lock],
-            readiness: Readiness::TcpConnect,
+            readiness: Readiness::Port,
             timeout: Duration::from_secs(15),
         };
         let mut running = Self::launch(spec, folder, endpoints, job, cancel)?;
@@ -618,6 +398,7 @@ impl Drop for RunningSidecar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor::free_port;
 
     #[test]
     fn sidecar_binary_paths_for_tor_variants() {
@@ -674,7 +455,7 @@ mod tests {
                 endpoint: SidecarEndpoint { port, username: None, password: None, udp: false },
                 binary_paths: vec![],
                 locks: vec![],
-                readiness: Readiness::TcpConnect,
+                readiness: Readiness::Port,
                 timeout: Duration::from_millis(500),
             };
             let folder = RunFolder::create(&run, "sidecar").unwrap();
@@ -699,12 +480,5 @@ mod tests {
         assert!(start(wait, closed, true).is_err());
         assert_eq!(count(), 0, "cancelled");
         let _ = std::fs::remove_dir_all(&run);
-    }
-
-    #[test]
-    fn psiphon_notice_parser_requires_nonzero_tunnels() {
-        assert!(!psiphon_notice_ready(r#"{"noticeType":"Tunnels","data":{"count":0}}"#));
-        assert!(psiphon_notice_ready(r#"{"noticeType":"Tunnels","data":{"count":1}}"#));
-        assert!(psiphon_notice_ready("Tunnel established"));
     }
 }

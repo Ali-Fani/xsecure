@@ -126,6 +126,63 @@ fn second_server_on_same_name_is_refused() {
 }
 
 #[test]
+fn providers_are_listed_as_reserved_and_their_servers_cannot_be_read_back() {
+    let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
+    let state = tmp("providers");
+    let (owned, own) = {
+        let mut store = Store::open(state.clone()).unwrap();
+        let link = "trojan://provider-KEY-UNIQUE@example.com:443?sni=example.com#warp";
+        let owned = store.put_provider_server("warp", "main", xsecure_core::parse_link(link).unwrap()).unwrap();
+        let (ids, _) = store.add_from_links("trojan://my-password@example.org:443#mine").unwrap();
+        (owned, ids[0].clone())
+    };
+    let server = start_in(&pipe, state, engine_dir()).unwrap();
+    let handle = server.handle();
+    let t = std::thread::spawn(move || server.run().unwrap());
+    let mut c = Conn::open(&pipe);
+    c.hello();
+
+    let want: Vec<Value> = ["warp", "vpngate", "aether"]
+        .map(|id| json!({ "id": id, "available": false, "busy": false }))
+        .to_vec();
+    assert_eq!(c.call("providers.list", json!({})).unwrap(), Value::Array(want));
+    for provider in ["warp", "vpngate", "aether"] {
+        let params = json!({ "provider": provider });
+        assert!(c.call("providers.get", params.clone()).unwrap_err().contains("not available"));
+        assert_eq!(c.call("providers.cancel", params).unwrap(), Value::Null);
+    }
+    assert_eq!(c.call("providers.get", json!({ "provider": "nope" })).unwrap_err(), "invalid params");
+    let run = json!({ "provider": "warp", "action": { "type": "nonsense" } });
+    assert_eq!(c.call("providers.run", run).unwrap_err(), "invalid params");
+
+    let list = c.call("profiles.list", json!({})).unwrap();
+    let source = |id: &str| list.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().get("source").cloned();
+    assert_eq!(source(&owned), Some(json!("warp")));
+    assert_eq!(source(&own), None);
+
+    let edit = serde_json::to_value(xsecure_core::parse_link("trojan://x@example.net:443#e").unwrap()).unwrap();
+    for (method, params) in [
+        ("profiles.get", json!({ "id": owned })),
+        ("profiles.export", json!({ "id": owned })),
+        ("profiles.update", json!({ "id": owned, "profile": edit, "as_copy": false })),
+        ("profiles.update", json!({ "id": owned, "profile": edit, "as_copy": true })),
+    ] {
+        let reply = c.call_raw(method, params);
+        assert!(reply.contains("managed by its provider"), "{method}: {reply}");
+        assert!(!reply.contains("provider-KEY-UNIQUE"), "{method} leaked: {reply}");
+    }
+    assert_eq!(c.call("profiles.list", json!({})).unwrap().as_array().unwrap().len(), 2, "no copy was made");
+    assert!(c.call("profiles.get", json!({ "id": own })).is_ok(), "other servers are unaffected");
+
+    c.call("profiles.remove", json!({ "id": owned })).unwrap();
+    assert_eq!(c.call("profiles.list", json!({})).unwrap().as_array().unwrap().len(), 1);
+
+    drop(c);
+    handle.stop();
+    t.join().unwrap();
+}
+
+#[test]
 fn pipe_end_to_end() {
     if !e2e_or_skip() {
         return;

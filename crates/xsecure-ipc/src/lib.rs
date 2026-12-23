@@ -5,6 +5,9 @@
 //! Transport is a local pipe (or Unix domain socket on macOS/Linux) carrying
 //! newline-delimited JSON, per ADR 0003 and ADR 0011.
 
+// `schema()` is one `json!` call with an entry per method.
+#![cfg_attr(feature = "schema", recursion_limit = "256")]
+
 pub mod providers;
 pub mod split;
 
@@ -142,6 +145,10 @@ pub struct ProfileSummary {
     pub tcp_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// The provider that manages the server, e.g. `warp`. A string, so an older client can still
+    /// read a list that names a newer provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -741,6 +748,10 @@ pub fn schema() -> Value {
             "chain.get": m(s::<ChainGetParams>(), s::<ChainGetResult>()),
             "chain.set_entry": m(s::<ChainSetEntryParams>(), s::<ChainEntry>()),
             "chain.path": m(s::<Empty>(), s::<ChainPath>()),
+            "providers.list": m(s::<Empty>(), s::<Vec<providers::ProviderSummary>>()),
+            "providers.get": m(s::<providers::ProviderParams>(), s::<providers::ProviderStatus>()),
+            "providers.run": m(s::<providers::ProviderAction>(), s::<()>()),
+            "providers.cancel": m(s::<providers::ProviderParams>(), s::<()>()),
             "routing.list": m(s::<Empty>(), s::<RoutingSet>()),
             "routing.set": m(s::<RoutingSet>(), s::<ApplyResult>()),
             "routing.upsert": m(s::<RoutingProfile>(), s::<ApplyResult>()),

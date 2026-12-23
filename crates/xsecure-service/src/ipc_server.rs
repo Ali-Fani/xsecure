@@ -31,12 +31,14 @@ use xsecure_core::{
     chain_supports_udp,
 };
 use xsecure_ipc as ipc;
+use xsecure_ipc::providers::{ProviderAction, ProviderId, ProviderParams};
 use xsecure_ipc::{MAX_LINE, PROTOCOL_VERSION, Request, Response};
 
 use crate::auto_select::{self, Book, Candidate, Decider, Decision, Scheduler};
 use crate::clash;
 use crate::bypass;
 use crate::quality::Quality;
+use crate::sources::{self, HttpRequest, HttpResponse, Jobs, SourceError, SourceHost};
 use crate::killswitch::Allow;
 use crate::log;
 use crate::netif;
@@ -175,6 +177,9 @@ impl Auto {
 
 const REFRESH_FIRST: Duration = Duration::from_secs(60);
 const REFRESH_EVERY: Duration = Duration::from_secs(12 * 3600);
+/// How often each source is asked whether it wants to do something on its own.
+const SOURCES_DUE_EVERY: Duration = Duration::from_secs(5 * 60);
+const PROVIDER_MANAGED: &str = "This server is managed by its provider and cannot be viewed, exported or edited";
 const MAX_SUBSCRIPTIONS: usize = 50;
 const MAX_PING_IDS: usize = 200;
 const PING_THREADS: usize = 8;
@@ -211,6 +216,8 @@ struct Shared {
     probe_url: String,
     quality: Arc<Quality>,
     firewall: Arc<dyn ks_plat::Firewall>,
+    /// The running action of each provider.
+    sources: Arc<Jobs>,
 }
 
 pub struct Server {
@@ -230,6 +237,7 @@ impl ServerHandle {
     pub fn stop(&self) {
         self.0.stop.store(true, Ordering::SeqCst);
         self.0.quality.cancel();
+        self.0.sources.cancel_all();
         let _ = File::open(&self.0.pipe_name);
     }
 }
@@ -328,6 +336,7 @@ impl Server {
             auto: Mutex::new(None),
             book: Arc::default(),
             firewall: cfg.firewall,
+            sources: Arc::default(),
             probe_url: cfg.probe_url.map_or_else(|| DELAY_URL.to_string(), |u| percent_encode(&u)),
         });
         let weak = Arc::downgrade(&shared);
@@ -1138,14 +1147,20 @@ fn auto_round(sh: &Shared) {
     sh.emit_state(st, reason);
 }
 
-/// Refreshes every subscription 1 min after start, then every 12 h.
+/// Refreshes every subscription 1 min after start, then every 12 h. Sources are asked for due
+/// work 1 min after start, then every 5 min.
 fn refresher(sh: &Arc<Shared>) {
     let mut wait = REFRESH_FIRST;
+    let mut sources_due = Instant::now() + REFRESH_FIRST;
     loop {
         let until = Instant::now() + wait;
         while Instant::now() < until {
             if sh.stop.load(Ordering::SeqCst) {
                 return;
+            }
+            if Instant::now() >= sources_due {
+                sources::run_due(&sh.sources, Host(sh.clone()), now_unix());
+                sources_due = Instant::now() + SOURCES_DUE_EVERY;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -1642,6 +1657,113 @@ fn io_err(e: io::Error) -> String {
     }
 }
 
+/// Saves a changed or added server and restarts the connection when the change affects it: the
+/// server is the entry, or is mounted behind one.
+///
+/// `replaces`: the id whose settings change; None when a server is only added.
+fn save_server(
+    sh: &Arc<Shared>,
+    replaces: Option<&str>,
+    profile: Profile,
+    save: impl FnOnce(&mut Store, Profile) -> io::Result<String>,
+) -> Result<String, String> {
+    let _op = lock_or_recover(&sh.connect_op);
+    let mut inner = lock_or_recover(&sh.inner);
+    let changed_entry = replaces.filter(|id| inner.store.settings().entry.as_deref() == Some(*id));
+    if let Some(id) = changed_entry {
+        let proposed = StoredProfile { id: id.into(), profile: profile.clone(), group: None };
+        validate_entry_change(&inner, &proposed)?;
+    }
+    let changed_entry = changed_entry.is_some();
+    let id = save(&mut inner.store, profile).map_err(io_err)?;
+    let changed_exit = replaces.is_some_and(|old| {
+        inner.store.entry().is_some() && inner.sup.as_ref().is_some_and(|s| s.selector_ids().iter().any(|i| i == old))
+    });
+    if changed_entry || changed_exit {
+        reload_entry(sh, &mut inner);
+    }
+    Ok(id)
+}
+
+/// Removes a server. False when there is no such server.
+fn delete_server(sh: &Arc<Shared>, id: &str) -> Result<bool, String> {
+    let _op = lock_or_recover(&sh.connect_op);
+    let mut inner = lock_or_recover(&sh.inner);
+    let removed_entry = inner.store.settings().entry.as_deref() == Some(id);
+    let removed = inner.store.remove(id).map_err(io_err)?;
+    if removed && removed_entry {
+        reload_entry(sh, &mut inner);
+    }
+    Ok(removed)
+}
+
+/// A provider's server holds secrets the user never typed, so clients cannot read it back.
+fn refuse_provider_server(store: &Store, id: &str) -> Result<(), String> {
+    if store.provider_of(id).is_some() { Err(PROVIDER_MANAGED.into()) } else { Ok(()) }
+}
+
+/// What the service does for a provider. Every method takes the locks it needs itself.
+#[derive(Clone)]
+struct Host(Arc<Shared>);
+
+impl Host {
+    fn check_running(&self) -> Result<(), SourceError> {
+        if self.0.stop.load(Ordering::SeqCst) {
+            return Err(SourceError::Host("service is stopping".into()));
+        }
+        Ok(())
+    }
+}
+
+fn storage(e: io::Error) -> SourceError {
+    SourceError::Host(io_err(e))
+}
+
+impl SourceHost for Host {
+    fn data(&self, id: ProviderId) -> Option<Value> {
+        lock_or_recover(&self.0.inner).store.provider_data(id.as_str()).cloned()
+    }
+
+    fn save_data(&self, id: ProviderId, data: Value) -> Result<(), SourceError> {
+        self.check_running()?;
+        lock_or_recover(&self.0.inner).store.set_provider_data(id.as_str(), data).map_err(storage)
+    }
+
+    fn server_id(&self, id: ProviderId, key: &str) -> Option<String> {
+        lock_or_recover(&self.0.inner).store.provider_server(id.as_str(), key).map(|s| s.id.clone())
+    }
+
+    fn put_server(&self, id: ProviderId, key: &str, profile: Profile) -> Result<String, SourceError> {
+        self.check_running()?;
+        let profile = xsecure_core::links::validate_edit(&profile).map_err(|e| SourceError::Host(e.to_string()))?;
+        let current = {
+            let inner = lock_or_recover(&self.0.inner);
+            match inner.store.provider_server(id.as_str(), key) {
+                Some(stored) if stored.profile == profile => return Ok(stored.id.clone()),
+                stored => stored.map(|s| s.id.clone()),
+            }
+        };
+        save_server(&self.0, current.as_deref(), profile, |store, profile| {
+            store.put_provider_server(id.as_str(), key, profile)
+        })
+        .map_err(SourceError::Host)
+    }
+
+    fn remove_server(&self, id: ProviderId, key: &str) -> Result<(), SourceError> {
+        self.check_running()?;
+        match self.server_id(id, key) {
+            Some(server) => delete_server(&self.0, &server).map(|_| ()).map_err(SourceError::Host),
+            None => Ok(()),
+        }
+    }
+
+    fn fetch(&self, request: &HttpRequest) -> Result<HttpResponse, SourceError> {
+        // As in `refresh`: through the current connection when there is one.
+        let proxy = lock_or_recover(&self.0.inner).mixed_port.map(|p| format!("http://127.0.0.1:{p}"));
+        subscriptions::send(request, proxy.as_deref()).map_err(SourceError::Fetch)
+    }
+}
+
 fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
     if sh.stop.load(Ordering::SeqCst) {
         return Err("service is stopping".into());
@@ -1667,7 +1789,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                     .store
                     .list()
                     .iter()
-                    .map(|s| profile_summary(&s.id, &s.profile, s.group.clone()))
+                    .map(|s| profile_summary(&s.id, &s.profile, s.group.clone(), inner.store.provider_of(&s.id)))
                     .collect::<Vec<_>>(),
             )
         }
@@ -1681,17 +1803,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             if !valid_id(&p.id) {
                 return Err("invalid id".into());
             }
-            let _op = lock_or_recover(&sh.connect_op);
-            let mut inner = lock_or_recover(&sh.inner);
-            let removed_entry = inner.store.settings().entry.as_deref() == Some(p.id.as_str());
-            if inner.store.remove(&p.id).map_err(io_err)? {
-                if removed_entry {
-                    reload_entry(sh, &mut inner);
-                }
-                Ok(Value::Null)
-            } else {
-                Err("unknown profile".into())
-            }
+            if delete_server(sh, &p.id)? { Ok(Value::Null) } else { Err("unknown profile".into()) }
         }
         "profiles.export" => {
             let p: ipc::IdParams = params(p)?;
@@ -1699,6 +1811,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                 return Err("invalid id".into());
             }
             let inner = lock_or_recover(&sh.inner);
+            refuse_provider_server(&inner.store, &p.id)?;
             let sp = inner.store.get(&p.id).ok_or("unknown profile")?;
             json(ipc::ExportResult { link: xsecure_core::to_link(&sp.profile) })
         }
@@ -1708,6 +1821,7 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
                 return Err("invalid id".into());
             }
             let inner = lock_or_recover(&sh.inner);
+            refuse_provider_server(&inner.store, &p.id)?;
             let sp = inner.store.get(&p.id).ok_or("unknown profile")?;
             let profile = serde_json::to_value(&sp.profile).map_err(|_| "cannot read profile")?;
             json(ipc::ProfileDetail { profile, managed: inner.store.is_managed(&p.id) })
@@ -1717,23 +1831,13 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
             if !valid_id(&p.id) {
                 return Err("invalid id".into());
             }
+            refuse_provider_server(&lock_or_recover(&sh.inner).store, &p.id)?;
             // Serde errors can quote field values, so they are not passed on.
             let profile: xsecure_core::Profile =
                 serde_json::from_value(p.profile).map_err(|_| "a setting is missing or has the wrong type")?;
             let profile = xsecure_core::links::validate_edit(&profile).map_err(|e| e.to_string())?;
-            let _op = lock_or_recover(&sh.connect_op);
-            let mut inner = lock_or_recover(&sh.inner);
-            let changed_entry = !p.as_copy && inner.store.settings().entry.as_deref() == Some(p.id.as_str());
-            if changed_entry {
-                let proposed = StoredProfile { id: p.id.clone(), profile: profile.clone(), group: None };
-                validate_entry_change(&inner, &proposed)?;
-            }
-            let id = inner.store.update_profile(&p.id, profile, p.as_copy).map_err(io_err)?;
-            let changed_exit = !p.as_copy && inner.store.entry().is_some()
-                && inner.sup.as_ref().is_some_and(|s| s.selector_ids().contains(&p.id));
-            if changed_entry || changed_exit {
-                reload_entry(sh, &mut inner);
-            }
+            let replaces = (!p.as_copy).then_some(p.id.as_str());
+            let id = save_server(sh, replaces, profile, |store, profile| store.update_profile(&p.id, profile, p.as_copy))?;
             json(ipc::IdParams { id })
         }
         "chain.get" => {
@@ -1783,6 +1887,25 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
         "chain.path" => {
             let _: ipc::Empty = params(p)?;
             json(chain_path(sh))
+        }
+        "providers.list" => {
+            let _: ipc::Empty = params(p)?;
+            json(sources::list(&sh.sources))
+        }
+        "providers.get" => {
+            let p: ProviderParams = params(p)?;
+            let status = sources::status(&sh.sources, &Host(sh.clone()), p.provider);
+            json(status.map_err(|e| e.to_string())?)
+        }
+        "providers.run" => {
+            let action: ProviderAction = params(p)?;
+            sources::start(&sh.sources, Host(sh.clone()), action).map_err(|e| e.to_string())?;
+            json(())
+        }
+        "providers.cancel" => {
+            let p: ProviderParams = params(p)?;
+            sh.sources.cancel(p.provider);
+            json(())
         }
         "routing.list" => {
             let inner = lock_or_recover(&sh.inner);
@@ -1982,7 +2105,12 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: Value) -> Result<Value, String> {
     }
 }
 
-fn profile_summary(id: &str, p: &xsecure_core::Profile, group: Option<String>) -> ipc::ProfileSummary {
+fn profile_summary(
+    id: &str,
+    p: &xsecure_core::Profile,
+    group: Option<String>,
+    source: Option<&str>,
+) -> ipc::ProfileSummary {
     ipc::ProfileSummary {
         id: id.into(),
         name: p.name.clone(),
@@ -1992,6 +2120,7 @@ fn profile_summary(id: &str, p: &xsecure_core::Profile, group: Option<String>) -
         group,
         tcp_only: !p.supports_udp(),
         engine: Some(p.engine_name().to_string()),
+        source: source.map(str::to_string),
     }
 }
 
@@ -3620,7 +3749,7 @@ mod tests {
     #[test]
     fn summary_has_no_secrets() {
         let p = xsecure_core::parse_link("trojan://hunter2-SECRET@example.com:443#t").unwrap();
-        let json = serde_json::to_string(&profile_summary("id1", &p, None)).unwrap();
+        let json = serde_json::to_string(&profile_summary("id1", &p, None, None)).unwrap();
         assert!(!json.contains("hunter2-SECRET"), "{json}");
         assert!(json.contains(r#""protocol":"trojan""#));
         assert!(json.contains(r#""tcp_only":false"#));
@@ -3630,14 +3759,14 @@ mod tests {
             "tor://bridges?transport=obfs4&bridge=obfs4%201.2.3.4%3A443%20SECRET-BRIDGE#tor",
         )
         .unwrap();
-        let tor_summary = profile_summary("id2", &tor, None);
+        let tor_summary = profile_summary("id2", &tor, None, None);
         assert!(tor_summary.tcp_only);
         assert_eq!(tor_summary.engine.as_deref(), Some("tor"));
         let tor_json = serde_json::to_string(&tor_summary).unwrap();
         assert!(!tor_json.contains("SECRET-BRIDGE"), "{tor_json}");
 
         let ps = xsecure_core::parse_link("psiphon://US?sponsor=SPONSOR-SECRET#psi").unwrap();
-        let ps_summary = profile_summary("id3", &ps, None);
+        let ps_summary = profile_summary("id3", &ps, None, None);
         assert!(ps_summary.tcp_only);
         assert_eq!(ps_summary.engine.as_deref(), Some("psiphon"));
         let ps_json = serde_json::to_string(&ps_summary).unwrap();
@@ -3647,7 +3776,7 @@ mod tests {
             "openvpn://secretuser:secretpass@vpn.example.com:1194?proto=udp#ovpn",
         )
         .unwrap();
-        let ovpn_summary = profile_summary("id4", &ovpn, None);
+        let ovpn_summary = profile_summary("id4", &ovpn, None, None);
         assert!(!ovpn_summary.tcp_only);
         assert_eq!(ovpn_summary.engine.as_deref(), Some("sing-box"));
         let ovpn_json = serde_json::to_string(&ovpn_summary).unwrap();
@@ -3655,7 +3784,7 @@ mod tests {
 
         let ike =
             xsecure_core::parse_link("ikev2://ikeuser:ikepass@ike.example.com:500#ike").unwrap();
-        let ike_summary = profile_summary("id5", &ike, None);
+        let ike_summary = profile_summary("id5", &ike, None, None);
         assert!(!ike_summary.tcp_only);
         assert_eq!(ike_summary.engine.as_deref(), Some("kernel-tunnel"));
         let ike_json = serde_json::to_string(&ike_summary).unwrap();

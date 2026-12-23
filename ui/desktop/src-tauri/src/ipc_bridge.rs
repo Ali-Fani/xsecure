@@ -391,7 +391,7 @@ fn run_actor(app: AppHandle, rx: mpsc::Receiver<BridgeCmd>, last_status: Arc<Mut
                         }
                         if exported.managed > 0 {
                             migration_errors.push(format!(
-                                "{} subscription-managed server(s) stayed in user mode.",
+                                "{} server(s) managed by a subscription or provider stayed in user mode.",
                                 exported.managed
                             ));
                         }

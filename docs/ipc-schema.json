@@ -925,6 +925,13 @@
               "server": {
                 "type": "string"
               },
+              "source": {
+                "description": "The provider that manages the server, e.g. `warp`. A string, so an older client can still\nread a list that names a newer provider.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "tcp_only": {
                 "default": false,
                 "type": "boolean"
@@ -1111,6 +1118,275 @@
         },
         "title": "Array_of_PingEntry",
         "type": "array"
+      }
+    },
+    "providers.cancel": {
+      "params": {
+        "$defs": {
+          "ProviderId": {
+            "description": "Where servers or identities come from. Protocols and engines are not providers.",
+            "enum": [
+              "warp",
+              "vpngate",
+              "aether"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `providers.get` and `providers.cancel`.",
+        "properties": {
+          "provider": {
+            "$ref": "#/$defs/ProviderId"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "ProviderParams",
+        "type": "object"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
+      }
+    },
+    "providers.get": {
+      "params": {
+        "$defs": {
+          "ProviderId": {
+            "description": "Where servers or identities come from. Protocols and engines are not providers.",
+            "enum": [
+              "warp",
+              "vpngate",
+              "aether"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `providers.get` and `providers.cancel`.",
+        "properties": {
+          "provider": {
+            "$ref": "#/$defs/ProviderId"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "ProviderParams",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "AetherState": {
+            "description": "What clients may see. Never keys, tokens or licence codes.",
+            "type": "object"
+          },
+          "VpngateState": {
+            "description": "What clients may see. Never keys, tokens or licence codes.",
+            "type": "object"
+          },
+          "WarpState": {
+            "description": "What clients may see. Never keys, tokens or licence codes.",
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `providers.get`.",
+        "oneOf": [
+          {
+            "properties": {
+              "provider": {
+                "const": "warp",
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/WarpState"
+              }
+            },
+            "required": [
+              "provider",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "provider": {
+                "const": "vpngate",
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/VpngateState"
+              }
+            },
+            "required": [
+              "provider",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "provider": {
+                "const": "aether",
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/AetherState"
+              }
+            },
+            "required": [
+              "provider",
+              "state"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "busy": {
+            "description": "An action is running; ask again until it is false.",
+            "type": "boolean"
+          },
+          "error": {
+            "description": "Why the last action failed. Cleared when the next one starts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "busy"
+        ],
+        "title": "ProviderStatus",
+        "type": "object"
+      }
+    },
+    "providers.list": {
+      "params": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty object, for methods without params.",
+        "title": "Empty",
+        "type": "object"
+      },
+      "result": {
+        "$defs": {
+          "ProviderId": {
+            "description": "Where servers or identities come from. Protocols and engines are not providers.",
+            "enum": [
+              "warp",
+              "vpngate",
+              "aether"
+            ],
+            "type": "string"
+          },
+          "ProviderSummary": {
+            "description": "One item of `providers.list`.",
+            "properties": {
+              "available": {
+                "description": "False while this version only reserves the name; `get` and `run` are then refused.",
+                "type": "boolean"
+              },
+              "busy": {
+                "type": "boolean"
+              },
+              "id": {
+                "$ref": "#/$defs/ProviderId"
+              }
+            },
+            "required": [
+              "id",
+              "available",
+              "busy"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "$ref": "#/$defs/ProviderSummary"
+        },
+        "title": "Array_of_ProviderSummary",
+        "type": "array"
+      }
+    },
+    "providers.run": {
+      "params": {
+        "$defs": {
+          "AetherAction": {
+            "description": "What the user can ask for. No `Debug`: it may carry secrets.",
+            "not": {}
+          },
+          "VpngateAction": {
+            "description": "What the user can ask for. No `Debug`: it may carry secrets.",
+            "not": {}
+          },
+          "WarpAction": {
+            "description": "What the user can ask for. No `Debug`: it may carry secrets.",
+            "not": {}
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Params of `providers.run`: `{\"provider\": \"warp\", \"action\": ...}`. Changing options is an action\ntoo. The reply only says that it started; `providers.get` has the outcome.",
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/WarpAction"
+              },
+              "provider": {
+                "const": "warp",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/VpngateAction"
+              },
+              "provider": {
+                "const": "vpngate",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/AetherAction"
+              },
+              "provider": {
+                "const": "aether",
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "action"
+            ],
+            "type": "object"
+          }
+        ],
+        "title": "ProviderAction"
+      },
+      "result": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "null",
+        "type": "null"
       }
     },
     "quality.cancel": {
