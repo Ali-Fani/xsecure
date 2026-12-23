@@ -26,7 +26,7 @@ const byId = (id: ProviderUi["id"]) => {
 };
 
 describe("provider registry", () => {
-  it("lists active providers in AddId order followed by id-only reservations", () => {
+  it("registers built-in providers and reserves future providers", () => {
     expect(PROVIDERS.map((p) => p.id)).toEqual([
       "tor",
       "psiphon",
@@ -44,7 +44,8 @@ describe("provider registry", () => {
     expect(psiphon.addServer?.visible).toBe(false);
     expect(psiphon.profileFields?.Psiphon).toBeDefined();
 
-    for (const id of ["warp", "vpngate", "aether", "dnstt"] as const) {
+    expect(byId("vpngate").settingsTab?.group).toBe("protocols");
+    for (const id of ["warp", "aether", "dnstt"] as const) {
       const reserved = byId(id);
       expect(reserved.addServer).toBeUndefined();
       expect(reserved.settingsTab).toBeUndefined();
@@ -137,15 +138,15 @@ describe("provider registry", () => {
     ).toThrow(/Duplicate protocol field definition: CustomProto/);
   });
 
-  it("keeps Settings tabs in unchanged order and rejects duplicate tab IDs", () => {
+  it("keeps core Settings tabs in order and rejects duplicate tab IDs", () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       "general",
       "appearance",
       "connection",
       "chaining",
       "system",
+      "vpngate",
     ]);
-    expect(SETTINGS_TABS.every((tab) => tab.group === "app")).toBe(true);
 
     const Dummy = () => null;
     expect(() =>
@@ -187,10 +188,8 @@ describe("provider registry", () => {
   });
 
   it("merges EN/FA strings purely and rejects duplicate or mismatched locale keys", () => {
-    expect(providerStrings).toEqual([]);
     expect(Object.keys(en).sort()).toEqual(Object.keys(fa).sort());
-    expect(en).toEqual(baseEn);
-    expect(fa).toEqual(baseFa);
+    expect({ en, fa }).toEqual(mergeStrings({ en: baseEn, fa: baseFa }, providerStrings));
 
     const base = { en: { a: "A" }, fa: { a: "آ" } };
     const merged = mergeStrings(base, [{ en: { b: "B" }, fa: { b: "ب" } }] as const);
@@ -289,6 +288,7 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "vpngate",
       "synthetic-warp",
     ]);
 
@@ -310,6 +310,7 @@ describe("provider registry", () => {
       "connection",
       "chaining",
       "system",
+      "vpngate",
     ]);
     expect("synthetic_warp_label" in en).toBe(false);
   });

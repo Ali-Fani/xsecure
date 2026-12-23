@@ -1184,8 +1184,85 @@
             "description": "What clients may see. Never keys, tokens or licence codes.",
             "type": "object"
           },
+          "VpngateRelay": {
+            "properties": {
+              "country": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "ping": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "port": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "saved": {
+                "type": "boolean"
+              },
+              "score": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sessions": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "speed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tcp": {
+                "type": "boolean"
+              },
+              "uptime": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "key",
+              "country",
+              "score",
+              "speed",
+              "sessions",
+              "uptime",
+              "port",
+              "tcp",
+              "saved"
+            ],
+            "type": "object"
+          },
           "VpngateState": {
             "description": "What clients may see. Never keys, tokens or licence codes.",
+            "properties": {
+              "consented": {
+                "type": "boolean"
+              },
+              "relays": {
+                "items": {
+                  "$ref": "#/$defs/VpngateRelay"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "consented",
+              "relays"
+            ],
             "type": "object"
           },
           "WarpState": {
@@ -1322,7 +1399,48 @@
           },
           "VpngateAction": {
             "description": "What the user can ask for. No `Debug`: it may carry secrets.",
-            "not": {}
+            "oneOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "accept_consent",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "refresh",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "add_relay",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "key"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "WarpAction": {
             "description": "What the user can ask for. No `Debug`: it may carry secrets.",

@@ -101,6 +101,11 @@ pub(crate) fn b64_decode(s: &str) -> Res<String> {
     String::from_utf8(bytes).map_err(|_| LinkError::BadBase64)
 }
 
+/// Decode canonical, padded standard base64 from an external data format.
+pub fn decode_standard_base64(s: &str) -> Res<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| LinkError::BadBase64)
+}
+
 pub(crate) fn pct(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }

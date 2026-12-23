@@ -27,7 +27,12 @@ Each protocol runs in one of three ways ([ADR 0006](adr/0006-interface-tunnels.m
 | Mullvad split-tunnel driver ≥ 1.3 (signed, unmodified) | Driver for kind C | **v1** | Fallback: app exclude only |
 | DNS tunnels (DNSTT and similar) | SOCKS sidecar | Planned | |
 
-Planned providers, none available yet: Cloudflare WARP, VPN Gate, Aether, DNSTT ([ADR 0012](adr/0012-provider-layer.md)).
+**VPN Gate** is built in under Settings → Protocols. Review and accept the logging notice, refresh the list,
+then add an individual relay to Servers. VPN Gate logs your IP address when you fetch the list and logs
+your IP address and destinations when you connect. Volunteer relay operators log connection addresses and
+packet headers. Academic-use-only entries are filtered from discovery. Added relays use OpenVPN.
+
+Planned providers include Cloudflare WARP, Aether, and DNSTT ([ADR 0012](adr/0012-provider-layer.md)).
 
 ## Protocols
 

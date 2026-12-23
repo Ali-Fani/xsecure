@@ -81,6 +81,28 @@ export interface LogEntry {
   message: string;
 }
 
+export type VpnGateAction = { type: "accept_consent" | "refresh" } | { type: "add_relay"; key: string };
+
+export interface VpnGateRelay {
+  key: string;
+  country: string;
+  score: number;
+  ping: number | null;
+  speed: number;
+  sessions: number;
+  uptime: number;
+  port: number;
+  tcp: boolean;
+  saved: boolean;
+}
+
+export interface VpnGateStatus {
+  provider: "vpngate";
+  busy: boolean;
+  error?: string;
+  state: { consented: boolean; relays: VpnGateRelay[] };
+}
+
 export interface ProfileSummary {
   id: string;
   name: string;
@@ -88,6 +110,7 @@ export interface ProfileSummary {
   port: number;
   protocol: string;
   group?: string | null;
+  source?: string;
   engine?: string | null;
   tcp_only?: boolean;
 }

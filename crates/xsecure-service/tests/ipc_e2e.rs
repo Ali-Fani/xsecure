@@ -126,7 +126,7 @@ fn second_server_on_same_name_is_refused() {
 }
 
 #[test]
-fn providers_are_listed_as_reserved_and_their_servers_cannot_be_read_back() {
+fn providers_are_listed_and_their_servers_cannot_be_read_back() {
     let pipe = format!(r"\\.\pipe\xsecure-test-{}", new_id());
     let state = tmp("providers");
     let (owned, own) = {
@@ -143,10 +143,12 @@ fn providers_are_listed_as_reserved_and_their_servers_cannot_be_read_back() {
     c.hello();
 
     let want: Vec<Value> = ["warp", "vpngate", "aether"]
-        .map(|id| json!({ "id": id, "available": false, "busy": false }))
+        .map(|id| json!({ "id": id, "available": id == "vpngate", "busy": false }))
         .to_vec();
     assert_eq!(c.call("providers.list", json!({})).unwrap(), Value::Array(want));
-    for provider in ["warp", "vpngate", "aether"] {
+    let vpngate = c.call("providers.get", json!({ "provider": "vpngate" })).unwrap();
+    assert_eq!(vpngate["state"], json!({ "consented": false, "relays": [] }));
+    for provider in ["warp", "aether"] {
         let params = json!({ "provider": provider });
         assert!(c.call("providers.get", params.clone()).unwrap_err().contains("not available"));
         assert_eq!(c.call("providers.cancel", params).unwrap(), Value::Null);

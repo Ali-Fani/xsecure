@@ -23,7 +23,7 @@ const STATE_FILE: &str = "state.bin";
 /// Copy of the previous good `state.bin`, used when the main file cannot be decoded.
 const BAK_FILE: &str = "state.bin.bak";
 /// Cap on the servers one provider may own.
-const MAX_PROVIDER_SERVERS: usize = 50;
+pub(crate) const MAX_PROVIDER_SERVERS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredProfile {

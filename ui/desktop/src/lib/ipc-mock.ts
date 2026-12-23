@@ -29,6 +29,8 @@ import type {
   ServiceInstallState,
   Settings,
   Status,
+  VpnGateAction,
+  VpnGateStatus,
   SubscriptionSummary,
   Traffic,
   UiSettings,
@@ -528,7 +530,7 @@ export class MockIpcBackend {
   private autoCandidates(group: string | null): ProfileSummary[] {
     const score = (id: string) => MOCK_QUALITY[id]?.delay_ms ?? 300;
     return this.profiles
-      .filter((p) => !group || p.group === group)
+      .filter((p) => p.source !== "vpngate" && (!group || p.group === group))
       .sort((a, b) => score(a.id) - score(b.id));
   }
 
@@ -693,6 +695,7 @@ export class MockIpcBackend {
   async getProfile(id: string): Promise<ProfileDetail> {
     const p = this.profiles.find((x) => x.id === id);
     if (!p) throw new Error("unknown profile");
+    if (p.source) throw new Error("this server is managed by its provider");
     return {
       managed: Boolean(p.group),
       profile: {
@@ -707,6 +710,7 @@ export class MockIpcBackend {
   async updateProfile(id: string, data: ProfileData, asCopy: boolean): Promise<string> {
     const p = this.profiles.find((x) => x.id === id);
     if (!p) throw new Error("unknown profile");
+    if (p.source) throw new Error("this server is managed by its provider");
     const saved = { ...p, name: data.name, server: data.server, port: data.port };
     if (asCopy) {
       const copy = { ...saved, id: `${id}-copy`, group: null };
@@ -845,6 +849,7 @@ export class MockIpcBackend {
 
   async exportProfile(id: string): Promise<string> {
     const p = this.profiles.find((x) => x.id === id);
+    if (p?.source) throw new Error("this server is managed by its provider");
     if (!p) throw new Error("Profile not found");
     return `${p.protocol}://placeholder@${p.server}:${p.port}#${encodeURIComponent(p.name)}`;
   }
@@ -981,6 +986,42 @@ export class MockIpcBackend {
       channel: "stable",
       is_portable: false,
     };
+  }
+
+  private vpnGate: VpnGateStatus = { provider: "vpngate", busy: false, state: { consented: false, relays: [] } };
+
+  vpnGateStatus(): VpnGateStatus {
+    const status = structuredClone(this.vpnGate);
+    for (const relay of status.state.relays) {
+      relay.saved = this.profiles.some((profile) => profile.id === `vpngate-${relay.key}`);
+    }
+    return status;
+  }
+
+  vpnGateRun(action: VpnGateAction): void {
+    const state = this.vpnGate.state;
+    if (action.type === "accept_consent") {
+      state.consented = true;
+      return;
+    }
+    if (!state.consented) throw new Error("accept VPN Gate's logging notice first");
+    if (action.type === "refresh") {
+      if (state.relays.length === 0) {
+        state.relays.push({
+          key: "192.0.2.1-443-tcp", country: "JP", port: 443, tcp: true, score: 100,
+          ping: 38, speed: 10_000_000, sessions: 12, uptime: 3_600_000, saved: false,
+        });
+      }
+    } else if (action.type === "add_relay") {
+      const relay = state.relays.find((item) => item.key === action.key);
+      if (!relay) throw new Error("this VPN Gate relay is no longer listed");
+      const id = `vpngate-${relay.key}`;
+      if (this.profiles.some((profile) => profile.id === id)) return;
+      this.profiles.push({
+        id, name: "VPN Gate", server: relay.key.split("-")[0], port: relay.port,
+        protocol: "OpenVpn", engine: "sing-box", source: "vpngate",
+      });
+    }
   }
 
   async sendBugReport(_summary: string, _desc: string, _email: string, _attachLogs: boolean): Promise<BugReportResult> {

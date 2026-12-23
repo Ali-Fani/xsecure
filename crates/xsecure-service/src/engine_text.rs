@@ -97,6 +97,16 @@ impl Redactor {
     fn collect(&mut self, v: &Value) {
         match v {
             Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("openvpn-client") {
+                    if let Some(servers) = map.get("servers").and_then(Value::as_array) {
+                        for address in servers.iter().filter_map(|s| s.get("server")?.as_str()) {
+                            self.add(address);
+                        }
+                    }
+                    if let Some(cert) = map.get("tls").and_then(|tls| tls.get("certificate")).and_then(Value::as_str) {
+                        self.add(cert);
+                    }
+                }
                 for (key, value) in map {
                     // Routing rules are the user's own list, not server settings.
                     let plain = value.is_string() || value.as_array().is_some_and(|a| a.iter().all(Value::is_string));
@@ -166,6 +176,14 @@ impl Redactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_openvpn_relay_address_and_certificate() {
+        let config = br#"{"endpoints":[{"type":"openvpn-client","servers":[{"server":"45.67.89.123"}],"tls":{"certificate":"test-certificate-body"}}]}"#;
+        let redact = Redactor::new([config.as_slice()]);
+        let message = redact.line("OpenVPN dialing 45.67.89.123 with test-certificate-body");
+        assert_eq!(message, "OpenVPN dialing *** with ***");
+    }
 
     #[test]
     fn masks_whole_secrets_and_pieces_but_keeps_the_rest() {

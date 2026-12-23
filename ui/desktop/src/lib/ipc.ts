@@ -31,6 +31,8 @@ import type {
   UpdateProgressEvent,
   UsageResetScope,
   UsageStats,
+  VpnGateAction,
+  VpnGateStatus,
 } from "./ipc-types";
 import { mockBackend } from "./ipc-mock";
 import { releaseKind } from "./release";
@@ -59,6 +61,20 @@ async function tauriListen<T>(
 let previewQuality: QualityState = { running: false, done: 0, total: 0, results: [] };
 
 export const ipc = {
+  async vpnGateStatus(): Promise<VpnGateStatus> {
+    if (isTauriRuntime()) return tauriInvoke("ipc_providers_get", { provider: "vpngate" });
+    return mockBackend.vpnGateStatus();
+  },
+
+  async vpnGateRun(action: VpnGateAction): Promise<void> {
+    if (isTauriRuntime()) return tauriInvoke("ipc_providers_run", { action: { provider: "vpngate", action } });
+    mockBackend.vpnGateRun(action);
+  },
+
+  async vpnGateCancel(): Promise<void> {
+    if (isTauriRuntime()) return tauriInvoke("ipc_providers_cancel", { provider: "vpngate" });
+  },
+
   /**
    * Reads clipboard text. Prefers the native Win32 command inside Tauri (WebView2's
    * navigator.clipboard is unreliable); falls back to the web API. Never log the result.

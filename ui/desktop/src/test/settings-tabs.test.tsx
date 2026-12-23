@@ -7,7 +7,7 @@ import fa from "@/i18n/fa.json";
 import { ipc } from "@/lib/ipc";
 import { DEFAULT_UI_SETTINGS, mockBackend } from "@/lib/ipc-mock";
 
-const IDS = ["general", "appearance", "connection", "chaining", "system"];
+const IDS = ["general", "appearance", "connection", "chaining", "system", "vpngate"];
 const initialSettings = { ...mockBackend.settings };
 
 const tab = (id: string) => screen.getByTestId(`settings-tab-${id}`);
@@ -35,14 +35,14 @@ describe("tabbed settings", () => {
     mockBackend.uiSettings = { ...DEFAULT_UI_SETTINGS };
   });
 
-  it("lists only the app tabs and shows each one's controls", async () => {
+  it("lists app and protocol tabs and shows each app tab's controls", async () => {
     await openSettings();
     const list = screen.getByRole("tablist", { name: "Settings" });
     expect(list).toHaveAttribute("aria-orientation", "vertical");
     expect(within(list).getAllByRole("tab").map((x) => x.dataset.testid)).toEqual(
       IDS.map((id) => `settings-tab-${id}`)
     );
-    expect(list).not.toHaveTextContent("Protocols");
+    expect(list).toHaveTextContent("Protocols");
 
     expect(tab("general")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("updates-beta-switch")).toBeInTheDocument();
@@ -67,10 +67,35 @@ describe("tabbed settings", () => {
     };
     tab("general").focus();
     await press("ArrowDown", "appearance");
-    await press("End", "system");
+    await press("End", "vpngate");
     await press("ArrowDown", "general");
-    await press("ArrowUp", "system");
+    await press("ArrowUp", "vpngate");
     await press("Home", "general");
+  });
+
+  it("requires VPN Gate consent before refresh and adds a relay without connecting", async () => {
+    const run = vi.spyOn(ipc, "vpnGateRun");
+    const connect = vi.spyOn(ipc, "connect");
+    const initialProfiles = [...mockBackend.profiles];
+    try {
+      await openSettings();
+      open("vpngate");
+      const consent = await screen.findByRole("button", { name: "I accept this logging" });
+      expect(panel()).toHaveTextContent("VPN Gate logs your IP address");
+      expect(screen.queryByRole("button", { name: "Refresh relays" })).toBeNull();
+      expect(run).not.toHaveBeenCalled();
+      fireEvent.click(consent);
+      const refresh = await screen.findByRole("button", { name: "Refresh relays" });
+      expect(run).toHaveBeenCalledExactlyOnceWith({ type: "accept_consent" });
+      fireEvent.click(refresh);
+      fireEvent.click(await screen.findByRole("button", { name: "Add to Servers" }));
+      expect(await screen.findByRole("button", { name: "Added" })).toBeDisabled();
+      expect(run).toHaveBeenNthCalledWith(2, { type: "refresh" });
+      expect(run).toHaveBeenNthCalledWith(3, { type: "add_relay", key: "192.0.2.1-443-tcp" });
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      mockBackend.profiles = initialProfiles;
+    }
   });
 
   it("reopens the last tab, and ignores one that no longer exists", async () => {

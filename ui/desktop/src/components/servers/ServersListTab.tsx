@@ -470,30 +470,34 @@ export function ServersListTab({
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={formatTemplate(t("server_details_named"), p.name)}
-                      onClick={() => setEditId(p.id)}
-                    >
-                      <Settings2 className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={formatTemplate(t("profiles_copy_link_named"), p.name)}
-                      onClick={() => void handleCopyLink(p)}
-                    >
-                      <Copy className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={formatTemplate(t("profiles_qr_named"), p.name)}
-                      onClick={() => void handleShowQr(p)}
-                    >
-                      <QrCode className="h-4 w-4" />
-                    </Button>
+                    {!p.source && (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={formatTemplate(t("server_details_named"), p.name)}
+                          onClick={() => setEditId(p.id)}
+                        >
+                          <Settings2 className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={formatTemplate(t("profiles_copy_link_named"), p.name)}
+                          onClick={() => void handleCopyLink(p)}
+                        >
+                          <Copy className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={formatTemplate(t("profiles_qr_named"), p.name)}
+                          onClick={() => void handleShowQr(p)}
+                        >
+                          <QrCode className="h-4 w-4" />
+                        </Button>
+                      </>
+                    )}
                     <Button
                       variant="ghost"
                       size="icon"
