@@ -1,6 +1,6 @@
 [package]
 name = "xsecure-core"
-version = "0.2.6"
+version = "0.2.7"
 description = "Data-only models, parsers and config generation for xsecure"
 edition.workspace = true
 license.workspace = true

@@ -7,7 +7,7 @@ import type { ProfileSummary } from "@/lib/ipc-types";
 
 /** Engines that are sing-box itself; anything else is a sidecar or a kernel tunnel. */
 const NATIVE_ENGINES = ["sing-box", "openvpn", "openconnect"];
-const UNCHAINABLE_PROTOCOLS = ["ikev2", "tor", "psiphon", "amneziawg", "awg"];
+const UNCHAINABLE_PROTOCOLS = ["ikev2", "tor", "psiphon", "amneziawg", "awg", "shadowtls"];
 
 export function supportsChaining(p: ProfileSummary): boolean {
   return (!p.engine || NATIVE_ENGINES.includes(p.engine)) && !UNCHAINABLE_PROTOCOLS.includes(p.protocol);
