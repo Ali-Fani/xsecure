@@ -680,6 +680,70 @@ fn urltest_config_shape_and_singbox_check() {
 }
 
 #[test]
+fn urltest_omits_wireguard_keepalive_while_live_chain_keeps_it() {
+    let wg = |server: &str, private_key: &str, peer_public_key: &str, mtu: u16| {
+        profile(
+            server,
+            Protocol::WireGuard {
+                private_key: private_key.into(),
+                peer_public_key: peer_public_key.into(),
+                pre_shared_key: None,
+                local_addresses: vec!["172.16.0.2/32".into()],
+                mtu: Some(mtu),
+                reserved: Some([1, 2, 3]),
+                keepalive: Some(25),
+            },
+        )
+    };
+    let inner = wg(
+        "198.51.100.2",
+        "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=",
+        "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=",
+        1280,
+    );
+    let outer = wg(
+        "203.0.113.10",
+        "uLdWaQp0KoHBYwPh2LBLO5Z0WwFO0mg3bEeqzqSYQmA=",
+        "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=",
+        1360,
+    );
+    let entry = FirstHop { id: "outer".into(), profile: outer.clone() };
+
+    let urltest = build_urltest_config_with_via(
+        &[("inner", &inner)],
+        19091,
+        "test-secret",
+        r"C:\ProgramData\xsecure\urltest.log",
+        &std::collections::BTreeMap::new(),
+        Some(&entry),
+        "https://1.1.1.1/dns-query",
+    )
+    .unwrap();
+    let ut_eps = urltest["endpoints"].as_array().unwrap();
+    assert_eq!(ut_eps.len(), 2);
+    for ep in ut_eps {
+        assert!(
+            ep["peers"][0].get("persistent_keepalive_interval").is_none(),
+            "urltest endpoint kept persistent_keepalive_interval: {ep}"
+        );
+    }
+    if let Some(bin) = singbox_bin() {
+        let tmp = std::env::temp_dir().join("xsecure-check-urltest-wg-chain.json");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&urltest).unwrap()).unwrap();
+        let out = std::process::Command::new(bin).arg("check").arg("-c").arg(&tmp).output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "urltest wg chain: sing-box check failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let live = build_config_via(&inner, &outer, &split(SplitMode::Off), &opts(ConnectMode::SystemProxy)).unwrap();
+    let live_eps = live["endpoints"].as_array().unwrap();
+    assert_eq!(live_eps.len(), 2);
+    for ep in live_eps {
+        assert_eq!(ep["peers"][0]["persistent_keepalive_interval"], 25, "live chain dropped keepalive: {ep}");
+    }
+}
+
+#[test]
 fn match_host_covers_modes_and_normalizes() {
     let off = split(SplitMode::Off);
     assert_eq!(match_host(&off, "example.com"), RouteMatch { outbound: "proxy".into(), rule: None, group: None });

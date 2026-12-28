@@ -42,6 +42,7 @@ Component versions: `service 0.2.13`, `ui 0.2.11`, `extension 0.2.0`.
 - Switching between Xray, Tor, Psiphon or AmneziaWG servers no longer leaves plain-text configs on disk or deletes the files of the one still running.
 - Kill switch: a new server's helper program is permitted before it starts and only while needed. If the firewall cannot be updated, the switch is refused, the previous server stays connected and the reason is shown.
 - Logs, status and error messages no longer repeat passwords, keys or pasted text that an engine or the importer rejected; they show a fixed reason instead.
+- WireGuard URL tests no longer send keepalive handshakes before an entry tunnel is ready, preventing timeouts on WARP-in-WARP.
 
 ## [0.2.0-beta.1] - 2026-12-23
 

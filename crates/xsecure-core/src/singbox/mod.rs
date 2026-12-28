@@ -1147,6 +1147,22 @@ pub fn build_urltest_config_with(
     build_urltest_config_with_via(profiles, clash_api_port, clash_api_secret, log_path, sidecars, None, "")
 }
 
+/// Temporary URL-test engines live only for a few seconds, and a WireGuard keepalive triggers an
+/// immediate handshake during sing-box startup before an outer WireGuard entry is ready. That
+/// failed initiation arms wireguard-go's 5 s rekey backoff and stalls the 5 s delay probe.
+fn strip_urltest_keepalive(endpoint: &mut Value) {
+    if endpoint["type"] != "wireguard" {
+        return;
+    }
+    if let Some(peers) = endpoint["peers"].as_array_mut() {
+        for peer in peers {
+            if let Some(obj) = peer.as_object_mut() {
+                obj.remove("persistent_keepalive_interval");
+            }
+        }
+    }
+}
+
 /// Build URL tests with the same detours as the live selector.
 pub fn build_urltest_config_with_via(
     profiles: &[(&str, &Profile)],
@@ -1171,7 +1187,10 @@ pub fn build_urltest_config_with_via(
     for proxy in group.proxies {
         match proxy {
             Native::Outbound(o) => outbounds.push(o),
-            Native::Endpoint(e) => endpoints.push(e),
+            Native::Endpoint(mut e) => {
+                strip_urltest_keepalive(&mut e);
+                endpoints.push(e);
+            }
         }
     }
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
