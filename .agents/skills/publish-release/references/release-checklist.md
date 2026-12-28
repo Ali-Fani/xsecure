@@ -21,7 +21,9 @@ Configured under GitHub **Settings -> Secrets and variables -> Actions**:
 - `WINDOWS_SIGN_PFX_BASE64` — Base64-encoded Authenticode `.pfx` used by `scripts/package.ps1` to sign binaries, engines, the `.msi`, and `setup.exe`.
 - `WINDOWS_SIGN_PASSWORD` — Password for `WINDOWS_SIGN_PFX_BASE64`.
 
-## Dry-Run Packaging Without Publishing
+## Dry-Run Packaging Without Publishing (Opt-In Only)
+
+Run a dry-run **only when the user explicitly asks for one** (e.g., to test WiX/installer changes without creating a tag) — never run it automatically before a normal release, since pushing the `v<release>` tag already gates `publish` behind `deny`, `verify`, and `package`.
 
 To test WiX v5 + .NET + Go packaging on GitHub Actions without cutting a public release:
 

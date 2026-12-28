@@ -47,7 +47,7 @@ See also:
    - User/profile strings never reach engine command lines or file paths.
 3. **Versioning ([versions.toml](versions.toml), [scripts/bump-version.ps1](scripts/bump-version.ps1)):**
    - `release` tracks the product/installer/GitHub tag version (MSI-bounded SemVer `X.Y.Z` or `X.Y.Z-prerelease`); `service`, `ui`, and `extension` carry independent `X.Y.Z` versions for the Rust crates, desktop apps, and browser extension.
-   - Whenever shipping user-facing or runtime changes to `crates/`, `ui/desktop/`, `ui/windows/`, or `extensions/browser/`, bump the changed component's patch version with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bump-version.ps1 -Component <service|ui|extension> -Bump patch` and verify `scripts\bump-version.ps1 -Check` passes. When cutting a release, bump `release`, update `CHANGELOG.md`, and run `scripts\bump-version.ps1 -Check -Tag v<release>`.
+   - Whenever shipping user-facing or runtime changes to `crates/`, `ui/desktop/`, `ui/windows/`, or `extensions/browser/`, bump the changed component's patch version with `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bump-version.ps1 -Component <service|ui|extension> -Bump patch` and verify `scripts\bump-version.ps1 -Check` passes. When cutting a release, bump `release`, update `CHANGELOG.md`, and run `scripts\bump-version.ps1 -Check -Tag v<release>`. Do not run a separate `publish_release=false` CI dry-run before tagging unless explicitly asked — pushing the `v<release>` tag already gates `publish` behind `deny`, `verify`, and `package`.
 
 ## Build, Test & Verification Commands (Windows PowerShell)
 

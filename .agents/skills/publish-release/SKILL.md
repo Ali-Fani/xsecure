@@ -87,7 +87,9 @@ dotnet build ui\windows\Xsecure.App\Xsecure.App.csproj -p:Platform=x64 -c Releas
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -SyncLocalPins -IncludePsiphon
 ```
 
-If SDKs are missing locally, run a CI dry-run first via `gh workflow run release.yml -f version=<release> -f publish_release=false` (with user approval) before pushing the release tag.
+- **No unrequested CI dry-runs:** Do **not** run `gh workflow run release.yml -f publish_release=false` before tagging unless the user explicitly asks for a dry-run. Pushing the `v<release>` tag already gates `publish` behind `deny` + `verify` + `package`, so a broken build never publishes and a separate dry-run only doubles the ~25-minute wait.
+- **Avoid redundant full local test reruns:** Run `scripts\bump-version.ps1 -Check -Tag v<release>`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and targeted tests for what changed; do not burn extra minutes re-running the entire local workspace test suite right before pushing a tag that runs the full CI `verify` suite, unless diagnosing a local failure or explicitly asked.
+- **Reuse a passing dry-run:** If a dry-run already succeeded on the exact commit being released, download its verified `xsecure-release-<release>` artifact and publish it directly to the tag (and update `beta-channel` when `latest-beta.json` is present) instead of triggering another ~25-minute build.
 
 ### 6. Confirm with the user, tag, and push
 
