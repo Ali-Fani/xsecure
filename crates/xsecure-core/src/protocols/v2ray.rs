@@ -54,10 +54,24 @@ impl Driver for Vless {
             truthy(p.q("mux")),
             parse_fragment(p.q("fragment"))?,
         );
+        let pinned_peer_cert_sha256 = p.qs("pinnedPeerCertSha256");
+        let verify_peer_cert_by_name = p.qs("verifyPeerCertByName");
+        if pinned_peer_cert_sha256.as_deref().is_some_and(|pin| {
+            pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(LinkError::BadValue("certificate pin"));
+        }
+        if (pinned_peer_cert_sha256.is_some() || verify_peer_cert_by_name.is_some())
+            && !matches!(security, Security::Tls { insecure: false, .. })
+        {
+            return Err(LinkError::BadValue("TLS verification"));
+        }
         Ok(p.profile(Protocol::Vless {
             uuid,
             flow,
             encryption,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
             security,
             transport,
             mux,
@@ -69,6 +83,8 @@ impl Driver for Vless {
             uuid,
             flow,
             encryption,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
             security,
             transport,
             mux,
@@ -80,6 +96,8 @@ impl Driver for Vless {
         let mut q = Vec::new();
         push_opt(&mut q, "flow", flow);
         push_opt(&mut q, "encryption", encryption);
+        push_opt(&mut q, "pinnedPeerCertSha256", pinned_peer_cert_sha256);
+        push_opt(&mut q, "verifyPeerCertByName", verify_peer_cert_by_name);
         push_security(&mut q, security);
         push_transport(&mut q, transport);
         if *mux {
@@ -99,13 +117,16 @@ impl Driver for Vless {
             security,
             fragment,
             encryption,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
             ..
         } = &profile.protocol
         else {
             mismatch(self.name())
         };
         v2ray_facts(
-            uses_xray(transport, fragment) || needs_encryption(encryption),
+            uses_xray(transport, fragment) || needs_encryption(encryption)
+                || pinned_peer_cert_sha256.is_some() || verify_peer_cert_by_name.is_some(),
             transport,
             security,
         )
@@ -115,6 +136,8 @@ impl Driver for Vless {
             uuid,
             flow,
             encryption,
+            pinned_peer_cert_sha256,
+            verify_peer_cert_by_name,
             security,
             transport: tr,
             mux,
@@ -128,6 +151,9 @@ impl Driver for Vless {
             return Err(BuildError::Unsupported(
                 "TLS fragment requires the xray sidecar",
             ));
+        }
+        if pinned_peer_cert_sha256.is_some() || verify_peer_cert_by_name.is_some() {
+            return Err(BuildError::Unsupported("VLESS certificate verification requires Xray"));
         }
         if needs_encryption(encryption) {
             return Err(BuildError::Unsupported(
@@ -561,6 +587,8 @@ mod tests {
                     uuid: "u".into(),
                     flow: None,
                     encryption: None,
+                    pinned_peer_cert_sha256: None,
+                    verify_peer_cert_by_name: None,
                     security: Security::Tls {
                         sni: Some("s".into()),
                         alpn: vec![],
@@ -634,6 +662,8 @@ mod tests {
                         uuid: "u".into(),
                         flow: None,
                         encryption: None,
+                        pinned_peer_cert_sha256: None,
+                        verify_peer_cert_by_name: None,
                         security: security.clone(),
                         transport: transport.clone(),
                         mux: false,
@@ -708,6 +738,8 @@ mod tests {
                 uuid: "u".into(),
                 flow: None,
                 encryption: Some("configured".into()),
+                pinned_peer_cert_sha256: None,
+                verify_peer_cert_by_name: None,
                 security: Security::None,
                 transport: Transport::Tcp,
                 mux: false,
@@ -744,6 +776,8 @@ mod pinned_tests {
                 uuid: "u".into(),
                 flow: Some("xtls-rprx-vision".into()),
                 encryption: Some("mlkem".into()),
+                pinned_peer_cert_sha256: None,
+                verify_peer_cert_by_name: None,
                 security: Security::None,
                 transport: Transport::Tcp,
                 mux: false,

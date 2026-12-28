@@ -220,7 +220,22 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str, upstream: Opti
     let dialer = |fragment: &Option<TlsFragment>| fragment.as_ref().map(|_| frag_tag).or(upstream);
 
     let (outbound, frag_opt) = match &profile.protocol {
-        Protocol::Vless { uuid, flow, encryption, security, transport, fragment, .. } => {
+        Protocol::Vless {
+            uuid, flow, encryption, security, transport, fragment,
+            pinned_peer_cert_sha256, verify_peer_cert_by_name, ..
+        } => {
+            let mut stream = stream_settings(transport, security, dialer(fragment))?;
+            if pinned_peer_cert_sha256.is_some() || verify_peer_cert_by_name.is_some() {
+                if !matches!(security, Security::Tls { insecure: false, .. }) {
+                    return Err(SidecarConfigError::Unsupported("VLESS requires verified TLS"));
+                }
+                if let Some(pin) = pinned_peer_cert_sha256 {
+                    stream["tlsSettings"]["pinnedPeerCertSha256"] = json!(pin);
+                }
+                if let Some(name) = verify_peer_cert_by_name {
+                    stream["tlsSettings"]["verifyPeerCertByName"] = json!(name);
+                }
+            }
             let enc = encryption.as_deref().filter(|s| !s.is_empty()).unwrap_or("none");
             let mut user = json!({"id": uuid, "encryption": enc});
             if let Some(fl) = flow.as_deref().filter(|f| !f.is_empty()) {
@@ -236,7 +251,7 @@ fn server_outbounds(profile: &Profile, tag: &str, frag_tag: &str, upstream: Opti
                         "users": [user],
                     }]
                 },
-                "streamSettings": stream_settings(transport, security, dialer(fragment))?,
+                "streamSettings": stream,
             });
             (out, fragment.as_ref())
         }

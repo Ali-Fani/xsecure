@@ -26,6 +26,8 @@ fn xray_xhttp_and_fragment_configs() {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: None,
             encryption: Some("mlkem768x25519plus.native.0rtt.xyz".into()),
+            pinned_peer_cert_sha256: None,
+            verify_peer_cert_by_name: None,
             security: Security::Reality {
                 sni: Some("www.apple.com".into()),
                 public_key: "PUBKEY".into(),
@@ -106,6 +108,8 @@ fn xray_xhttp_and_fragment_configs() {
             uuid: "u".into(),
             flow: None,
             encryption: None,
+            pinned_peer_cert_sha256: None,
+            verify_peer_cert_by_name: None,
             security: tls(),
             transport: Transport::Tcp,
             mux: false,

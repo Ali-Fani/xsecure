@@ -248,6 +248,8 @@ fn quic_mux_and_new_protocols() {
             uuid: UUID.into(),
             flow: None,
             encryption: None,
+            pinned_peer_cert_sha256: None,
+            verify_peer_cert_by_name: None,
             security: Security::Tls { sni: Some("h.example".into()), alpn: vec![], fingerprint: None, insecure: false },
             transport: Transport::Quic,
             mux: true,

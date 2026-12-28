@@ -22,6 +22,7 @@ pub(crate) mod openvpn;
 pub(crate) mod tor;
 pub(crate) mod vmess;
 mod wireguard;
+mod xray;
 
 pub use export::to_link;
 pub use openvpn::{openvpn_endpoint, parse_openvpn_conf};
@@ -160,9 +161,12 @@ pub fn validate_edit(profile: &Profile) -> Result<Profile, LinkError> {
 }
 
 /// Parse newline-separated links, a base64 subscription body of them, a WireGuard `.conf`,
-/// an OpenVPN `.ovpn`, or multi-line Tor bridge lines.
+/// Xray JSON configurations, an OpenVPN `.ovpn`, or multi-line Tor bridge lines.
 pub fn parse_many(text: &str) -> (Vec<Profile>, Vec<LinkError>) {
-    let trimmed = text.trim();
+    let trimmed = text.trim().trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('{') || trimmed.strip_prefix('[').is_some_and(|s| s.trim_start().starts_with('{')) {
+        return xray::parse(trimmed);
+    }
     // A config file may mention URLs in comments; only a line that is itself a link makes this a link list.
     let has_link = trimmed.lines().map(str::trim).any(|l| {
         l.split_once("://").is_some_and(|(scheme, _)| {

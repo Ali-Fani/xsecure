@@ -6,7 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-beta.2] - 2026-12-29
+
+Component versions: `service 0.2.13`, `ui 0.2.11`, `extension 0.2.0`.
+
 ### Added
+- Import Xray JSON subscriptions with VLESS over TLS or Shadowsocks, preserving certificate pins and verification names.
 - Browse VPN Gate relays under Settings → Protocols after accepting the logging notice. Add relays individually as managed OpenVPN servers.
 - Choose one entry server for manual connections, Auto, and URL tests. Supported sing-box and Xray servers can be used at either hop, and the connection path shows both servers and the tunnel’s public IP.
 - View and edit any server's settings from its card. Secrets stay hidden until you reveal them; subscription servers are saved as a copy.

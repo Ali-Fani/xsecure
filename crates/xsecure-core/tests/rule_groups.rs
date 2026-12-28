@@ -38,6 +38,8 @@ fn profile() -> Profile {
             uuid: "11111111-2222-3333-4444-555555555555".into(),
             flow: Some("xtls-rprx-vision".into()),
             encryption: None,
+            pinned_peer_cert_sha256: None,
+            verify_peer_cert_by_name: None,
             security: Security::Reality {
                 sni: Some("www.apple.com".into()),
                 public_key: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0".into(),

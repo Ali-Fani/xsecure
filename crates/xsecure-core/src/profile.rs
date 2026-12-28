@@ -167,6 +167,10 @@ pub enum Protocol {
         flow: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encryption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned_peer_cert_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_peer_cert_by_name: Option<String>,
         security: Security,
         transport: Transport,
         #[serde(default)]
@@ -418,6 +422,8 @@ mod tests {
                 uuid: "u".into(),
                 flow: None,
                 encryption: None,
+                pinned_peer_cert_sha256: None,
+                verify_peer_cert_by_name: None,
                 security: Security::None,
                 transport,
                 mux: false,

@@ -146,7 +146,11 @@ pub fn detect_driver_status(engine_dir: &Path) -> SplitDriverStatus {
         }
     }
 
-    // Check if driver binaries are staged on disk
+    staged_driver_status(engine_dir)
+}
+
+// Keep the on-disk fallback independent of services installed on the test host.
+fn staged_driver_status(engine_dir: &Path) -> SplitDriverStatus {
     if find_driver_binary(engine_dir, WSC_SYS_FILENAME).is_some() {
         return SplitDriverStatus::Installed(SplitDriverKind::Windscribe);
     }
@@ -429,7 +433,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("xsecure-driver-test-{}", crate::store::new_id()));
         fs::create_dir_all(&tmp).unwrap();
 
-        let st = detect_driver_status(&tmp);
+        let st = staged_driver_status(&tmp);
         match st {
             SplitDriverStatus::Unavailable { ref reason } => {
                 assert!(reason.contains("Kernel split-tunnel driver binaries not staged"));
@@ -449,7 +453,7 @@ mod tests {
         let fake_sys = tmp.join(MULLVAD_SYS_FILENAME);
         fs::write(&fake_sys, b"fake-driver-content").unwrap();
 
-        let st = detect_driver_status(&tmp);
+        let st = staged_driver_status(&tmp);
         assert_eq!(st, SplitDriverStatus::Installed(SplitDriverKind::Mullvad));
 
         let _ = fs::remove_dir_all(&tmp);
