@@ -25,7 +25,7 @@ fn weighted_mean(items: impl IntoIterator<Item = (f64, Option<f64>)>) -> Option<
             total += w;
         }
     }
-    (total > 0.0).then(|| sum / total)
+    if total > 0.0 { Some(sum / total) } else { None }
 }
 
 fn behavioral(raw: &RawMetrics, profile: &UseCaseProfile, warnings: &mut Vec<String>) -> Option<f64> {
