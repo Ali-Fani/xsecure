@@ -870,5 +870,16 @@
   "settings_tab_chaining": "Chaining",
   "settings_tab_system": "System",
   "path_entry_server": "Entry server",
-  "settings_chaining_udp_note": "Some entry servers, such as HTTP and SSH, cannot carry UDP. Servers that need UDP cannot be used behind them, and apps that rely on UDP may not work."
+  "settings_chaining_udp_note": "Some entry servers, such as HTTP and SSH, cannot carry UDP. Servers that need UDP cannot be used behind them, and apps that rely on UDP may not work.",
+  "origin_subscription": "Subscription",
+  "origin_provider": "Provider",
+  "path_none_hint": "Direct to exit",
+  "path_choose_exit": "Choose an exit server",
+  "path_choose_exit_desc": "Pick Auto or choose a server from a subscription, provider, or manual list.",
+  "picker_search_placeholder": "Search by name, group, host, or protocol…",
+  "picker_filter_origin": "Filter by group or subscription",
+  "picker_all": "All",
+  "picker_clear_search": "Clear search",
+  "picker_auto_section": "Automatic",
+  "picker_auto_group_desc": "Best server in {0}"
 }

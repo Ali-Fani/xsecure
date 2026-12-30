@@ -870,5 +870,16 @@
   "settings_tab_chaining": "زنجیره",
   "settings_tab_system": "سیستم",
   "path_entry_server": "سرور ورودی",
-  "settings_chaining_udp_note": "برخی سرورهای ورودی، مانند HTTP و SSH، نمی‌توانند UDP را منتقل کنند. سرورهایی که به UDP نیاز دارند پشت آن‌ها قابل استفاده نیستند و برنامه‌های وابسته به UDP ممکن است کار نکنند."
+  "settings_chaining_udp_note": "برخی سرورهای ورودی، مانند HTTP و SSH، نمی‌توانند UDP را منتقل کنند. سرورهایی که به UDP نیاز دارند پشت آن‌ها قابل استفاده نیستند و برنامه‌های وابسته به UDP ممکن است کار نکنند.",
+  "origin_subscription": "اشتراک",
+  "origin_provider": "ارائه‌دهنده",
+  "path_none_hint": "مستقیم به خروجی",
+  "path_choose_exit": "انتخاب سرور خروجی",
+  "path_choose_exit_desc": "حالت خودکار را انتخاب کنید یا سروری از اشتراک‌ها، ارائه‌دهندگان یا سرورهای دستی برگزینید.",
+  "picker_search_placeholder": "جست‌وجو بر اساس نام، گروه، میزبان یا پروتکل…",
+  "picker_filter_origin": "فیلتر بر اساس گروه یا اشتراک",
+  "picker_all": "همه",
+  "picker_clear_search": "پاک کردن جست‌وجو",
+  "picker_auto_section": "خودکار",
+  "picker_auto_group_desc": "بهترین سرور در {0}"
 }

@@ -20,6 +20,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { PathBar } from "@/components/PathBar";
+import { ServerOriginBadge } from "@/components/ServerOriginBadge";
 import { ServerPicker } from "@/components/ServerPicker";
 import { SignalBars } from "@/components/SignalBars";
 import { useApp } from "@/state/app-state";
@@ -29,6 +30,7 @@ import type { Mode } from "@/lib/ipc";
 import { effectiveServerId, isAuto } from "@/lib/auto";
 import { AUTO_PROFILE_ID } from "@/lib/ipc-types";
 import { isStable } from "@/lib/quality";
+import { getServerOrigin } from "@/lib/server-origin";
 import { rememberSettingsTab } from "@/pages/settings/tab-memory";
 
 export function HomePage() {
@@ -64,6 +66,7 @@ export function HomePage() {
   // Strictly bind hero display to service's confirmed truth when connected.
   const serverId = effectiveServerId(status);
   const activeProfile = serverId ? profiles.find((p) => p.id === serverId) ?? null : null;
+  const activeOrigin = activeProfile ? getServerOrigin(activeProfile, t) : null;
   const auto = isAuto(status);
   const autoSelected = !status.active_profile_id && selectedProfileId === AUTO_PROFILE_ID;
   const choosing = auto && status.state === "starting";
@@ -224,7 +227,7 @@ export function HomePage() {
                 )}
               </div>
 
-              <div className="flex h-8 min-w-0 items-center gap-2">
+              <div className="flex min-h-8 min-w-0 flex-wrap items-center gap-2">
                 <h1
                   key={choosing ? "choosing" : serverId ?? "none"}
                   data-testid="hero-server-name"
@@ -247,6 +250,9 @@ export function HomePage() {
                     <Sparkles className="h-3 w-3" />
                     {t("auto_badge")}
                   </Badge>
+                )}
+                {!choosing && activeOrigin && (
+                  <ServerOriginBadge origin={activeOrigin} testId="hero-server-origin" />
                 )}
               </div>
 
@@ -318,7 +324,7 @@ export function HomePage() {
               ) : (
                 <Button
                   variant="outline"
-                  className="w-full justify-start text-muted-foreground"
+                  className="min-h-[54px] w-full justify-start text-muted-foreground"
                   onClick={() => setPage("servers")}
                 >
                   {t("home_no_servers")}

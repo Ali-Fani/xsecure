@@ -12,14 +12,18 @@ export function PathBar({ children }: { children: React.ReactNode }) {
   const switching = status.state === "switching" || switchingTargetId !== null;
   const blocked = chain?.entry && exitId ? chainItems[exitId] : undefined;
 
-  const arrow = <ArrowRight aria-hidden className="mb-2.5 h-4 w-4 shrink-0 text-muted-foreground rtl:rotate-180" />;
+  const arrow = (
+    <span className="flex h-[54px] shrink-0 items-center">
+      <ArrowRight aria-hidden className="h-4 w-4 text-muted-foreground rtl:rotate-180" />
+    </span>
+  );
   const end = (icon: React.ReactNode, label: string) => (
-    <span className="flex h-9 shrink-0 items-center gap-1.5 text-sm font-medium">
+    <span className="flex h-[54px] shrink-0 items-center gap-1.5 text-sm font-medium">
       {icon}
       {label}
     </span>
   );
-  const slot = "min-w-40 flex-1 space-y-1.5";
+  const slot = "min-w-48 flex-1 space-y-1.5";
 
   return (
     <div role="group" aria-label={t("path_label")} data-testid="path-bar" className="space-y-1.5">

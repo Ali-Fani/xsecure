@@ -34,8 +34,9 @@ describe("Auto server", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByTestId("home-server-select")).toHaveTextContent(FRANKFURT));
 
-    fireEvent.keyDown(screen.getByTestId("home-server-select"), { key: "ArrowDown" });
-    fireEvent.keyDown(await screen.findByRole("option", { name: /auto: europe/i }), { key: "Enter" });
+    fireEvent.click(screen.getByTestId("home-server-select"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: /auto: europe/i }));
     await waitFor(() =>
       expect(screen.getByTestId("home-server-select")).toHaveTextContent("Auto: Europe")
     );

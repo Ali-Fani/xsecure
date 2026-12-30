@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-beta.3] - 2026-12-30
+
+Component versions: `service 0.2.13`, `ui 0.2.12`, `extension 0.2.0`.
+
+### Changed
+- **Home server selectors:** Entry and Exit pickers now show each server's subscription, provider (such as WARP or VPN Gate), or Manual badge on the path triggers and in the connected status card, and open a unified searchable dialog grouped by origin with quick filter pills.
+
 ## [0.2.0-beta.2] - 2026-12-29
 
 Component versions: `service 0.2.13`, `ui 0.2.11`, `extension 0.2.0`.
